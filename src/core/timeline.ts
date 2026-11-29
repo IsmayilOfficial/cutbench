@@ -797,3 +797,111 @@ export function parseCubeLut(cubeText: string): {
     ],
   };
 }
+
+/**
+ * Allows only empty string, browser-local blob: URLs, or bundled /src/assets/ paths.
+ * Blocks external http/https URLs, javascript:, and data: URIs from untrusted project JSON.
+ */
+export function isSafeMediaUrl(url: string): boolean {
+  if (url === '') return true;
+  if (url.startsWith('/src/assets/') && !url.includes('..')) return true;
+  if (url.startsWith('blob:')) return true;
+  return false;
+}
+
+/**
+ * Validates and sanitizes an untrusted Cutbench project JSON payload (from file import or storage).
+ */
+export function validateAndSanitizeProject(raw: unknown): CutbenchProject {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid Cutbench project payload');
+  }
+
+  const obj = raw as Record<string, unknown>;
+  if (obj.schemaVersion !== '1.0.0') {
+    throw new Error('Unsupported project schemaVersion');
+  }
+  if (!Array.isArray(obj.tracks) || !Array.isArray(obj.clips) || !Array.isArray(obj.mediaBin)) {
+    throw new Error('Missing required tracks, clips, or mediaBin arrays');
+  }
+  if (!obj.settings || typeof obj.settings !== 'object') {
+    throw new Error('Missing project settings');
+  }
+
+  const rawSettings = obj.settings as Record<string, unknown>;
+  const safeWidth = Math.max(
+    128,
+    Math.min(7680, Math.round(Number(rawSettings.width) || 1920))
+  );
+  const safeHeight = Math.max(
+    128,
+    Math.min(4320, Math.round(Number(rawSettings.height) || 1080))
+  );
+  const rawFps = Number(rawSettings.fps);
+  const safeFps: 24 | 30 | 60 = rawFps === 24 || rawFps === 60 ? rawFps : 30;
+  const rawSampleRate = Number(rawSettings.sampleRate);
+  const safeSampleRate: 44100 | 48000 = rawSampleRate === 44100 ? 44100 : 48000;
+
+  const sanitizedMediaBin = (obj.mediaBin as Array<Record<string, unknown>>)
+    .filter((m) => m && typeof m === 'object' && typeof m.id === 'string')
+    .map((m) => {
+      const url = typeof m.sourceUrl === 'string' ? m.sourceUrl.trim() : '';
+      return {
+        ...(m as unknown as CutbenchProject['mediaBin'][number]),
+        name: typeof m.name === 'string' ? m.name.slice(0, 120) : 'Untitled Media',
+        sourceUrl: isSafeMediaUrl(url) ? url : '',
+      };
+    });
+
+  const safeProject: CutbenchProject = {
+    schemaVersion: '1.0.0',
+    projectId: typeof obj.projectId === 'string' ? obj.projectId.slice(0, 64) : makeId('proj'),
+    name: typeof obj.name === 'string' ? obj.name.slice(0, 120) : 'Imported Project',
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
+    settings: {
+      aspectPreset:
+        rawSettings.aspectPreset === '16:9' ||
+        rawSettings.aspectPreset === '9:16' ||
+        rawSettings.aspectPreset === '1:1' ||
+        rawSettings.aspectPreset === '4:5' ||
+        rawSettings.aspectPreset === 'custom'
+          ? rawSettings.aspectPreset
+          : '16:9',
+      width: safeWidth,
+      height: safeHeight,
+      fps: safeFps,
+      sampleRate: safeSampleRate,
+      proxyMode:
+        rawSettings.proxyMode === 'off' ||
+        rawSettings.proxyMode === 'auto' ||
+        rawSettings.proxyMode === 'always'
+          ? rawSettings.proxyMode
+          : 'auto',
+      magneticTimeline: Boolean(rawSettings.magneticTimeline ?? true),
+      snapEnabled: Boolean(rawSettings.snapEnabled ?? true),
+      autoDucking: Boolean(rawSettings.autoDucking ?? false),
+    },
+    mediaBin: sanitizedMediaBin,
+    tracks: obj.tracks as CutbenchProject['tracks'],
+    clips: obj.clips as CutbenchProject['clips'],
+    markers: Array.isArray(obj.markers) ? (obj.markers as CutbenchProject['markers']) : [],
+    transcript:
+      obj.transcript && typeof obj.transcript === 'object' && Array.isArray((obj.transcript as { words?: unknown }).words)
+        ? (obj.transcript as CutbenchProject['transcript'])
+        : { language: 'en', words: [] },
+    brandKit:
+      obj.brandKit && typeof obj.brandKit === 'object'
+        ? (obj.brandKit as CutbenchProject['brandKit'])
+        : {
+            name: 'Studio Default',
+            primaryColor: '#fafafa',
+            accentColor: '#f59e0b',
+            headingFont: 'Plus Jakarta Sans',
+            bodyFont: 'DM Sans',
+            watermarkFree: true,
+          },
+  };
+
+  return safeProject;
+}
+

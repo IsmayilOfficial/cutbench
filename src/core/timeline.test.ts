@@ -9,6 +9,7 @@ import {
   formatTimecode,
   generateSrtFromProject,
   generateVttFromProject,
+  isSafeMediaUrl,
   parseCubeLut,
   parseSrtToTextClips,
   slideClip,
@@ -18,6 +19,7 @@ import {
   toggleReverseClip,
   trimClipEdge,
   unnestCompoundClip,
+  validateAndSanitizeProject,
 } from './timeline';
 import {
   createInitialProject,
@@ -186,3 +188,55 @@ test('unlimited undo/redo history preserves states accurately', () => {
   assert.equal(h.future.length, 0);
   assert.equal(h.present, 99);
 });
+
+test('isSafeMediaUrl blocks external, script, and traversal URLs while permitting safe local assets', () => {
+  assert.equal(isSafeMediaUrl(''), true);
+  assert.equal(isSafeMediaUrl('blob:http://localhost:3000/9f1c2e3a'), true);
+  assert.equal(isSafeMediaUrl('/src/assets/images/sample_city_timelapse_1795975696335.jpg'), true);
+
+  assert.equal(isSafeMediaUrl('http://169.254.169.254/latest/meta-data/'), false);
+  assert.equal(isSafeMediaUrl('https://evil.example/track.mp3'), false);
+  assert.equal(isSafeMediaUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeMediaUrl('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(isSafeMediaUrl('/src/assets/../../etc/passwd'), false);
+});
+
+test('validateAndSanitizeProject strips unsafe media URLs, clamps canvas dimensions, and rejects malformed payloads', () => {
+  const base = createInitialProject();
+  const crafted = {
+    ...base,
+    settings: {
+      ...base.settings,
+      width: 999999,
+      height: -50,
+    },
+    mediaBin: [
+      {
+        ...base.mediaBin[0],
+        sourceUrl: 'http://169.254.169.254/latest/meta-data/',
+      },
+      {
+        ...base.mediaBin[1],
+        sourceUrl: 'javascript:alert(1)',
+      },
+      {
+        ...base.mediaBin[2],
+        sourceUrl: '/src/assets/images/sample_coastal_drone_1795975695729.jpg',
+      },
+    ],
+  };
+
+  const sanitized = validateAndSanitizeProject(crafted);
+  assert.equal(sanitized.settings.width, 7680);
+  assert.equal(sanitized.settings.height, 128);
+  assert.equal(sanitized.mediaBin[0].sourceUrl, '');
+  assert.equal(sanitized.mediaBin[1].sourceUrl, '');
+  assert.equal(
+    sanitized.mediaBin[2].sourceUrl,
+    '/src/assets/images/sample_coastal_drone_1795975695729.jpg'
+  );
+
+  assert.throws(() => validateAndSanitizeProject({ schemaVersion: '9.9.9' }));
+  assert.throws(() => validateAndSanitizeProject(null));
+});
+

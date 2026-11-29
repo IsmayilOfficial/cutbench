@@ -13,7 +13,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import { BUILTIN_LUTS, EFFECT_PRESETS } from '../core/defaults';
-import { formatTimecode } from '../core/timeline';
+import { formatTimecode, isSafeMediaUrl } from '../core/timeline';
 import type {
   ClipEffect,
   CutbenchProject,
@@ -206,7 +206,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                   className="group rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 overflow-hidden flex flex-col"
                 >
                   <div className="aspect-video bg-zinc-900 relative overflow-hidden">
-                    {asset.sourceUrl && asset.kind !== 'audio' ? (
+                    {asset.sourceUrl && isSafeMediaUrl(asset.sourceUrl) && asset.kind !== 'audio' ? (
                       <img
                         src={asset.sourceUrl}
                         alt={asset.name}

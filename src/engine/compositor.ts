@@ -1,5 +1,6 @@
 import { BUILTIN_LUTS } from '../core/defaults';
 import { evaluateKeyframes, mapTimelineToSourceMs } from '../core/keyframes';
+import { isSafeMediaUrl } from '../core/timeline';
 import type {
   CutbenchProject,
   MediaAsset,
@@ -24,7 +25,7 @@ export function preloadMediaAsset(
   cache: MediaElementCache,
   onReady?: () => void
 ): void {
-  if (!asset.sourceUrl) return;
+  if (!asset.sourceUrl || !isSafeMediaUrl(asset.sourceUrl)) return;
   const isVideoFile =
     asset.kind === 'video' &&
     /\.(mp4|webm|mov|mkv|avi)$/i.test(asset.name) &&

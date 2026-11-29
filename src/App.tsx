@@ -31,6 +31,7 @@ import {
   toggleReverseClip,
   trimClipEdge,
   unnestCompoundClip,
+  validateAndSanitizeProject,
 } from './core/timeline';
 import type {
   AspectPreset,
@@ -163,9 +164,9 @@ export default function App() {
 
       const rawSave = localStorage.getItem(AUTOSAVE_KEY);
       if (rawSave) {
-        const parsed = JSON.parse(rawSave) as CutbenchProject;
-        if (parsed && parsed.schemaVersion === '1.0.0' && parsed.clips?.length > 0) {
-          setRecoveryCandidate(parsed);
+        const sanitized = validateAndSanitizeProject(JSON.parse(rawSave));
+        if (sanitized.clips.length > 0) {
+          setRecoveryCandidate(sanitized);
         }
       }
     } catch {
@@ -582,13 +583,10 @@ export default function App() {
         }
         onLoadProjectFile={async (file) => {
           try {
-            const parsed = JSON.parse(await file.text()) as CutbenchProject;
-            if (parsed.schemaVersion !== '1.0.0' || !Array.isArray(parsed.clips)) {
-              throw new Error('Invalid Cutbench project schema');
-            }
-            setHistory(createHistory(parsed));
+            const sanitized = validateAndSanitizeProject(JSON.parse(await file.text()));
+            setHistory(createHistory(sanitized));
             setPlayheadMs(0);
-            showNotice(`Loaded project "${parsed.name}"`);
+            showNotice(`Loaded project "${sanitized.name}"`);
           } catch {
             showNotice('Could not parse project JSON file.');
           }

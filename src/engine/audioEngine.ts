@@ -1,3 +1,4 @@
+import { isSafeMediaUrl } from '../core/timeline';
 import type { CutbenchProject, MediaAsset } from '../core/types';
 
 function dbToGain(db: number): number {
@@ -50,7 +51,7 @@ export class CutbenchAudioEngine {
     const ctx = this.ensureContext();
     if (!ctx) return null;
 
-    if (asset.sourceUrl && asset.kind === 'audio') {
+    if (asset.sourceUrl && asset.kind === 'audio' && isSafeMediaUrl(asset.sourceUrl)) {
       try {
         const res = await fetch(asset.sourceUrl);
         const arr = await res.arrayBuffer();
