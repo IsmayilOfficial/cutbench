@@ -1,0 +1,265 @@
+export type AspectPreset = '16:9' | '9:16' | '1:1' | '4:5' | 'custom';
+export type SafeZonePreset = 'none' | 'tiktok' | 'reels' | 'shorts' | 'broadcast';
+export type WorkspaceMode = 'beginner' | 'advanced';
+export type ThemeMode = 'dark' | 'light' | 'high-contrast';
+export type EditTool = 'select' | 'razor' | 'ripple' | 'roll' | 'slip' | 'slide';
+
+export type TrackKind = 'video' | 'audio' | 'text' | 'sticker' | 'adjustment';
+export type TrackHeightMode = 'compact' | 'standard' | 'expanded';
+
+export type EasingType = 'linear' | 'easeIn' | 'easeOut' | 'easeInOut' | 'bezier' | 'hold';
+export type BlendMode = 'normal' | 'multiply' | 'screen' | 'overlay' | 'darken' | 'lighten';
+export type MaskShape = 'none' | 'rectangle' | 'circle' | 'ellipse';
+export type TransitionKind = 'none' | 'cross-dissolve' | 'fade-black' | 'slide-left' | 'zoom-cut' | 'whip-pan';
+
+export interface Keyframe {
+  id: string;
+  timeMs: number; // offset relative to clip start
+  value: number;
+  easing: EasingType;
+  bezier?: [number, number, number, number]; // [x1, y1, x2, y2]
+}
+
+export type KeyframeProperty =
+  | 'x'
+  | 'y'
+  | 'scale'
+  | 'rotationDeg'
+  | 'opacity'
+  | 'volumeDb'
+  | 'blur'
+  | 'vignette';
+
+export interface SpeedCurvePoint {
+  tNorm: number; // 0..1 across clip
+  rate: number;  // 0.25..8
+}
+
+export interface ClipSpeedConfig {
+  rate: number;
+  pitchCorrection: boolean;
+  interpolation: 'nearest' | 'blend' | 'optical_flow';
+  curvePoints: SpeedCurvePoint[];
+}
+
+export interface ClipTransform {
+  x: number; // normalized offset -1..1 relative to canvas width
+  y: number; // normalized offset -1..1 relative to canvas height
+  scale: number; // 1 = 100%
+  rotationDeg: number;
+  opacity: number; // 0..1
+  blendMode: BlendMode;
+  cropTop: number;    // 0..0.45
+  cropRight: number;  // 0..0.45
+  cropBottom: number; // 0..0.45
+  cropLeft: number;   // 0..0.45
+  maskShape: MaskShape;
+  maskFeather: number; // 0..40 px
+}
+
+export interface ClipColorGrade {
+  exposure: number;    // -100..100
+  contrast: number;    // -100..100
+  saturation: number;  // -100..100
+  temperature: number; // -100..100
+  tint: number;        // -100..100
+  highlights: number;  // -100..100
+  shadows: number;     // -100..100
+  lutId: string | null;
+  lutIntensity: number; // 0..1
+  customLutName?: string | null;
+  customLutTint?: [number, number, number] | null;
+}
+
+export interface ClipKeying {
+  mode: 'none' | 'chroma' | 'ai_person';
+  chromaColor: string;
+  tolerance: number;        // 5..120
+  spillSuppression: number; // 0..1
+  edgeFeather: number;      // 0..10
+}
+
+export interface ClipEffect {
+  id: string;
+  kind: 'blur' | 'glow' | 'vignette' | 'shake' | 'glitch' | 'grain' | 'duotone';
+  label: string;
+  enabled: boolean;
+  intensity: number; // 0..1
+}
+
+export interface ClipAudioSettings {
+  volumeDb: number; // -48..+12
+  fadeInMs: number;
+  fadeOutMs: number;
+  noiseReduction: number; // 0..1
+  enhanceSpeech: boolean;
+  duckTarget: boolean;
+}
+
+export interface ClipTextSettings {
+  content: string;
+  fontFamily: string;
+  fontSize: number;
+  fontWeight: '500' | '600' | '700';
+  fill: string;
+  strokeColor: string;
+  strokeWidth: number;
+  shadow: boolean;
+  backgroundBox: boolean;
+  backgroundColor: string;
+  animationIn: 'none' | 'fade' | 'slide-up' | 'pop';
+  animationOut: 'none' | 'fade' | 'slide-down';
+  isCaption?: boolean;
+}
+
+export interface MediaAsset {
+  id: string;
+  name: string;
+  kind: 'video' | 'audio' | 'image' | 'compound';
+  sourceUrl: string;
+  durationMs: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+  aiGenerated?: boolean;
+  synthPreset?: 'ambient' | 'beat' | 'whoosh' | 'city-motion' | 'coastal-motion';
+  waveformPeaks: number[];
+  proxyGenerated?: boolean;
+  compoundClips?: TimelineClip[];
+}
+
+export interface Track {
+  id: string;
+  kind: TrackKind;
+  name: string;
+  order: number;
+  muted: boolean;
+  solo: boolean;
+  locked: boolean;
+  volumeDb: number;
+  pan: number; // -1..1
+  heightMode: TrackHeightMode;
+}
+
+export interface TimelineClip {
+  id: string;
+  trackId: string;
+  mediaId: string;
+  label: string;
+  startMs: number;
+  durationMs: number;
+  sourceInMs: number;
+  sourceOutMs: number;
+  reversed: boolean;
+  freezeFrameMs: number | null;
+  transitionIn: TransitionKind;
+  transitionDurationMs: number;
+  speed: ClipSpeedConfig;
+  transform: ClipTransform;
+  keyframes: Partial<Record<KeyframeProperty, Keyframe[]>>;
+  color: ClipColorGrade;
+  keying: ClipKeying;
+  effects: ClipEffect[];
+  audio: ClipAudioSettings;
+  text?: ClipTextSettings;
+  stickerEmoji?: string;
+}
+
+export interface Marker {
+  id: string;
+  timeMs: number;
+  label: string;
+  kind: 'user' | 'beat' | 'chapter';
+  color: string;
+}
+
+export interface TranscriptWord {
+  id: string;
+  clipId: string;
+  text: string;
+  startMs: number;
+  endMs: number;
+  speaker: string;
+  isFiller: boolean;
+  deleted: boolean;
+}
+
+export interface BrandKit {
+  name: string;
+  primaryColor: string;
+  accentColor: string;
+  headingFont: string;
+  bodyFont: string;
+  watermarkFree: true;
+}
+
+export interface ProjectSettings {
+  aspectPreset: AspectPreset;
+  width: number;
+  height: number;
+  fps: 24 | 30 | 60;
+  sampleRate: 44100 | 48000;
+  proxyMode: 'off' | 'auto' | 'always';
+  magneticTimeline: boolean;
+  snapEnabled: boolean;
+  autoDucking: boolean;
+}
+
+export interface CutbenchProject {
+  schemaVersion: '1.0.0';
+  projectId: string;
+  name: string;
+  updatedAt: string;
+  settings: ProjectSettings;
+  mediaBin: MediaAsset[];
+  tracks: Track[];
+  clips: TimelineClip[];
+  markers: Marker[];
+  transcript: {
+    language: string;
+    words: TranscriptWord[];
+  };
+  brandKit: BrandKit;
+}
+
+export type ShortcutPreset = 'capcut' | 'premiere';
+
+export type ShortcutAction =
+  | 'playPause'
+  | 'split'
+  | 'delete'
+  | 'rippleDelete'
+  | 'undo'
+  | 'redo'
+  | 'addMarker'
+  | 'toggleSnap'
+  | 'fullscreen'
+  | 'export';
+
+export type ShortcutMap = Record<ShortcutAction, string>;
+
+export interface ExportConfig {
+  preset: 'tiktok' | 'youtube' | 'instagram' | 'custom';
+  format: 'video-webm' | 'still-png' | 'audio-wav' | 'image-sequence';
+  codecLabel: 'H.264 (NVENC/MF)' | 'H.265 (HEVC)' | 'AV1 (SVT-AV1)' | 'ProRes 422' | 'VP9 / WebM';
+  width: number;
+  height: number;
+  fps: 24 | 30 | 60;
+  bitrateMbps: number;
+  normalizeLufs: boolean;
+  targetLufs: -14 | -16;
+}
+
+export interface ExportJob {
+  id: string;
+  filename: string;
+  presetLabel: string;
+  format: ExportConfig['format'];
+  status: 'queued' | 'rendering' | 'completed' | 'cancelled' | 'error';
+  progress: number; // 0..100
+  downloadUrl?: string;
+  fileSizeBytes?: number;
+  errorMessage?: string;
+  createdAt: string;
+}

@@ -1,0 +1,58 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --cb-font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
+    --cb-font-sans: 'DM Sans', system-ui, sans-serif;
+    --cb-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  body {
+    font-family: var(--cb-font-sans);
+    overflow: hidden;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--cb-font-display);
+  }
+
+  .font-mono-tabular {
+    font-family: var(--cb-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom slim studio scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.35);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(161, 161, 170, 0.55);
+}
+
+/* High-contrast mode overrides */
+html.high-contrast body {
+  background-color: #000000;
+  color: #ffffff;
+}
+
+html.high-contrast .hc-border {
+  border-color: #ffffff !important;
+}
+
+html.high-contrast .hc-surface {
+  background-color: #09090b !important;
+  color: #ffffff !important;
+}

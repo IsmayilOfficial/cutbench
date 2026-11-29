@@ -1,0 +1,169 @@
+import type { ClipSpeedConfig, EasingType, Keyframe, TimelineClip } from './types';
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+/**
+ * Solves cubic Bezier y(t) where x(t) = targetX for control points [x1, y1, x2, y2].
+ */
+export function solveCubicBezier(
+  targetX: number,
+  p1x: number,
+  p1y: number,
+  p2x: number,
+  p2y: number
+): number {
+  const x = clamp(targetX, 0, 1);
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+
+  const sampleX = (t: number) =>
+    3 * (1 - t) * (1 - t) * t * p1x + 3 * (1 - t) * t * t * p2x + t * t * t;
+  const sampleDerivX = (t: number) =>
+    3 * (1 - t) * (1 - t) * p1x +
+    6 * (1 - t) * t * (p2x - p1x) +
+    3 * t * t * (1 - p2x);
+  const sampleY = (t: number) =>
+    3 * (1 - t) * (1 - t) * t * p1y + 3 * (1 - t) * t * t * p2y + t * t * t;
+
+  let t = x;
+  for (let i = 0; i < 6; i++) {
+    const err = sampleX(t) - x;
+    const d = sampleDerivX(t);
+    if (Math.abs(err) < 1e-5) break;
+    if (Math.abs(d) < 1e-6) break;
+    t = clamp(t - err / d, 0, 1);
+  }
+
+  // Bisection fallback to guarantee convergence
+  let lo = 0;
+  let hi = 1;
+  if (Math.abs(sampleX(t) - x) > 1e-4) {
+    t = x;
+    for (let i = 0; i < 12; i++) {
+      const val = sampleX(t);
+      if (Math.abs(val - x) < 1e-5) break;
+      if (x > val) lo = t;
+      else hi = t;
+      t = (lo + hi) * 0.5;
+    }
+  }
+
+  return sampleY(t);
+}
+
+export function applyEasing(
+  t: number,
+  easing: EasingType,
+  bezier?: [number, number, number, number]
+): number {
+  const u = clamp(t, 0, 1);
+  switch (easing) {
+    case 'hold':
+      return u >= 1 ? 1 : 0;
+    case 'linear':
+      return u;
+    case 'easeIn':
+      return u * u * u;
+    case 'easeOut':
+      return 1 - Math.pow(1 - u, 3);
+    case 'easeInOut':
+      return u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+    case 'bezier': {
+      const [x1, y1, x2, y2] = bezier ?? [0.42, 0, 0.58, 1];
+      return solveCubicBezier(u, x1, y1, x2, y2);
+    }
+  }
+}
+
+export function evaluateKeyframes(
+  keyframes: Keyframe[] | undefined,
+  localTimeMs: number,
+  defaultValue: number
+): number {
+  if (!keyframes || keyframes.length === 0) return defaultValue;
+  const sorted = [...keyframes].sort((a, b) => a.timeMs - b.timeMs);
+
+  if (localTimeMs <= sorted[0].timeMs) return sorted[0].value;
+  if (localTimeMs >= sorted[sorted.length - 1].timeMs) {
+    return sorted[sorted.length - 1].value;
+  }
+
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const k0 = sorted[i];
+    const k1 = sorted[i + 1];
+    if (localTimeMs >= k0.timeMs && localTimeMs <= k1.timeMs) {
+      const span = k1.timeMs - k0.timeMs;
+      if (span <= 0) return k1.value;
+      const rawT = (localTimeMs - k0.timeMs) / span;
+      const easedT = applyEasing(rawT, k0.easing, k0.bezier);
+      return k0.value + (k1.value - k0.value) * easedT;
+    }
+  }
+
+  return defaultValue;
+}
+
+export function evaluateSpeedAtNorm(speed: ClipSpeedConfig, tNorm: number): number {
+  const pts = speed.curvePoints;
+  if (!pts || pts.length === 0) return speed.rate;
+  const sorted = [...pts].sort((a, b) => a.tNorm - b.tNorm);
+  const u = clamp(tNorm, 0, 1);
+
+  if (u <= sorted[0].tNorm) return sorted[0].rate;
+  if (u >= sorted[sorted.length - 1].tNorm) return sorted[sorted.length - 1].rate;
+
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const p0 = sorted[i];
+    const p1 = sorted[i + 1];
+    if (u >= p0.tNorm && u <= p1.tNorm) {
+      const span = p1.tNorm - p0.tNorm;
+      if (span <= 0) return p1.rate;
+      const localT = (u - p0.tNorm) / span;
+      const smooth = localT * localT * (3 - 2 * localT);
+      return p0.rate + (p1.rate - p0.rate) * smooth;
+    }
+  }
+  return speed.rate;
+}
+
+/**
+ * Integrates speed curve (or constant speed) and respects freezeFrameMs and reverse playback
+ * to compute the exact source media timestamp (ms) for a given timeline offset within a clip.
+ */
+export function mapTimelineToSourceMs(
+  clip: TimelineClip,
+  timelineOffsetMs: number
+): number {
+  if (clip.freezeFrameMs !== null) {
+    return clip.freezeFrameMs;
+  }
+
+  const clampedOffset = clamp(timelineOffsetMs, 0, clip.durationMs);
+  const sourceSpan = Math.max(1, clip.sourceOutMs - clip.sourceInMs);
+  const progressNorm = clampedOffset / Math.max(1, clip.durationMs);
+
+  let mappedProgress = progressNorm;
+  const curve = clip.speed.curvePoints;
+  if (curve && curve.length >= 2) {
+    // Numerical integration across 32 steps to map normalized timeline time -> normalized source time
+    const steps = 32;
+    let totalIntegral = 0;
+    let partialIntegral = 0;
+    for (let i = 0; i < steps; i++) {
+      const mid = (i + 0.5) / steps;
+      const rate = evaluateSpeedAtNorm(clip.speed, mid);
+      totalIntegral += rate / steps;
+      if (mid <= progressNorm) {
+        partialIntegral += rate / steps;
+      }
+    }
+    mappedProgress = totalIntegral > 0 ? clamp(partialIntegral / totalIntegral, 0, 1) : progressNorm;
+  }
+
+  if (clip.reversed) {
+    return clip.sourceOutMs - mappedProgress * sourceSpan;
+  }
+  return clip.sourceInMs + mappedProgress * sourceSpan;
+}

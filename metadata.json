@@ -1,0 +1,6 @@
+{
+  "name": "Cutbench",
+  "description": "Original Windows-first non-linear video editor with beginner-clean timeline, real-time compositor, Bezier keyframes, color scopes, and offline-first workflow.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

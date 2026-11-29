@@ -1,0 +1,799 @@
+import type {
+  AspectPreset,
+  CutbenchProject,
+  Keyframe,
+  KeyframeProperty,
+  Marker,
+  TimelineClip,
+} from './types';
+
+export const MIN_CLIP_DURATION_MS = 100;
+
+export function makeId(prefix: string): string {
+  return `${prefix}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+export function formatTimecode(ms: number, fps: number = 30): string {
+  const safeMs = Math.max(0, ms);
+  const totalSeconds = Math.floor(safeMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const remainderMs = safeMs % 1000;
+  const frame = Math.min(fps - 1, Math.floor((remainderMs / 1000) * fps));
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}:${pad(frame)}`;
+}
+
+export function getAspectDimensions(
+  preset: AspectPreset,
+  customW = 1920,
+  customH = 1080
+): { width: number; height: number } {
+  switch (preset) {
+    case '16:9':
+      return { width: 1920, height: 1080 };
+    case '9:16':
+      return { width: 1080, height: 1920 };
+    case '1:1':
+      return { width: 1080, height: 1080 };
+    case '4:5':
+      return { width: 1080, height: 1350 };
+    case 'custom':
+      return {
+        width: Math.max(128, Math.round(customW)),
+        height: Math.max(128, Math.round(customH)),
+      };
+  }
+}
+
+export function getProjectDurationMs(clips: TimelineClip[]): number {
+  if (clips.length === 0) return 10000;
+  return Math.max(
+    4000,
+    ...clips.map((c) => c.startMs + c.durationMs)
+  );
+}
+
+export function snapTimeMs(
+  targetMs: number,
+  clips: TimelineClip[],
+  markers: Marker[],
+  playheadMs: number,
+  ignoreClipId?: string,
+  thresholdMs: number = 140
+): { snappedMs: number; snapLineMs: number | null } {
+  const candidates: number[] = [0, playheadMs];
+  for (const c of clips) {
+    if (c.id === ignoreClipId) continue;
+    candidates.push(c.startMs, c.startMs + c.durationMs);
+  }
+  for (const m of markers) {
+    candidates.push(m.timeMs);
+  }
+
+  let best = targetMs;
+  let bestDist = thresholdMs;
+  let snapLineMs: number | null = null;
+
+  for (const cand of candidates) {
+    const dist = Math.abs(targetMs - cand);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = cand;
+      snapLineMs = cand;
+    }
+  }
+  return { snappedMs: Math.max(0, best), snapLineMs };
+}
+
+function sliceKeyframesForSplit(
+  keyframes: Partial<Record<KeyframeProperty, Keyframe[]>>,
+  offsetMs: number
+): {
+  left: Partial<Record<KeyframeProperty, Keyframe[]>>;
+  right: Partial<Record<KeyframeProperty, Keyframe[]>>;
+} {
+  const left: Partial<Record<KeyframeProperty, Keyframe[]>> = {};
+  const right: Partial<Record<KeyframeProperty, Keyframe[]>> = {};
+
+  (Object.keys(keyframes) as KeyframeProperty[]).forEach((prop) => {
+    const list = keyframes[prop];
+    if (!list) return;
+    const leftItems = list.filter((k) => k.timeMs <= offsetMs).map((k) => ({ ...k }));
+    const rightItems = list
+      .filter((k) => k.timeMs >= offsetMs)
+      .map((k) => ({ ...k, id: makeId('kf'), timeMs: k.timeMs - offsetMs }));
+    if (leftItems.length > 0) left[prop] = leftItems;
+    if (rightItems.length > 0) right[prop] = rightItems;
+  });
+
+  return { left, right };
+}
+
+export function splitClipAtTime(
+  clips: TimelineClip[],
+  clipId: string,
+  splitMs: number
+): TimelineClip[] {
+  const target = clips.find((c) => c.id === clipId);
+  if (!target) return clips;
+
+  const offset = splitMs - target.startMs;
+  if (offset < MIN_CLIP_DURATION_MS || target.durationMs - offset < MIN_CLIP_DURATION_MS) {
+    return clips;
+  }
+
+  const ratio = offset / target.durationMs;
+  const sourceSpan = target.sourceOutMs - target.sourceInMs;
+  const sourceSplit = target.reversed
+    ? target.sourceOutMs - sourceSpan * ratio
+    : target.sourceInMs + sourceSpan * ratio;
+
+  const { left: leftKf, right: rightKf } = sliceKeyframesForSplit(target.keyframes, offset);
+
+  const leftClip: TimelineClip = {
+    ...target,
+    durationMs: offset,
+    sourceInMs: target.reversed ? sourceSplit : target.sourceInMs,
+    sourceOutMs: target.reversed ? target.sourceOutMs : sourceSplit,
+    keyframes: leftKf,
+  };
+
+  const baseLabel = target.label.replace(/\s+\(\d+\)$/, '');
+  const rightClip: TimelineClip = {
+    ...target,
+    id: makeId('clip'),
+    label: `${baseLabel} (2)`,
+    startMs: splitMs,
+    durationMs: target.durationMs - offset,
+    sourceInMs: target.reversed ? target.sourceInMs : sourceSplit,
+    sourceOutMs: target.reversed ? sourceSplit : target.sourceOutMs,
+    transitionIn: 'none',
+    keyframes: rightKf,
+  };
+
+  return clips.flatMap((c) => (c.id === clipId ? [leftClip, rightClip] : [c]));
+}
+
+export function trimClipEdge(
+  clips: TimelineClip[],
+  clipId: string,
+  edge: 'left' | 'right',
+  deltaMs: number,
+  mode: 'select' | 'ripple' | 'roll' = 'select'
+): TimelineClip[] {
+  const target = clips.find((c) => c.id === clipId);
+  if (!target) return clips;
+
+  const trackClips = clips
+    .filter((c) => c.trackId === target.trackId)
+    .sort((a, b) => a.startMs - b.startMs);
+  const idx = trackClips.findIndex((c) => c.id === clipId);
+
+  if (edge === 'left') {
+    const maxDelta = target.durationMs - MIN_CLIP_DURATION_MS;
+    const minDelta = -target.startMs;
+    const clampedDelta = Math.max(minDelta, Math.min(maxDelta, deltaMs));
+
+    const prevClip = idx > 0 ? trackClips[idx - 1] : null;
+    if (mode === 'roll' && prevClip) {
+      const prevMinDelta = -(prevClip.durationMs - MIN_CLIP_DURATION_MS);
+      const rollDelta = Math.max(prevMinDelta, Math.min(maxDelta, clampedDelta));
+      return clips.map((c) => {
+        if (c.id === prevClip.id) {
+          return {
+            ...c,
+            durationMs: c.durationMs + rollDelta,
+            sourceOutMs: c.sourceOutMs + rollDelta * c.speed.rate,
+          };
+        }
+        if (c.id === target.id) {
+          return {
+            ...c,
+            startMs: c.startMs + rollDelta,
+            durationMs: c.durationMs - rollDelta,
+            sourceInMs: c.sourceInMs + rollDelta * c.speed.rate,
+          };
+        }
+        return c;
+      });
+    }
+
+    if (mode === 'ripple') {
+      // Shift target start unchanged? In ripple trim left, duration shrinks/grows and downstream clips shift
+      return clips.map((c) => {
+        if (c.id === target.id) {
+          return {
+            ...c,
+            durationMs: c.durationMs - clampedDelta,
+            sourceInMs: Math.max(0, c.sourceInMs + clampedDelta * c.speed.rate),
+          };
+        }
+        if (c.trackId === target.trackId && c.startMs > target.startMs) {
+          return {
+            ...c,
+            startMs: Math.max(0, c.startMs - clampedDelta),
+          };
+        }
+        return c;
+      });
+    }
+
+    return clips.map((c) => {
+      if (c.id !== clipId) return c;
+      return {
+        ...c,
+        startMs: c.startMs + clampedDelta,
+        durationMs: c.durationMs - clampedDelta,
+        sourceInMs: Math.max(0, c.sourceInMs + clampedDelta * c.speed.rate),
+      };
+    });
+  } else {
+    const minDelta = -(target.durationMs - MIN_CLIP_DURATION_MS);
+    const clampedDelta = Math.max(minDelta, deltaMs);
+    const nextClip = idx >= 0 && idx < trackClips.length - 1 ? trackClips[idx + 1] : null;
+
+    if (mode === 'roll' && nextClip) {
+      const maxRoll = nextClip.durationMs - MIN_CLIP_DURATION_MS;
+      const rollDelta = Math.max(minDelta, Math.min(maxRoll, clampedDelta));
+      return clips.map((c) => {
+        if (c.id === target.id) {
+          return {
+            ...c,
+            durationMs: c.durationMs + rollDelta,
+            sourceOutMs: c.sourceOutMs + rollDelta * c.speed.rate,
+          };
+        }
+        if (c.id === nextClip.id) {
+          return {
+            ...c,
+            startMs: c.startMs + rollDelta,
+            durationMs: c.durationMs - rollDelta,
+            sourceInMs: c.sourceInMs + rollDelta * c.speed.rate,
+          };
+        }
+        return c;
+      });
+    }
+
+    if (mode === 'ripple') {
+      return clips.map((c) => {
+        if (c.id === target.id) {
+          return {
+            ...c,
+            durationMs: c.durationMs + clampedDelta,
+            sourceOutMs: c.sourceOutMs + clampedDelta * c.speed.rate,
+          };
+        }
+        if (c.trackId === target.trackId && c.startMs > target.startMs) {
+          return {
+            ...c,
+            startMs: Math.max(0, c.startMs + clampedDelta),
+          };
+        }
+        return c;
+      });
+    }
+
+    return clips.map((c) => {
+      if (c.id !== clipId) return c;
+      return {
+        ...c,
+        durationMs: c.durationMs + clampedDelta,
+        sourceOutMs: c.sourceOutMs + clampedDelta * c.speed.rate,
+      };
+    });
+  }
+}
+
+/**
+ * Slip edit: moves sourceInMs/sourceOutMs inside the media without changing timeline start or duration.
+ */
+export function slipClip(
+  clips: TimelineClip[],
+  clipId: string,
+  deltaSourceMs: number,
+  assetDurationMs: number
+): TimelineClip[] {
+  return clips.map((c) => {
+    if (c.id !== clipId) return c;
+    const span = c.sourceOutMs - c.sourceInMs;
+    const minShift = -c.sourceInMs;
+    const maxShift = Math.max(0, assetDurationMs - c.sourceOutMs);
+    const shift = Math.max(minShift, Math.min(maxShift, deltaSourceMs));
+    return {
+      ...c,
+      sourceInMs: c.sourceInMs + shift,
+      sourceOutMs: c.sourceInMs + shift + span,
+    };
+  });
+}
+
+/**
+ * Slide edit: shifts clip on timeline and adjusts adjacent clips' out/in edges to fill gaps.
+ */
+export function slideClip(
+  clips: TimelineClip[],
+  clipId: string,
+  deltaMs: number
+): TimelineClip[] {
+  const target = clips.find((c) => c.id === clipId);
+  if (!target) return clips;
+  const trackClips = clips
+    .filter((c) => c.trackId === target.trackId)
+    .sort((a, b) => a.startMs - b.startMs);
+  const idx = trackClips.findIndex((c) => c.id === clipId);
+  const prev = idx > 0 ? trackClips[idx - 1] : null;
+  const next = idx < trackClips.length - 1 ? trackClips[idx + 1] : null;
+
+  let minDelta = -target.startMs;
+  let maxDelta = Infinity;
+  if (prev) {
+    minDelta = Math.max(minDelta, -(prev.durationMs - MIN_CLIP_DURATION_MS));
+  }
+  if (next) {
+    maxDelta = Math.min(maxDelta, next.durationMs - MIN_CLIP_DURATION_MS);
+  }
+  const shift = Math.max(minDelta, Math.min(maxDelta, deltaMs));
+
+  return clips.map((c) => {
+    if (c.id === target.id) {
+      return { ...c, startMs: c.startMs + shift };
+    }
+    if (prev && c.id === prev.id) {
+      return {
+        ...c,
+        durationMs: c.durationMs + shift,
+        sourceOutMs: c.sourceOutMs + shift * c.speed.rate,
+      };
+    }
+    if (next && c.id === next.id) {
+      return {
+        ...c,
+        startMs: c.startMs + shift,
+        durationMs: c.durationMs - shift,
+        sourceInMs: c.sourceInMs + shift * c.speed.rate,
+      };
+    }
+    return c;
+  });
+}
+
+export function deleteClip(
+  clips: TimelineClip[],
+  clipId: string,
+  ripple: boolean
+): TimelineClip[] {
+  const target = clips.find((c) => c.id === clipId);
+  if (!target) return clips;
+  const remaining = clips.filter((c) => c.id !== clipId);
+  if (!ripple) return remaining;
+
+  return remaining.map((c) => {
+    if (c.trackId === target.trackId && c.startMs > target.startMs) {
+      return { ...c, startMs: Math.max(0, c.startMs - target.durationMs) };
+    }
+    return c;
+  });
+}
+
+export function deleteGapsOnTrack(clips: TimelineClip[], trackId: string): TimelineClip[] {
+  const onTrack = clips
+    .filter((c) => c.trackId === trackId)
+    .sort((a, b) => a.startMs - b.startMs);
+
+  let cursor = 0;
+  const packedMap = new Map<string, number>();
+  for (const c of onTrack) {
+    packedMap.set(c.id, cursor);
+    cursor += c.durationMs;
+  }
+
+  return clips.map((c) =>
+    packedMap.has(c.id) ? { ...c, startMs: packedMap.get(c.id)! } : c
+  );
+}
+
+export function createFreezeFrame(
+  clips: TimelineClip[],
+  clipId: string,
+  playheadMs: number,
+  freezeDurationMs = 2000
+): TimelineClip[] {
+  const target = clips.find((c) => c.id === clipId);
+  if (!target) return clips;
+
+  const offset = Math.max(0, Math.min(target.durationMs, playheadMs - target.startMs));
+  const ratio = offset / Math.max(1, target.durationMs);
+  const freezeSourceMs =
+    target.sourceInMs + (target.sourceOutMs - target.sourceInMs) * ratio;
+
+  const insertStart = target.startMs + offset;
+  const freezeClip: TimelineClip = {
+    ...target,
+    id: makeId('freeze'),
+    label: `${target.label} (Freeze)`,
+    startMs: insertStart,
+    durationMs: freezeDurationMs,
+    freezeFrameMs: freezeSourceMs,
+    transitionIn: 'none',
+    keyframes: {},
+  };
+
+  const shifted = clips.map((c) => {
+    if (c.trackId === target.trackId && c.startMs >= insertStart && c.id !== target.id) {
+      return { ...c, startMs: c.startMs + freezeDurationMs };
+    }
+    return c;
+  });
+
+  // If playhead is strictly inside target, split first then insert freeze between
+  if (offset > MIN_CLIP_DURATION_MS && target.durationMs - offset > MIN_CLIP_DURATION_MS) {
+    const splitList = splitClipAtTime(shifted, clipId, insertStart);
+    const updated = splitList.map((c) => {
+      if (c.trackId === target.trackId && c.startMs >= insertStart && c.id !== target.id) {
+        return { ...c, startMs: c.startMs + freezeDurationMs };
+      }
+      return c;
+    });
+    return [...updated, freezeClip];
+  }
+
+  return [...shifted.map((c) => (c.id === target.id ? c : c)), freezeClip];
+}
+
+export function toggleReverseClip(clips: TimelineClip[], clipId: string): TimelineClip[] {
+  return clips.map((c) =>
+    c.id === clipId ? { ...c, reversed: !c.reversed } : c
+  );
+}
+
+export function createCompoundClip(
+  project: CutbenchProject,
+  clipIds: string[],
+  name = 'Compound Clip'
+): CutbenchProject {
+  const selected = project.clips.filter((c) => clipIds.includes(c.id));
+  if (selected.length < 2) return project;
+
+  const minStart = Math.min(...selected.map((c) => c.startMs));
+  const maxEnd = Math.max(...selected.map((c) => c.startMs + c.durationMs));
+  const primaryTrackId = selected[0].trackId;
+  const compoundAssetId = makeId('asset_cmp');
+  const normalizedChildren = selected.map((c) => ({
+    ...c,
+    startMs: c.startMs - minStart,
+  }));
+
+  const newAsset = {
+    id: compoundAssetId,
+    name,
+    kind: 'compound' as const,
+    sourceUrl: '',
+    durationMs: maxEnd - minStart,
+    width: project.settings.width,
+    height: project.settings.height,
+    fps: project.settings.fps,
+    hasAudio: true,
+    waveformPeaks: [0.3, 0.7, 0.5, 0.8, 0.4, 0.6],
+    compoundClips: normalizedChildren,
+  };
+
+  const compoundClip: TimelineClip = {
+    ...selected[0],
+    id: makeId('clip_cmp'),
+    trackId: primaryTrackId,
+    mediaId: compoundAssetId,
+    label: name,
+    startMs: minStart,
+    durationMs: maxEnd - minStart,
+    sourceInMs: 0,
+    sourceOutMs: maxEnd - minStart,
+    keyframes: {},
+  };
+
+  return {
+    ...project,
+    mediaBin: [...project.mediaBin, newAsset],
+    clips: [
+      ...project.clips.filter((c) => !clipIds.includes(c.id)),
+      compoundClip,
+    ],
+  };
+}
+
+export function unnestCompoundClip(
+  project: CutbenchProject,
+  clipId: string
+): CutbenchProject {
+  const target = project.clips.find((c) => c.id === clipId);
+  if (!target) return project;
+  const asset = project.mediaBin.find((a) => a.id === target.mediaId);
+  if (!asset || asset.kind !== 'compound' || !asset.compoundClips) return project;
+
+  const restored = asset.compoundClips.map((child) => ({
+    ...child,
+    id: makeId('clip'),
+    startMs: target.startMs + child.startMs,
+  }));
+
+  return {
+    ...project,
+    clips: [...project.clips.filter((c) => c.id !== clipId), ...restored],
+  };
+}
+
+/**
+ * Premiere-style text-based editing: deleting transcript words removes/splits their time ranges
+ * from the linked clip and ripples downstream clips on that track.
+ */
+export function deleteTranscriptWords(
+  project: CutbenchProject,
+  wordIds: string[]
+): CutbenchProject {
+  const idSet = new Set(wordIds);
+  const targets = project.transcript.words.filter((w) => idSet.has(w.id) && !w.deleted);
+  if (targets.length === 0) return project;
+
+  let nextClips = [...project.clips];
+  // Group words sorted descending so timeline ripple offsets don't invalidate earlier cuts
+  const sortedWords = [...targets].sort((a, b) => b.startMs - a.startMs);
+
+  for (const word of sortedWords) {
+    const spanMs = Math.max(80, word.endMs - word.startMs);
+    const host = nextClips.find(
+      (c) =>
+        c.id === word.clipId ||
+        (word.startMs >= c.startMs && word.endMs <= c.startMs + c.durationMs)
+    );
+    if (!host) continue;
+
+    // Split before word and after word, remove middle, and ripple track
+    const cutStart = Math.max(host.startMs + MIN_CLIP_DURATION_MS, word.startMs);
+    const cutEnd = Math.min(host.startMs + host.durationMs - MIN_CLIP_DURATION_MS, word.endMs);
+
+    if (cutEnd > cutStart + 40) {
+      nextClips = splitClipAtTime(nextClips, host.id, cutStart);
+      const rightPart = nextClips.find(
+        (c) => c.trackId === host.trackId && Math.abs(c.startMs - cutStart) < 2
+      );
+      if (rightPart) {
+        nextClips = splitClipAtTime(nextClips, rightPart.id, cutEnd);
+        const middlePart = nextClips.find(
+          (c) => c.trackId === host.trackId && Math.abs(c.startMs - cutStart) < 2
+        );
+        if (middlePart) {
+          nextClips = deleteClip(nextClips, middlePart.id, true);
+        }
+      }
+    } else {
+      // Short clip edge trim fallback
+      nextClips = trimClipEdge(nextClips, host.id, 'right', -spanMs, 'ripple');
+    }
+  }
+
+  return {
+    ...project,
+    clips: nextClips,
+    transcript: {
+      ...project.transcript,
+      words: project.transcript.words.map((w) =>
+        idSet.has(w.id) ? { ...w, deleted: true } : w
+      ),
+    },
+  };
+}
+
+function formatSrtTime(ms: number): string {
+  const safe = Math.max(0, Math.round(ms));
+  const h = Math.floor(safe / 3600000);
+  const m = Math.floor((safe % 3600000) / 60000);
+  const s = Math.floor((safe % 60000) / 1000);
+  const rem = safe % 1000;
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const pad3 = (n: number) => String(n).padStart(3, '0');
+  return `${pad2(h)}:${pad2(m)}:${pad2(s)},${pad3(rem)}`;
+}
+
+export function generateSrtFromProject(project: CutbenchProject): string {
+  const captionClips = project.clips
+    .filter((c) => c.text && c.text.content.trim().length > 0)
+    .sort((a, b) => a.startMs - b.startMs);
+
+  if (captionClips.length > 0) {
+    return captionClips
+      .map(
+        (c, i) =>
+          `${i + 1}\n${formatSrtTime(c.startMs)} --> ${formatSrtTime(
+            c.startMs + c.durationMs
+          )}\n${c.text!.content}`
+      )
+      .join('\n\n');
+  }
+
+  // Fallback to grouping transcript words into 4-word caption lines
+  const activeWords = project.transcript.words.filter((w) => !w.deleted);
+  const chunks: string[] = [];
+  for (let i = 0; i < activeWords.length; i += 4) {
+    const slice = activeWords.slice(i, i + 4);
+    if (slice.length === 0) continue;
+    const start = slice[0].startMs;
+    const end = slice[slice.length - 1].endMs;
+    chunks.push(
+      `${chunks.length + 1}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${slice
+        .map((w) => w.text)
+        .join(' ')}`
+    );
+  }
+  return chunks.join('\n\n');
+}
+
+export function generateVttFromProject(project: CutbenchProject): string {
+  const srt = generateSrtFromProject(project);
+  return `WEBVTT\n\n${srt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')}`;
+}
+
+export function parseSrtToTextClips(
+  srtText: string,
+  trackId: string,
+  mediaId: string
+): TimelineClip[] {
+  const blocks = srtText.trim().split(/\r?\n\r?\n/);
+  const toMs = (stamp: string) => {
+    const m = stamp.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/);
+    if (!m) return 0;
+    return (
+      Number(m[1]) * 3600000 +
+      Number(m[2]) * 60000 +
+      Number(m[3]) * 1000 +
+      Number(m[4])
+    );
+  };
+
+  const clips: TimelineClip[] = [];
+  for (const block of blocks) {
+    const lines = block.split(/\r?\n/).map((l) => l.trim());
+    const timingLine = lines.find((l) => l.includes('-->'));
+    if (!timingLine) continue;
+    const [startStr, endStr] = timingLine.split('-->');
+    const startMs = toMs(startStr);
+    const endMs = toMs(endStr);
+    const timingIdx = lines.indexOf(timingLine);
+    const content = lines.slice(timingIdx + 1).join(' ').trim();
+    if (!content || endMs <= startMs) continue;
+
+    clips.push({
+      id: makeId('cap'),
+      trackId,
+      mediaId,
+      label: content.slice(0, 20),
+      startMs,
+      durationMs: Math.max(MIN_CLIP_DURATION_MS, endMs - startMs),
+      sourceInMs: 0,
+      sourceOutMs: Math.max(MIN_CLIP_DURATION_MS, endMs - startMs),
+      reversed: false,
+      freezeFrameMs: null,
+      transitionIn: 'none',
+      transitionDurationMs: 250,
+      speed: { rate: 1, pitchCorrection: true, interpolation: 'blend', curvePoints: [] },
+      transform: {
+        x: 0,
+        y: 0.34,
+        scale: 1,
+        rotationDeg: 0,
+        opacity: 1,
+        blendMode: 'normal',
+        cropTop: 0,
+        cropRight: 0,
+        cropBottom: 0,
+        cropLeft: 0,
+        maskShape: 'none',
+        maskFeather: 0,
+      },
+      keyframes: {},
+      color: {
+        exposure: 0,
+        contrast: 0,
+        saturation: 0,
+        temperature: 0,
+        tint: 0,
+        highlights: 0,
+        shadows: 0,
+        lutId: null,
+        lutIntensity: 0.8,
+      },
+      keying: {
+        mode: 'none',
+        chromaColor: '#22c55e',
+        tolerance: 42,
+        spillSuppression: 0.5,
+        edgeFeather: 2,
+      },
+      effects: [],
+      audio: {
+        volumeDb: 0,
+        fadeInMs: 0,
+        fadeOutMs: 0,
+        noiseReduction: 0,
+        enhanceSpeech: false,
+        duckTarget: false,
+      },
+      text: {
+        content,
+        fontFamily: 'Plus Jakarta Sans',
+        fontSize: 42,
+        fontWeight: '700',
+        fill: '#ffffff',
+        strokeColor: '#09090b',
+        strokeWidth: 4,
+        shadow: true,
+        backgroundBox: true,
+        backgroundColor: 'rgba(9,9,11,0.72)',
+        animationIn: 'pop',
+        animationOut: 'fade',
+        isCaption: true,
+      },
+    });
+  }
+
+  return clips;
+}
+
+/**
+ * Parses a standard .cube 3D/1D LUT file and computes an average midtone color bias [r, g, b].
+ */
+export function parseCubeLut(cubeText: string): {
+  title: string;
+  size: number;
+  tint: [number, number, number];
+} {
+  let title = 'Custom LUT';
+  let size = 0;
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let count = 0;
+
+  const lines = cubeText.split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('TITLE')) {
+      title = line.replace(/^TITLE\s+/, '').replace(/^"|"$/g, '') || title;
+      continue;
+    }
+    if (line.startsWith('LUT_3D_SIZE') || line.startsWith('LUT_1D_SIZE')) {
+      size = Number(line.split(/\s+/)[1]) || 0;
+      continue;
+    }
+    const parts = line.split(/\s+/);
+    if (parts.length === 3) {
+      const r = Number(parts[0]);
+      const g = Number(parts[1]);
+      const b = Number(parts[2]);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        rSum += r;
+        gSum += g;
+        bSum += b;
+        count++;
+      }
+    }
+  }
+
+  if (count === 0) {
+    return { title, size, tint: [0, 0, 0] };
+  }
+  const avgR = rSum / count - 0.5;
+  const avgG = gSum / count - 0.5;
+  const avgB = bSum / count - 0.5;
+  return {
+    title,
+    size,
+    tint: [
+      Math.round(avgR * 120),
+      Math.round(avgG * 120),
+      Math.round(avgB * 120),
+    ],
+  };
+}
