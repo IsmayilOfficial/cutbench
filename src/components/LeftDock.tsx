@@ -12,26 +12,41 @@ import {
   Upload,
   Wand2,
 } from 'lucide-react';
-import { BUILTIN_LUTS, EFFECT_PRESETS } from '../core/defaults';
 import { formatTimecode, isSafeMediaUrl } from '../core/timeline';
+import type { EffectChainPreset } from '../core/effectPresets';
 import type {
   ClipEffect,
   CutbenchProject,
   MediaAsset,
   TransitionKind,
 } from '../core/types';
+import { EffectsGallery } from './EffectsGallery';
+import { TransitionsPanel } from './TransitionsPanel';
 
-export type LeftDockTab = 'media' | 'effects' | 'text' | 'audio' | 'transcript';
+export type LeftDockTab = 'media' | 'audio' | 'text' | 'effects' | 'transitions' | 'script';
 
 interface LeftDockProps {
   activeTab: LeftDockTab;
   onChangeTab: (tab: LeftDockTab) => void;
   project: CutbenchProject;
   selectedClipId: string | null;
-  onImportFiles: (files: FileList) => void;
+  onImportFiles: (files: FileList | File[]) => void;
+  onPickLocalFs?: () => void;
+  supportsFsAccess?: boolean;
+  onToggleAssetProxy?: (assetId: string) => void;
+  onRunWhisperWorker?: () => void;
+  isTranscribingWhisper?: boolean;
   onAddAssetToTimeline: (asset: MediaAsset) => void;
+  onApplyEffectChain: (preset: EffectChainPreset, mode: 'replace' | 'append') => void;
   onApplyEffect: (kind: ClipEffect['kind'], label: string, intensity: number) => void;
-  onApplyTransition: (kind: TransitionKind) => void;
+  onApplyTransition: (kind: TransitionKind, durationMs?: number) => void;
+  onApplyTransitionBetweenClips: (
+    fromClipId: string,
+    toClipId: string,
+    kind: TransitionKind,
+    durationMs?: number
+  ) => void;
+  onJumpToCut: (toClipId: string, timeMs: number) => void;
   onApplyLut: (lutId: string | null) => void;
   onAddTextTemplate: (
     title: string,
@@ -53,14 +68,6 @@ interface LeftDockProps {
   onApplyBrandKit: () => void;
 }
 
-const TRANSITION_OPTIONS: Array<{ kind: TransitionKind; label: string }> = [
-  { kind: 'cross-dissolve', label: 'Cross Dissolve' },
-  { kind: 'fade-black', label: 'Fade Through Black' },
-  { kind: 'slide-left', label: 'Directional Slide' },
-  { kind: 'whip-pan', label: 'Whip Pan' },
-  { kind: 'zoom-cut', label: 'Zoom Cut' },
-];
-
 const STICKERS = ['🎬', '✨', '🔥', '➡️', '⭐', '🎯'];
 
 export const LeftDock: React.FC<LeftDockProps> = ({
@@ -69,9 +76,17 @@ export const LeftDock: React.FC<LeftDockProps> = ({
   project,
   selectedClipId,
   onImportFiles,
+  onPickLocalFs,
+  supportsFsAccess,
+  onToggleAssetProxy,
+  onRunWhisperWorker,
+  isTranscribingWhisper,
   onAddAssetToTimeline,
+  onApplyEffectChain,
   onApplyEffect,
   onApplyTransition,
+  onApplyTransitionBetweenClips,
+  onJumpToCut,
   onApplyLut,
   onAddTextTemplate,
   onAddSticker,
@@ -90,9 +105,19 @@ export const LeftDock: React.FC<LeftDockProps> = ({
 }) => {
   const [mediaQuery, setMediaQuery] = React.useState('');
   const [transcriptQuery, setTranscriptQuery] = React.useState('');
+  const [effectApplyMode, setEffectApplyMode] = React.useState<'replace' | 'append'>('replace');
   const [isDraggingOver, setIsDraggingOver] = React.useState(false);
   const fileRef = React.useRef<HTMLInputElement>(null);
   const srtRef = React.useRef<HTMLInputElement>(null);
+
+  const selectedVisualAsset = React.useMemo(() => {
+    const selected = project.clips.find((c) => c.id === selectedClipId);
+    if (selected) {
+      const m = project.mediaBin.find((a) => a.id === selected.mediaId);
+      if (m && m.kind !== 'audio') return m;
+    }
+    return project.mediaBin.find((a) => a.kind !== 'audio');
+  }, [project.clips, project.mediaBin, selectedClipId]);
 
   const filteredMedia = project.mediaBin.filter((m) =>
     m.name.toLowerCase().includes(mediaQuery.toLowerCase())
@@ -104,10 +129,11 @@ export const LeftDock: React.FC<LeftDockProps> = ({
 
   const tabs: Array<{ id: LeftDockTab; label: string; icon: React.ReactNode }> = [
     { id: 'media', label: 'Media', icon: <Film className="w-3.5 h-3.5" /> },
-    { id: 'effects', label: 'FX', icon: <Sparkles className="w-3.5 h-3.5" /> },
-    { id: 'text', label: 'Text', icon: <Type className="w-3.5 h-3.5" /> },
     { id: 'audio', label: 'Audio', icon: <Music className="w-3.5 h-3.5" /> },
-    { id: 'transcript', label: 'Script', icon: <Captions className="w-3.5 h-3.5" /> },
+    { id: 'text', label: 'Text', icon: <Type className="w-3.5 h-3.5" /> },
+    { id: 'effects', label: 'Effects', icon: <Sparkles className="w-3.5 h-3.5" /> },
+    { id: 'transitions', label: 'Trans', icon: <Wand2 className="w-3.5 h-3.5" /> },
+    { id: 'script', label: 'Script', icon: <Captions className="w-3.5 h-3.5" /> },
   ];
 
   return (
@@ -115,7 +141,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
       {/* Vertical/Top Dock Tab Strip */}
       <nav
         aria-label="Asset browser tabs"
-        className="grid grid-cols-5 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shrink-0"
+        className="grid grid-cols-6 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shrink-0"
       >
         {tabs.map((tab) => (
           <button
@@ -142,7 +168,7 @@ export const LeftDock: React.FC<LeftDockProps> = ({
               ref={fileRef}
               type="file"
               multiple
-              accept="video/*,audio/*,image/*,.mkv,.avi,.mov"
+              accept=".mp4,.mov,.webm,.mp3,.wav,.png,.jpg,.jpeg,.gif,video/*,audio/*,image/*"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files.length > 0) {
@@ -170,16 +196,20 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                   : 'border-zinc-300 dark:border-zinc-700 bg-white/60 dark:bg-zinc-950/60'
               }`}
             >
-              <button
-                type="button"
-                onClick={() => fileRef.current?.click()}
-                className="w-full py-1.5 px-3 rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 transition-opacity"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>Import Media</span>
-              </button>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    supportsFsAccess && onPickLocalFs ? onPickLocalFs() : fileRef.current?.click()
+                  }
+                  className="flex-1 py-1.5 px-2.5 rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 text-xs font-semibold flex items-center justify-center gap-1.5 hover:opacity-90 transition-opacity"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Import Media</span>
+                </button>
+              </div>
               <p className="mt-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                Drop MP4, MOV, MKV, MP3, WAV, PNG, JPG
+                Drop MP4, MOV, WebM, MP3, WAV, PNG, JPG, GIF
               </p>
             </div>
 
@@ -206,9 +236,12 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                   className="group rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 overflow-hidden flex flex-col"
                 >
                   <div className="aspect-video bg-zinc-900 relative overflow-hidden">
-                    {asset.sourceUrl && isSafeMediaUrl(asset.sourceUrl) && asset.kind !== 'audio' ? (
+                    {(asset.thumbnailUrl || asset.sourceUrl) &&
+                    asset.kind !== 'audio' &&
+                    (asset.thumbnailUrl?.startsWith('data:image/jpeg;base64,') ||
+                      isSafeMediaUrl(asset.thumbnailUrl || asset.sourceUrl)) ? (
                       <img
-                        src={asset.sourceUrl}
+                        src={asset.thumbnailUrl || asset.sourceUrl}
                         alt={asset.name}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
@@ -234,9 +267,24 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                     >
                       {asset.name}
                     </p>
-                    <p className="text-[10px] text-zinc-500 font-mono-tabular">
-                      {(asset.durationMs / 1000).toFixed(1)}s · {asset.kind}
-                    </p>
+                    <div className="flex items-center justify-between gap-1">
+                      <p className="text-[10px] text-zinc-500 font-mono-tabular">
+                        {(asset.durationMs / 1000).toFixed(1)}s · {asset.kind}
+                      </p>
+                      {onToggleAssetProxy && asset.kind === 'video' && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleAssetProxy(asset.id)}
+                          className={`text-[9px] px-1 rounded border ${
+                            asset.proxyGenerated
+                              ? 'border-amber-500/60 text-amber-500'
+                              : 'border-zinc-700 text-zinc-500'
+                          }`}
+                        >
+                          {asset.proxyGenerated ? 'Proxy' : 'Orig'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               ))}
@@ -261,80 +309,25 @@ export const LeftDock: React.FC<LeftDockProps> = ({
         )}
 
         {activeTab === 'effects' && (
-          <div className="space-y-4">
-            {!selectedClipId && (
-              <p className="text-xs text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/25 rounded-md p-2">
-                Select a clip on the timeline to apply filters, transitions, or LUTs.
-              </p>
-            )}
-            <div>
-              <h3 className="text-xs font-semibold text-zinc-800 dark:text-zinc-200 mb-2">
-                Video Filters & FX
-              </h3>
-              <div className="grid grid-cols-1 gap-1.5">
-                {EFFECT_PRESETS.map((fx) => (
-                  <button
-                    key={fx.kind}
-                    type="button"
-                    disabled={!selectedClipId}
-                    onClick={() => onApplyEffect(fx.kind, fx.label, fx.defaultIntensity)}
-                    className="w-full text-left px-2.5 py-2 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 hover:border-amber-500/60 disabled:opacity-45 text-xs flex items-center justify-between"
-                  >
-                    <span>{fx.label}</span>
-                    <Plus className="w-3.5 h-3.5 text-zinc-400" />
-                  </button>
-                ))}
-              </div>
-            </div>
+          <EffectsGallery
+            selectedClipId={selectedClipId}
+            previewAsset={selectedVisualAsset}
+            applyMode={effectApplyMode}
+            onChangeApplyMode={setEffectApplyMode}
+            onApplyEffectChain={onApplyEffectChain}
+            onApplyEffect={onApplyEffect}
+            onApplyLut={onApplyLut}
+          />
+        )}
 
-            <div>
-              <h3 className="text-xs font-semibold text-zinc-800 dark:text-zinc-200 mb-2">
-                Clip In-Transitions
-              </h3>
-              <div className="grid grid-cols-1 gap-1.5">
-                {TRANSITION_OPTIONS.map((tr) => (
-                  <button
-                    key={tr.kind}
-                    type="button"
-                    disabled={!selectedClipId}
-                    onClick={() => onApplyTransition(tr.kind)}
-                    className="w-full text-left px-2.5 py-2 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 hover:border-amber-500/60 disabled:opacity-45 text-xs flex items-center justify-between"
-                  >
-                    <span>{tr.label}</span>
-                    <Wand2 className="w-3.5 h-3.5 text-zinc-400" />
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <h3 className="text-xs font-semibold text-zinc-800 dark:text-zinc-200 mb-2">
-                Built-in Color LUTs
-              </h3>
-              <div className="grid grid-cols-1 gap-1.5">
-                <button
-                  type="button"
-                  disabled={!selectedClipId}
-                  onClick={() => onApplyLut(null)}
-                  className="w-full text-left px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs disabled:opacity-45"
-                >
-                  None (Neutral Rec.709)
-                </button>
-                {BUILTIN_LUTS.map((lut) => (
-                  <button
-                    key={lut.id}
-                    type="button"
-                    disabled={!selectedClipId}
-                    onClick={() => onApplyLut(lut.id)}
-                    className="w-full text-left px-2.5 py-2 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 hover:border-amber-500/60 disabled:opacity-45 text-xs flex items-center justify-between"
-                  >
-                    <span>{lut.name}</span>
-                    <span className="text-[11px] text-zinc-500">{lut.category}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
+        {activeTab === 'transitions' && (
+          <TransitionsPanel
+            project={project}
+            selectedClipId={selectedClipId}
+            onApplyTransition={onApplyTransition}
+            onApplyTransitionBetweenClips={onApplyTransitionBetweenClips}
+            onJumpToCut={onJumpToCut}
+          />
         )}
 
         {activeTab === 'text' && (
@@ -465,24 +458,32 @@ export const LeftDock: React.FC<LeftDockProps> = ({
           </div>
         )}
 
-        {activeTab === 'transcript' && (
+        {activeTab === 'script' && (
           <div className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={isTranscribingWhisper}
+                onClick={onRunWhisperWorker}
+                className="py-1.5 px-2 rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 text-[11px] font-semibold whitespace-nowrap disabled:opacity-50"
+              >
+                {isTranscribingWhisper ? 'Transcribing...' : 'Whisper Worker'}
+              </button>
               <button
                 type="button"
                 onClick={onAutoGenerateCaptions}
-                className="flex-1 py-1.5 px-2.5 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold whitespace-nowrap"
+                className="py-1.5 px-2 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 text-[11px] font-semibold whitespace-nowrap"
               >
                 Auto-Captions
               </button>
-              <button
-                type="button"
-                onClick={onDeleteAllFillers}
-                className="py-1.5 px-2.5 rounded-md border border-zinc-300 dark:border-zinc-700 text-xs font-medium hover:border-red-500 hover:text-red-400 whitespace-nowrap"
-              >
-                Cut Fillers
-              </button>
             </div>
+            <button
+              type="button"
+              onClick={onDeleteAllFillers}
+              className="w-full py-1.5 px-2.5 rounded-md border border-zinc-300 dark:border-zinc-700 text-xs font-medium hover:border-red-500 hover:text-red-400 whitespace-nowrap"
+            >
+              Cut All Filler Words
+            </button>
 
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-2" />

@@ -11,7 +11,8 @@ import {
   Volume2,
   Wand2,
 } from 'lucide-react';
-import { BUILTIN_LUTS } from '../core/defaults';
+import { CHROMA_KEY_PRESETS } from '../core/chromaKey';
+import { BUILTIN_LUTS, createDefaultKeying } from '../core/defaults';
 import { makeId, parseCubeLut } from '../core/timeline';
 import type {
   BlendMode,
@@ -779,13 +780,29 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {activeTab === 'keying' && (
-          <div className="space-y-3">
-            <h3 className="font-semibold">Chroma Key & AI Cutout</h3>
+          <div className="space-y-3" data-testid="inspector-keying-panel">
+            <div className="flex items-center justify-between">
+              <h3 className="font-semibold">Chroma Key &amp; AI Cutout</h3>
+              {selectedClip.keying.mode === 'chroma' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateClip(selectedClip.id, (c) => ({
+                      ...c,
+                      keying: { ...createDefaultKeying(), mode: 'chroma' },
+                    }))
+                  }
+                  className="text-[11px] text-zinc-500 hover:text-amber-500"
+                >
+                  Reset Key
+                </button>
+              )}
+            </div>
             <div className="grid grid-cols-3 gap-1">
               {(
                 [
                   ['none', 'Off'],
-                  ['chroma', 'Chroma'],
+                  ['chroma', 'Chroma Key'],
                   ['ai_person', 'AI Matte'],
                 ] as const
               ).map(([mode, label]) => (
@@ -810,30 +827,68 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {selectedClip.keying.mode === 'chroma' && (
-              <div className="space-y-2">
-                <label className="flex items-center justify-between">
-                  <span className="text-zinc-500">Key Color</span>
-                  <input
-                    type="color"
-                    value={selectedClip.keying.chromaColor}
-                    onChange={(e) =>
-                      onUpdateClip(selectedClip.id, (c) => ({
-                        ...c,
-                        keying: { ...c.keying, chromaColor: e.target.value },
-                      }))
-                    }
-                    className="h-6 w-12 rounded border border-zinc-700"
-                  />
-                </label>
-                <label className="block">
+              <div
+                className="space-y-2.5 p-2.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                data-testid="chroma-key-controls"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-zinc-500">Key Color</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono-tabular text-[10px] text-zinc-400 uppercase">
+                        {selectedClip.keying.chromaColor}
+                      </span>
+                      <input
+                        type="color"
+                        aria-label="Chroma key color"
+                        value={selectedClip.keying.chromaColor}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            keying: { ...c.keying, chromaColor: e.target.value },
+                          }))
+                        }
+                        className="h-6 w-10 rounded border border-zinc-700 cursor-pointer bg-transparent"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {CHROMA_KEY_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            keying: { ...c.keying, chromaColor: preset.color },
+                          }))
+                        }
+                        className={`px-1.5 py-1 rounded border text-[10px] font-medium flex items-center justify-center gap-1 ${
+                          selectedClip.keying.chromaColor.toLowerCase() === preset.color
+                            ? 'border-amber-500 text-amber-500 bg-amber-500/10'
+                            : 'border-zinc-200 dark:border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
+                          style={{ backgroundColor: preset.color }}
+                        />
+                        <span className="truncate">{preset.label.split(' ')[0]}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="block space-y-0.5">
                   <div className="flex justify-between">
-                    <span className="text-zinc-500">Tolerance</span>
+                    <span className="text-zinc-500">Threshold</span>
                     <span className="font-mono-tabular">{selectedClip.keying.tolerance}</span>
                   </div>
                   <input
                     type="range"
-                    min={10}
-                    max={110}
+                    aria-label="Chroma key threshold"
+                    min={5}
+                    max={140}
                     value={selectedClip.keying.tolerance}
                     onChange={(e) =>
                       onUpdateClip(selectedClip.id, (c) => ({
@@ -844,7 +899,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     className="w-full accent-amber-500"
                   />
                 </label>
-                <label className="block">
+
+                <label className="block space-y-0.5">
                   <div className="flex justify-between">
                     <span className="text-zinc-500">Spill Suppression</span>
                     <span className="font-mono-tabular">
@@ -853,6 +909,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </div>
                   <input
                     type="range"
+                    aria-label="Chroma key spill suppression"
                     min={0}
                     max={1}
                     step={0.05}
@@ -861,6 +918,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       onUpdateClip(selectedClip.id, (c) => ({
                         ...c,
                         keying: { ...c.keying, spillSuppression: Number(e.target.value) },
+                      }))
+                    }
+                    className="w-full accent-amber-500"
+                  />
+                </label>
+
+                <label className="block space-y-0.5">
+                  <div className="flex justify-between">
+                    <span className="text-zinc-500">Edge Feather</span>
+                    <span className="font-mono-tabular">
+                      {selectedClip.keying.edgeFeather} px
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Chroma key edge feather"
+                    min={0}
+                    max={10}
+                    step={0.5}
+                    value={selectedClip.keying.edgeFeather}
+                    onChange={(e) =>
+                      onUpdateClip(selectedClip.id, (c) => ({
+                        ...c,
+                        keying: { ...c.keying, edgeFeather: Number(e.target.value) },
                       }))
                     }
                     className="w-full accent-amber-500"

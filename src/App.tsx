@@ -1,5 +1,15 @@
 import React from 'react';
 import {
+  applyEffectChainToClip,
+  EFFECT_CHAIN_PRESETS,
+  type EffectChainPreset,
+} from './core/effectPresets';
+import {
+  applyTransitionBetweenClips,
+  TRANSITION_PRESETS,
+} from './core/transitions';
+import {
+  createBlankProject,
   createClipFromDefaults,
   createDefaultColor,
   createDefaultTransform,
@@ -7,17 +17,21 @@ import {
   SHORTCUT_PRESETS,
 } from './core/defaults';
 import {
-  createHistory,
-  pushHistory,
-  redoHistory,
-  undoHistory,
-} from './core/history';
+  createCommandHistory,
+  createDeleteClipCommand,
+  createPatchCommand,
+  createSplitClipCommand,
+  executeCommand,
+  redoCommand,
+  undoCommand,
+} from './core/commands';
 import {
   createCompoundClip,
   createFreezeFrame,
   deleteClip,
   deleteGapsOnTrack,
   deleteTranscriptWords,
+  duplicateClipAtTime,
   generateSrtFromProject,
   generateVttFromProject,
   getAspectDimensions,
@@ -54,10 +68,27 @@ import type {
 import { CutbenchAudioEngine } from './engine/audioEngine';
 import { createMediaCache, preloadMediaAsset } from './engine/compositor';
 import { runExportJob } from './engine/exporter';
+import { probeMediaFile } from './engine/mediaProbe';
+import {
+  deleteProjectFromIndexedDb,
+  listProjectsFromIndexedDb,
+  loadAutosaveFromIndexedDb,
+  loadProjectFromIndexedDb,
+  pickLocalMediaFiles,
+  type SavedProjectSummary,
+  saveProjectToIndexedDb,
+  saveProjectWithFsAccess,
+  supportsFileSystemAccess,
+} from './engine/storage';
+import type {
+  WhisperTranscribeRequest,
+  WhisperTranscribeResponse,
+} from './workers/whisper.worker';
 import { ExportModal } from './components/ExportModal';
 import { InspectorPanel } from './components/InspectorPanel';
 import { LeftDock, type LeftDockTab } from './components/LeftDock';
 import { PreviewStage } from './components/PreviewStage';
+import { ProjectModal } from './components/ProjectModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { TimelinePanel } from './components/TimelinePanel';
 import { TopBar } from './components/TopBar';
@@ -81,7 +112,7 @@ function eventMatchesShortcut(e: KeyboardEvent, combo: string): boolean {
 }
 
 export default function App() {
-  const [history, setHistory] = React.useState(() => createHistory(createInitialProject()));
+  const [history, setHistory] = React.useState(() => createCommandHistory(createInitialProject()));
   const project = history.present;
 
   const [workspaceMode, setWorkspaceMode] = React.useState<WorkspaceMode>('beginner');
@@ -90,10 +121,12 @@ export default function App() {
   const [editTool, setEditTool] = React.useState<EditTool>('select');
   const [playheadMs, setPlayheadMs] = React.useState(0);
   const [isPlaying, setIsPlaying] = React.useState(false);
+  const [playbackRate, setPlaybackRate] = React.useState(1);
   const [loopEnabled, setLoopEnabled] = React.useState(false);
   const [safeZone, setSafeZone] = React.useState<SafeZonePreset>('none');
   const [zoomPxPerSec, setZoomPxPerSec] = React.useState(70);
   const [selectedClipIds, setSelectedClipIds] = React.useState<string[]>(['clip_city_1']);
+  const [copiedClip, setCopiedClip] = React.useState<TimelineClip | null>(null);
   const [copiedAttrs, setCopiedAttrs] = React.useState<Pick<
     TimelineClip,
     'transform' | 'color' | 'effects' | 'keying'
@@ -101,6 +134,8 @@ export default function App() {
 
   const [shortcutPreset, setShortcutPreset] = React.useState<ShortcutPreset>('capcut');
   const [shortcuts, setShortcuts] = React.useState<ShortcutMap>(SHORTCUT_PRESETS.capcut);
+  const [isProjectsOpen, setIsProjectsOpen] = React.useState(false);
+  const [savedProjects, setSavedProjects] = React.useState<SavedProjectSummary[]>([]);
   const [isExportOpen, setIsExportOpen] = React.useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = React.useState(false);
   const [exportJobs, setExportJobs] = React.useState<ExportJob[]>([]);
@@ -111,6 +146,9 @@ export default function App() {
 
   const [isRecordingVo, setIsRecordingVo] = React.useState(false);
   const [voLevel, setVoLevel] = React.useState(0);
+  const [isTranscribingWhisper, setIsTranscribingWhisper] = React.useState(false);
+
+  const dragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
 
   const mediaCacheRef = React.useRef(createMediaCache());
   const audioEngineRef = React.useRef<CutbenchAudioEngine | null>(null);
@@ -129,11 +167,15 @@ export default function App() {
   }, []);
 
   const commitProject = React.useCallback(
-    (updater: (prev: CutbenchProject) => CutbenchProject) => {
+    (updater: (prev: CutbenchProject) => CutbenchProject, label = 'Edit Timeline') => {
       setHistory((h) => {
         const next = updater(h.present);
         if (next === h.present) return h;
-        return pushHistory(h, { ...next, updatedAt: new Date().toISOString() });
+        const cmd = createPatchCommand(label, h.present, {
+          ...next,
+          updatedAt: new Date().toISOString(),
+        });
+        return executeCommand(h, cmd);
       });
     },
     []
@@ -147,8 +189,9 @@ export default function App() {
     if (theme === 'high-contrast') root.classList.add('dark', 'high-contrast');
   }, [theme]);
 
-  // Check for autosaved crash-recovery snapshot & preferences on mount
+  // Check for autosaved crash-recovery snapshot (IndexedDB first, localStorage fallback) & prefs
   React.useEffect(() => {
+    let active = true;
     try {
       const rawPrefs = localStorage.getItem(PREFS_KEY);
       if (rawPrefs) {
@@ -159,19 +202,39 @@ export default function App() {
         };
         if (prefs.theme) setTheme(prefs.theme);
         if (prefs.shortcutPreset) setShortcutPreset(prefs.shortcutPreset);
-        if (prefs.shortcuts) setShortcuts(prefs.shortcuts);
-      }
-
-      const rawSave = localStorage.getItem(AUTOSAVE_KEY);
-      if (rawSave) {
-        const sanitized = validateAndSanitizeProject(JSON.parse(rawSave));
-        if (sanitized.clips.length > 0) {
-          setRecoveryCandidate(sanitized);
+        if (prefs.shortcuts) {
+          setShortcuts({
+            ...SHORTCUT_PRESETS[prefs.shortcutPreset ?? 'capcut'],
+            ...prefs.shortcuts,
+          });
         }
       }
     } catch {
-      // Ignore corrupt localStorage entries
+      // Ignore corrupt preferences
     }
+
+    void (async () => {
+      const idbSave = await loadAutosaveFromIndexedDb();
+      if (active && idbSave && idbSave.clips.length > 0) {
+        setRecoveryCandidate(idbSave);
+        return;
+      }
+      try {
+        const rawSave = localStorage.getItem(AUTOSAVE_KEY);
+        if (active && rawSave) {
+          const sanitized = validateAndSanitizeProject(JSON.parse(rawSave));
+          if (sanitized.clips.length > 0) {
+            setRecoveryCandidate(sanitized);
+          }
+        }
+      } catch {
+        // Ignore corrupt storage entries
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Persist prefs
@@ -186,21 +249,21 @@ export default function App() {
     }
   }, [theme, shortcutPreset, shortcuts]);
 
-  // 30-second Autosave interval + save on significant edits debounced
+  // 30-second Autosave interval to IndexedDB (+ localStorage backup)
   React.useEffect(() => {
     const saveSnapshot = () => {
+      void saveProjectToIndexedDb(project).catch(() => {});
       try {
-        // Strip transient blob: URLs aren't valid across hard reloads, keep rest cleanly
         localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(project));
-        const now = new Date();
-        setLastSavedLabel(
-          `Saved ${String(now.getHours()).padStart(2, '0')}:${String(
-            now.getMinutes()
-          ).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`
-        );
       } catch {
         // Ignore quota errors
       }
+      const now = new Date();
+      setLastSavedLabel(
+        `Saved IDB ${String(now.getHours()).padStart(2, '0')}:${String(
+          now.getMinutes()
+        ).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`
+      );
     };
 
     const timer = setInterval(saveSnapshot, 30000);
@@ -218,23 +281,32 @@ export default function App() {
 
   const durationMs = getProjectDurationMs(project.clips);
 
-  // Real-time rAF playback loop
+  // Real-time rAF playback loop (supports 0.5x/1x/2x and J/K/L reverse shuttle)
   React.useEffect(() => {
-    if (!isPlaying) {
+    if (!isPlaying || playbackRate === 0) {
       audioEngineRef.current?.stopPlayback();
       return;
     }
 
-    void audioEngineRef.current?.startPlayback(project, playheadMs);
+    if (playbackRate > 0) {
+      void audioEngineRef.current?.startPlayback(project, playheadMs);
+    } else {
+      audioEngineRef.current?.stopPlayback();
+    }
     let lastTs = performance.now();
     let rafId = 0;
 
     const tick = (now: number) => {
-      const dt = now - lastTs;
+      const dt = (now - lastTs) * playbackRate;
       lastTs = now;
       setPlayheadMs((prev) => {
         const next = prev + dt;
-        if (next >= durationMs) {
+        if (next <= 0 && playbackRate < 0) {
+          setIsPlaying(false);
+          setPlaybackRate(1);
+          return 0;
+        }
+        if (next >= durationMs && playbackRate > 0) {
           if (loopEnabled) {
             void audioEngineRef.current?.startPlayback(project, 0);
             return 0;
@@ -242,7 +314,7 @@ export default function App() {
           setIsPlaying(false);
           return durationMs;
         }
-        return next;
+        return Math.max(0, Math.min(durationMs, next));
       });
       rafId = requestAnimationFrame(tick);
     };
@@ -252,7 +324,7 @@ export default function App() {
       cancelAnimationFrame(rafId);
       audioEngineRef.current?.stopPlayback();
     };
-  }, [isPlaying, durationMs, loopEnabled]);
+  }, [isPlaying, playbackRate, durationMs, loopEnabled]);
 
   const handleSeek = React.useCallback(
     (ms: number) => {
@@ -275,29 +347,54 @@ export default function App() {
         (c) => playheadMs > c.startMs + 100 && playheadMs < c.startMs + c.durationMs - 100
       )?.id;
     if (!targetId) return;
-    commitProject((p) => ({
-      ...p,
-      clips: splitClipAtTime(p.clips, targetId, playheadMs),
-    }));
-  }, [selectedClipIds, project.clips, playheadMs, commitProject]);
+    setHistory((h) => executeCommand(h, createSplitClipCommand(targetId, playheadMs)));
+  }, [selectedClipIds, project.clips, playheadMs]);
 
   const handleDeleteSelected = React.useCallback(
     (ripple: boolean) => {
       if (selectedClipIds.length === 0) return;
-      commitProject((p) => {
-        let clips = p.clips;
-        for (const id of selectedClipIds) {
-          clips = deleteClip(clips, id, ripple || p.settings.magneticTimeline);
-        }
-        return { ...p, clips };
-      });
+      if (selectedClipIds.length === 1) {
+        const useRipple = ripple || project.settings.magneticTimeline;
+        setHistory((h) =>
+          executeCommand(h, createDeleteClipCommand(selectedClipIds[0], useRipple))
+        );
+      } else {
+        commitProject((p) => {
+          let clips = p.clips;
+          for (const id of selectedClipIds) {
+            clips = deleteClip(clips, id, ripple || p.settings.magneticTimeline);
+          }
+          return { ...p, clips };
+        }, 'Delete Clips');
+      }
       setSelectedClipIds([]);
     },
-    [selectedClipIds, commitProject]
+    [selectedClipIds, project.settings.magneticTimeline, commitProject]
   );
+
+  const handleCopySelectedClip = React.useCallback(() => {
+    if (!selectedClip) return;
+    setCopiedClip(selectedClip);
+    showNotice(`Copied clip "${selectedClip.label}"`);
+  }, [selectedClip, showNotice]);
+
+  const handlePasteClipAtPlayhead = React.useCallback(() => {
+    if (!copiedClip) return;
+    const pasted = duplicateClipAtTime(copiedClip, playheadMs);
+    commitProject(
+      (p) => ({
+        ...p,
+        clips: [...p.clips, pasted],
+      }),
+      'Paste Clip'
+    );
+    setSelectedClipIds([pasted.id]);
+    showNotice(`Pasted "${pasted.label}"`);
+  }, [copiedClip, playheadMs, commitProject, showNotice]);
 
   // Global keyboard shortcuts
   React.useEffect(() => {
+    const frameStepMs = Math.round(1000 / project.settings.fps);
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -312,9 +409,35 @@ export default function App() {
       if (eventMatchesShortcut(e, shortcuts.playPause)) {
         e.preventDefault();
         setIsPlaying((p) => !p);
+      } else if (eventMatchesShortcut(e, shortcuts.shuttleBack)) {
+        e.preventDefault();
+        setPlaybackRate((r) => (isPlaying && r === -1 ? -2 : -1));
+        setIsPlaying(true);
+      } else if (eventMatchesShortcut(e, shortcuts.shuttleStop)) {
+        e.preventDefault();
+        setIsPlaying(false);
+        setPlaybackRate(1);
+      } else if (eventMatchesShortcut(e, shortcuts.shuttleForward)) {
+        e.preventDefault();
+        setPlaybackRate((r) => (isPlaying && r === 1 ? 2 : 1));
+        setIsPlaying(true);
+      } else if (eventMatchesShortcut(e, shortcuts.frameBack)) {
+        e.preventDefault();
+        setIsPlaying(false);
+        handleSeek(playheadMs - frameStepMs);
+      } else if (eventMatchesShortcut(e, shortcuts.frameForward)) {
+        e.preventDefault();
+        setIsPlaying(false);
+        handleSeek(playheadMs + frameStepMs);
       } else if (eventMatchesShortcut(e, shortcuts.split)) {
         e.preventDefault();
         handleSplitAtPlayhead();
+      } else if (eventMatchesShortcut(e, shortcuts.copyClip)) {
+        e.preventDefault();
+        handleCopySelectedClip();
+      } else if (eventMatchesShortcut(e, shortcuts.pasteClip)) {
+        e.preventDefault();
+        handlePasteClipAtPlayhead();
       } else if (eventMatchesShortcut(e, shortcuts.rippleDelete)) {
         e.preventDefault();
         handleDeleteSelected(true);
@@ -323,10 +446,13 @@ export default function App() {
         handleDeleteSelected(false);
       } else if (eventMatchesShortcut(e, shortcuts.undo)) {
         e.preventDefault();
-        setHistory((h) => undoHistory(h));
-      } else if (eventMatchesShortcut(e, shortcuts.redo)) {
+        setHistory((h) => undoCommand(h));
+      } else if (
+        eventMatchesShortcut(e, shortcuts.redo) ||
+        eventMatchesShortcut(e, 'Ctrl+Shift+Z')
+      ) {
         e.preventDefault();
-        setHistory((h) => redoHistory(h));
+        setHistory((h) => redoCommand(h));
       } else if (eventMatchesShortcut(e, shortcuts.addMarker)) {
         e.preventDefault();
         commitProject((p) => ({
@@ -348,6 +474,14 @@ export default function App() {
           ...p,
           settings: { ...p.settings, snapEnabled: !p.settings.snapEnabled },
         }));
+      } else if (eventMatchesShortcut(e, shortcuts.fullscreen)) {
+        e.preventDefault();
+        const el = document.querySelector('[aria-label="Video preview player"]');
+        if (!document.fullscreenElement) {
+          el?.requestFullscreen?.().catch(() => {});
+        } else {
+          document.exitFullscreen?.().catch(() => {});
+        }
       } else if (eventMatchesShortcut(e, shortcuts.export)) {
         e.preventDefault();
         setIsExportOpen(true);
@@ -358,71 +492,30 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     shortcuts,
+    isPlaying,
+    project.settings.fps,
     handleSplitAtPlayhead,
+    handleCopySelectedClip,
+    handlePasteClipAtPlayhead,
     handleDeleteSelected,
+    handleSeek,
     commitProject,
     playheadMs,
   ]);
 
-  const handleImportFiles = async (files: FileList) => {
+  const handleImportFiles = async (files: FileList | File[]) => {
     const newAssets: MediaAsset[] = [];
     for (const file of Array.from(files)) {
-      const url = URL.createObjectURL(file);
-      const isAudio = file.type.startsWith('audio/') || /\.(mp3|wav|ogg|aac)$/i.test(file.name);
-      const isImage = file.type.startsWith('image/') || /\.(png|jpg|jpeg|gif|webp)$/i.test(file.name);
-
-      let durationMs = isImage ? 4000 : 5000;
-      let width = 1920;
-      let height = 1080;
-
-      if (!isImage && !isAudio) {
-        const probe = document.createElement('video');
-        probe.src = url;
-        await new Promise<void>((res) => {
-          probe.onloadedmetadata = () => {
-            if (Number.isFinite(probe.duration) && probe.duration > 0) {
-              durationMs = Math.round(probe.duration * 1000);
-            }
-            width = probe.videoWidth || 1920;
-            height = probe.videoHeight || 1080;
-            res();
-          };
-          probe.onerror = () => res();
-        });
-      } else if (isAudio) {
-        const probe = document.createElement('audio');
-        probe.src = url;
-        await new Promise<void>((res) => {
-          probe.onloadedmetadata = () => {
-            if (Number.isFinite(probe.duration) && probe.duration > 0) {
-              durationMs = Math.round(probe.duration * 1000);
-            }
-            res();
-          };
-          probe.onerror = () => res();
-        });
-      }
-
-      newAssets.push({
-        id: makeId('media'),
-        name: file.name,
-        kind: isAudio ? 'audio' : isImage ? 'image' : 'video',
-        sourceUrl: url,
-        durationMs,
-        width,
-        height,
-        fps: 30,
-        hasAudio: !isImage,
-        waveformPeaks: isAudio ? [0.3, 0.6, 0.8, 0.4, 0.7, 0.5, 0.9, 0.35] : [],
-      });
+      const asset = await probeMediaFile(file);
+      newAssets.push(asset);
     }
 
     if (newAssets.length > 0) {
       commitProject((p) => ({
         ...p,
         mediaBin: [...p.mediaBin, ...newAssets],
-      }));
-      showNotice(`Imported ${newAssets.length} file(s) to Media Bin`);
+      }), 'Import Local Media');
+      showNotice(`Imported ${newAssets.length} file(s) · waveforms & thumbnails ready`);
     }
   };
 
@@ -459,34 +552,98 @@ export default function App() {
     });
   };
 
+  const handleApplyTransitionBetweenClips = React.useCallback(
+    (
+      fromClipId: string,
+      toClipId: string,
+      kind: TransitionKind,
+      durationMs?: number
+    ) => {
+      const fromClip = project.clips.find((c) => c.id === fromClipId);
+      const toClip = project.clips.find((c) => c.id === toClipId);
+      if (!fromClip || !toClip) return;
+      const presetLabel =
+        TRANSITION_PRESETS.find((t) => t.kind === kind)?.label ?? 'Hard Cut';
+
+      commitProject(
+        (p) => ({
+          ...p,
+          clips: applyTransitionBetweenClips(
+            p.clips,
+            fromClipId,
+            toClipId,
+            kind,
+            durationMs
+          ),
+        }),
+        kind === 'none' ? 'Remove Transition' : `Apply ${presetLabel}`
+      );
+      setSelectedClipIds([toClip.id]);
+      if (kind !== 'none') {
+        const previewMs =
+          toClip.startMs + Math.round((durationMs ?? toClip.transitionDurationMs) * 0.5);
+        setPlayheadMs(Math.min(durationMs ? previewMs : toClip.startMs + 300, getProjectDurationMs(project.clips)));
+        showNotice(`Applied "${presetLabel}" between "${fromClip.label}" and "${toClip.label}"`);
+      } else {
+        showNotice(`Removed transition between "${fromClip.label}" and "${toClip.label}"`);
+      }
+    },
+    [project.clips, commitProject, showNotice]
+  );
+
   const handleStartExport = (config: ExportConfig) => {
     const jobId = makeId('exp');
     const controller = new AbortController();
     exportAbortMapRef.current.set(jobId, controller);
 
+    const ext =
+      config.format === 'still-png'
+        ? 'png'
+        : config.format === 'audio-wav'
+        ? 'wav'
+        : config.format === 'image-gif'
+        ? 'gif'
+        : config.format === 'image-sequence'
+        ? 'json'
+        : config.format === 'video-mp4'
+        ? 'mp4'
+        : 'webm';
+
     const job: ExportJob = {
       id: jobId,
-      filename: `${project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.${
-        config.format === 'still-png'
-          ? 'png'
-          : config.format === 'audio-wav'
-          ? 'wav'
-          : config.format === 'image-sequence'
-          ? 'json'
-          : 'webm'
-      }`,
+      filename: `${project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'cutbench-export'}.${ext}`,
       presetLabel: config.preset.toUpperCase(),
       format: config.format,
-      status: 'rendering',
+      config,
+      status: 'queued',
       progress: 0,
       createdAt: new Date().toISOString(),
     };
 
     setExportJobs((prev) => [job, ...prev]);
+    showNotice(`Added ${job.filename} to background export queue`);
+  };
+
+  // Sequential background export queue runner (keeps memory/GPU bounded)
+  React.useEffect(() => {
+    const isRendering = exportJobs.some((j) => j.status === 'rendering');
+    if (isRendering) return;
+
+    const nextQueued = [...exportJobs].reverse().find((j) => j.status === 'queued');
+    if (!nextQueued) return;
+
+    const jobId = nextQueued.id;
+    const controller =
+      exportAbortMapRef.current.get(jobId) ?? new AbortController();
+    exportAbortMapRef.current.set(jobId, controller);
+
+    setExportJobs((prev) =>
+      prev.map((j) => (j.id === jobId ? { ...j, status: 'rendering', progress: 2 } : j))
+    );
 
     void runExportJob(
       project,
-      config,
+      nextQueued.config,
       playheadMs,
       mediaCacheRef.current,
       (pct) => {
@@ -496,7 +653,7 @@ export default function App() {
       },
       controller.signal
     )
-      .then(({ blob, filename }) => {
+      .then(({ blob, filename, codecUsed, fallbackNotice }) => {
         const url = URL.createObjectURL(blob);
         setExportJobs((prev) =>
           prev.map((j) =>
@@ -506,6 +663,8 @@ export default function App() {
                   status: 'completed',
                   progress: 100,
                   filename,
+                  codecUsed,
+                  fallbackNotice,
                   downloadUrl: url,
                   fileSizeBytes: blob.size,
                 }
@@ -521,13 +680,17 @@ export default function App() {
               ? {
                   ...j,
                   status: cancelled ? 'cancelled' : 'error',
-                  errorMessage: String(err),
+                  errorMessage: cancelled
+                    ? 'Cancelled by user'
+                    : err instanceof Error
+                    ? err.message
+                    : String(err),
                 }
               : j
           )
         );
       });
-  };
+  }, [exportJobs, project, playheadMs]);
 
   const downloadTextFile = (content: string, filename: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
@@ -549,12 +712,22 @@ export default function App() {
         workspaceMode={workspaceMode}
         onChangeWorkspaceMode={setWorkspaceMode}
         aspectPreset={project.settings.aspectPreset}
+        canvasWidth={project.settings.width}
+        canvasHeight={project.settings.height}
         onChangeAspect={(preset: AspectPreset) => {
           const dims = getAspectDimensions(preset, project.settings.width, project.settings.height);
           commitProject((p) => ({
             ...p,
             settings: { ...p.settings, aspectPreset: preset, ...dims },
-          }));
+          }), 'Change Aspect Ratio');
+        }}
+        onChangeCustomDimensions={(w, h) => {
+          const safeW = Math.max(256, Math.min(3840, Math.round(w || 1920)));
+          const safeH = Math.max(256, Math.min(3840, Math.round(h || 1080)));
+          commitProject((p) => ({
+            ...p,
+            settings: { ...p.settings, aspectPreset: 'custom', width: safeW, height: safeH },
+          }), 'Custom Canvas Dimensions');
         }}
         fps={project.settings.fps}
         onChangeFps={(fps) =>
@@ -565,8 +738,8 @@ export default function App() {
         }
         canUndo={history.past.length > 0}
         canRedo={history.future.length > 0}
-        onUndo={() => setHistory((h) => undoHistory(h))}
-        onRedo={() => setHistory((h) => redoHistory(h))}
+        onUndo={() => setHistory((h) => undoCommand(h))}
+        onRedo={() => setHistory((h) => redoCommand(h))}
         theme={theme}
         onCycleTheme={() =>
           setTheme((t) =>
@@ -574,22 +747,22 @@ export default function App() {
           )
         }
         lastSavedLabel={lastSavedLabel}
-        onSaveProjectFile={() =>
-          downloadTextFile(
-            JSON.stringify(project, null, 2),
-            `${project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.cutbench.json`,
-            'application/json'
-          )
-        }
-        onLoadProjectFile={async (file) => {
-          try {
-            const sanitized = validateAndSanitizeProject(JSON.parse(await file.text()));
-            setHistory(createHistory(sanitized));
-            setPlayheadMs(0);
-            showNotice(`Loaded project "${sanitized.name}"`);
-          } catch {
-            showNotice('Could not parse project JSON file.');
-          }
+        onNewProject={() => {
+          const blank = createBlankProject();
+          setHistory(createCommandHistory(blank));
+          setPlayheadMs(0);
+          setIsPlaying(false);
+          setSelectedClipIds([]);
+          showNotice('Started new blank sequence');
+        }}
+        onSaveProjectFile={async () => {
+          await saveProjectToIndexedDb(project, true).catch(() => {});
+          setSavedProjects(await listProjectsFromIndexedDb());
+          showNotice(`Saved "${project.name}" to IndexedDB`);
+        }}
+        onOpenProjectsModal={async () => {
+          setSavedProjects(await listProjectsFromIndexedDb());
+          setIsProjectsOpen(true);
         }}
         onOpenShortcuts={() => setIsShortcutsOpen(true)}
         onOpenExport={() => setIsExportOpen(true)}
@@ -605,7 +778,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setHistory(createHistory(recoveryCandidate));
+                setHistory(createCommandHistory(recoveryCandidate));
                 setRecoveryCandidate(null);
               }}
               className="px-2.5 py-0.5 rounded bg-amber-500 text-zinc-950 font-semibold"
@@ -640,7 +813,87 @@ export default function App() {
           project={project}
           selectedClipId={selectedClip?.id ?? null}
           onImportFiles={handleImportFiles}
+          supportsFsAccess={supportsFileSystemAccess()}
+          onPickLocalFs={async () => {
+            const picked = await pickLocalMediaFiles();
+            if (picked && picked.files.length > 0) {
+              await handleImportFiles(picked.files);
+              showNotice(`Linked ${picked.files.length} local file(s) via File System Access API`);
+            }
+          }}
+          onToggleAssetProxy={(assetId) =>
+            commitProject((p) => ({
+              ...p,
+              mediaBin: p.mediaBin.map((m) =>
+                m.id === assetId ? { ...m, proxyGenerated: !m.proxyGenerated } : m
+              ),
+            }), 'Toggle Asset Proxy')
+          }
+          isTranscribingWhisper={isTranscribingWhisper}
+          onRunWhisperWorker={async () => {
+            if (typeof Worker === 'undefined' || isTranscribingWhisper) return;
+            setIsTranscribingWhisper(true);
+            try {
+              const audioAsset =
+                project.mediaBin.find((m) => m.kind === 'audio') ?? project.mediaBin[0];
+              const buf = audioAsset
+                ? await audioEngineRef.current!.getOrCreateAssetBuffer(audioAsset)
+                : null;
+              const pcm = buf
+                ? new Float32Array(buf.getChannelData(0))
+                : new Float32Array(48000 * 4);
+              const sampleRate = buf?.sampleRate ?? 48000;
+              const clipId = project.clips[0]?.id ?? 'clip_city_1';
+              const durMs = Math.max(4000, Math.round((pcm.length / sampleRate) * 1000));
+
+              const worker = new Worker(
+                new URL('./workers/whisper.worker.ts', import.meta.url),
+                { type: 'module' }
+              );
+              const words = await new Promise<WhisperTranscribeResponse['words']>((resolve) => {
+                worker.onmessage = (e: MessageEvent<WhisperTranscribeResponse>) => {
+                  resolve(e.data.words);
+                  worker.terminate();
+                };
+                const req: WhisperTranscribeRequest = {
+                  type: 'transcribe',
+                  requestId: makeId('wh'),
+                  clipId,
+                  sampleRate,
+                  durationMs: durMs,
+                  pcm,
+                  language: project.transcript.language,
+                };
+                worker.postMessage(req, [pcm.buffer]);
+              });
+              commitProject(
+                (p) => ({
+                  ...p,
+                  transcript: { ...p.transcript, words },
+                }),
+                'Whisper Worker Transcription'
+              );
+              showNotice(`Local Whisper Worker transcribed ${words.length} tokens`);
+            } catch {
+              showNotice('Whisper Worker could not access audio buffer.');
+            } finally {
+              setIsTranscribingWhisper(false);
+            }
+          }}
           onAddAssetToTimeline={(asset) => handleAddAssetToTimeline(asset)}
+          onApplyEffectChain={(preset: EffectChainPreset, mode: 'replace' | 'append') => {
+            if (!selectedClip) return;
+            commitProject(
+              (p) => ({
+                ...p,
+                clips: p.clips.map((c) =>
+                  c.id === selectedClip.id ? applyEffectChainToClip(c, preset, mode) : c
+                ),
+              }),
+              `Apply ${preset.name}`
+            );
+            showNotice(`Applied "${preset.name}" to "${selectedClip.label}"`);
+          }}
           onApplyEffect={(kind: ClipEffect['kind'], label, intensity) => {
             if (!selectedClip) return;
             commitProject((p) => ({
@@ -658,14 +911,30 @@ export default function App() {
               ),
             }));
           }}
-          onApplyTransition={(kind: TransitionKind) => {
+          onApplyTransition={(kind: TransitionKind, durationMs?: number) => {
             if (!selectedClip) return;
+            const presetLabel =
+              TRANSITION_PRESETS.find((t) => t.kind === kind)?.label ?? 'Hard Cut';
             commitProject((p) => ({
               ...p,
               clips: p.clips.map((c) =>
-                c.id === selectedClip.id ? { ...c, transitionIn: kind } : c
+                c.id === selectedClip.id
+                  ? {
+                      ...c,
+                      transitionIn: kind,
+                      transitionDurationMs: durationMs ?? c.transitionDurationMs,
+                    }
+                  : c
               ),
-            }));
+            }), kind === 'none' ? 'Remove Transition' : `Apply ${presetLabel}`);
+            if (kind !== 'none') {
+              showNotice(`Applied "${presetLabel}" to "${selectedClip.label}"`);
+            }
+          }}
+          onApplyTransitionBetweenClips={handleApplyTransitionBetweenClips}
+          onJumpToCut={(toClipId, timeMs) => {
+            setSelectedClipIds([toClipId]);
+            handleSeek(timeMs);
           }}
           onApplyLut={(lutId) => {
             if (!selectedClip) return;
@@ -880,12 +1149,17 @@ export default function App() {
           playheadMs={playheadMs}
           durationMs={durationMs}
           isPlaying={isPlaying}
+          playbackRate={playbackRate}
           loopEnabled={loopEnabled}
           safeZone={safeZone}
           workspaceMode={workspaceMode}
           mediaCache={mediaCacheRef.current}
           mediaTick={mediaTick}
           onTogglePlay={() => setIsPlaying((p) => !p)}
+          onChangePlaybackRate={(rate) => {
+            setPlaybackRate(rate);
+            setIsPlaying(true);
+          }}
           onToggleLoop={() => setLoopEnabled((l) => !l)}
           onSeek={handleSeek}
           onChangeSafeZone={setSafeZone}
@@ -951,6 +1225,7 @@ export default function App() {
         editTool={editTool}
         zoomPxPerSec={zoomPxPerSec}
         workspaceMode={workspaceMode}
+        hasCopiedClip={copiedClip !== null}
         onSelectTool={setEditTool}
         onChangeZoom={setZoomPxPerSec}
         onSeek={handleSeek}
@@ -964,6 +1239,8 @@ export default function App() {
           )
         }
         onSplitAtPlayhead={handleSplitAtPlayhead}
+        onCopySelectedClip={handleCopySelectedClip}
+        onPasteClipAtPlayhead={handlePasteClipAtPlayhead}
         onDeleteSelected={handleDeleteSelected}
         onDeleteGaps={() => {
           const trackId = selectedClip?.trackId ?? 'track_v1';
@@ -1068,6 +1345,9 @@ export default function App() {
         onMoveClip={(clipId, nextStartMs, nextTrackId) => {
           setHistory((h) => {
             const p = h.present;
+            if (!dragOrigClipsRef.current) {
+              dragOrigClipsRef.current = p.clips;
+            }
             let finalStart = nextStartMs;
             if (p.settings.snapEnabled) {
               finalStart = snapTimeMs(
@@ -1088,6 +1368,27 @@ export default function App() {
                     : c
                 ),
               },
+            };
+          });
+        }}
+        onCommitClipMove={(clipId, origStartMs, origTrackId) => {
+          const origClips = dragOrigClipsRef.current;
+          dragOrigClipsRef.current = null;
+          if (!origClips) return;
+          setHistory((h) => {
+            const moved = h.present.clips.find((c) => c.id === clipId);
+            if (
+              !moved ||
+              (moved.startMs === origStartMs && moved.trackId === origTrackId)
+            ) {
+              return h;
+            }
+            const prevProj = { ...h.present, clips: origClips };
+            const cmd = createPatchCommand('Move Clip', prevProj, h.present);
+            return {
+              past: [...h.past, cmd],
+              present: h.present,
+              future: [],
             };
           });
         }}
@@ -1120,6 +1421,67 @@ export default function App() {
           const asset = project.mediaBin.find((m) => m.id === assetId);
           if (asset) handleAddAssetToTimeline(asset, trackId, timeMs);
         }}
+        onDropEffectOnClip={(clipId, payload) => {
+          const targetClip = project.clips.find((c) => c.id === clipId);
+          if (!targetClip) return;
+          if (payload.kind === 'chain') {
+            const preset = EFFECT_CHAIN_PRESETS.find((pr) => pr.id === payload.presetId);
+            if (!preset) return;
+            commitProject(
+              (p) => ({
+                ...p,
+                clips: p.clips.map((c) =>
+                  c.id === clipId ? applyEffectChainToClip(c, preset, payload.mode) : c
+                ),
+              }),
+              `Drop ${preset.name}`
+            );
+            showNotice(`Dropped "${preset.name}" onto "${targetClip.label}"`);
+          } else if (payload.kind === 'single') {
+            commitProject(
+              (p) => ({
+                ...p,
+                clips: p.clips.map((c) =>
+                  c.id === clipId
+                    ? {
+                        ...c,
+                        effects: [
+                          ...c.effects,
+                          {
+                            id: makeId('fx'),
+                            kind: payload.effect.kind,
+                            label: payload.effect.label,
+                            enabled: true,
+                            intensity: payload.effect.defaultIntensity,
+                          },
+                        ],
+                      }
+                    : c
+                ),
+              }),
+              `Drop ${payload.effect.label}`
+            );
+            showNotice(`Dropped "${payload.effect.label}" onto "${targetClip.label}"`);
+          } else if (payload.kind === 'lut') {
+            commitProject(
+              (p) => ({
+                ...p,
+                clips: p.clips.map((c) =>
+                  c.id === clipId
+                    ? { ...c, color: { ...c.color, lutId: payload.lutId } }
+                    : c
+                ),
+              }),
+              'Drop Color LUT'
+            );
+            showNotice(`Applied Color LUT to "${targetClip.label}"`);
+          }
+        }}
+        onDropTransitionBetweenClips={handleApplyTransitionBetweenClips}
+        onSelectTransitionCut={(toClipId, seekTimeMs) => {
+          setSelectedClipIds([toClipId]);
+          handleSeek(seekTimeMs);
+        }}
         onSplitClipDirect={(clipId, splitMs) => {
           commitProject((p) => ({
             ...p,
@@ -1138,6 +1500,67 @@ export default function App() {
         onStartExport={handleStartExport}
         onCancelJob={(jobId) => {
           exportAbortMapRef.current.get(jobId)?.abort();
+          setExportJobs((prev) =>
+            prev.map((j) =>
+              j.id === jobId && j.status === 'queued'
+                ? { ...j, status: 'cancelled', errorMessage: 'Cancelled before start' }
+                : j
+            )
+          );
+        }}
+      />
+
+      <ProjectModal
+        isOpen={isProjectsOpen}
+        onClose={() => setIsProjectsOpen(false)}
+        currentProjectId={project.projectId}
+        savedProjects={savedProjects}
+        onNewProject={() => {
+          const blank = createBlankProject();
+          setHistory(createCommandHistory(blank));
+          setPlayheadMs(0);
+          setIsPlaying(false);
+          setSelectedClipIds([]);
+          showNotice('Created new blank sequence');
+        }}
+        onSaveToIndexedDb={async () => {
+          await saveProjectToIndexedDb(project, true).catch(() => {});
+          setSavedProjects(await listProjectsFromIndexedDb());
+          showNotice(`Saved "${project.name}" to IndexedDB`);
+        }}
+        onExportJson={async () => {
+          const savedViaFs = await saveProjectWithFsAccess(project);
+          if (!savedViaFs) {
+            downloadTextFile(
+              JSON.stringify(project, null, 2),
+              `${project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.cutbench.json`,
+              'application/json'
+            );
+          }
+        }}
+        onLoadFromIndexedDb={async (projectId) => {
+          const loaded = await loadProjectFromIndexedDb(projectId);
+          if (loaded) {
+            setHistory(createCommandHistory(loaded));
+            setPlayheadMs(0);
+            setIsPlaying(false);
+            setSelectedClipIds(loaded.clips[0] ? [loaded.clips[0].id] : []);
+            showNotice(`Opened "${loaded.name}" from IndexedDB`);
+          }
+        }}
+        onDeleteFromIndexedDb={async (projectId) => {
+          await deleteProjectFromIndexedDb(projectId);
+          setSavedProjects(await listProjectsFromIndexedDb());
+        }}
+        onLoadJsonFile={async (file) => {
+          try {
+            const sanitized = validateAndSanitizeProject(JSON.parse(await file.text()));
+            setHistory(createCommandHistory(sanitized));
+            setPlayheadMs(0);
+            showNotice(`Loaded project "${sanitized.name}"`);
+          } catch {
+            showNotice('Could not parse project JSON file.');
+          }
         }}
       />
 

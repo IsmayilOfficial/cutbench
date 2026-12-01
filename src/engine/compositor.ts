@@ -1,11 +1,17 @@
+import { applyChromaKeyToRgba } from '../core/chromaKey';
 import { BUILTIN_LUTS } from '../core/defaults';
 import { evaluateKeyframes, mapTimelineToSourceMs } from '../core/keyframes';
 import { isSafeMediaUrl } from '../core/timeline';
+import {
+  computeTransitionCompositing,
+  findAdjacentClipPairs,
+} from '../core/transitions';
 import type {
   CutbenchProject,
   MediaAsset,
   SafeZonePreset,
   TimelineClip,
+  TransitionKind,
 } from '../core/types';
 
 export interface MediaElementCache {
@@ -53,16 +59,6 @@ export function preloadMediaAsset(
   }
 }
 
-function hexToRgb(hex: string): [number, number, number] {
-  const clean = hex.replace('#', '');
-  if (clean.length !== 6) return [34, 197, 94];
-  return [
-    parseInt(clean.slice(0, 2), 16) || 0,
-    parseInt(clean.slice(2, 4), 16) || 0,
-    parseInt(clean.slice(4, 6), 16) || 0,
-  ];
-}
-
 function applyChromaOrMatte(
   srcCanvas: HTMLCanvasElement,
   clip: TimelineClip
@@ -74,48 +70,7 @@ function applyChromaOrMatte(
   const w = srcCanvas.width;
   const h = srcCanvas.height;
   const imgData = ctx.getImageData(0, 0, w, h);
-  const d = imgData.data;
-
-  if (clip.keying.mode === 'chroma') {
-    const [kr, kg, kb] = hexToRgb(clip.keying.chromaColor);
-    const tol = clip.keying.tolerance;
-    const spill = clip.keying.spillSuppression;
-    const feather = Math.max(1, clip.keying.edgeFeather * 6);
-
-    for (let i = 0; i < d.length; i += 4) {
-      const r = d[i];
-      const g = d[i + 1];
-      const b = d[i + 2];
-      const dist = Math.sqrt((r - kr) ** 2 + (g - kg) ** 2 + (b - kb) ** 2);
-      if (dist < tol) {
-        d[i + 3] = 0;
-      } else if (dist < tol + feather) {
-        const alpha = (dist - tol) / feather;
-        d[i + 3] = Math.round(d[i + 3] * alpha);
-      }
-      if (spill > 0 && g > Math.max(r, b)) {
-        d[i + 1] = Math.round(g - (g - Math.max(r, b)) * spill * 0.65);
-      }
-    }
-  } else {
-    // AI Person Segmentation approximation: radial center-weighted foreground matte + chroma edge cleanup
-    const cx = w * 0.5;
-    const cy = h * 0.48;
-    const rx = w * 0.34;
-    const ry = h * 0.48;
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const idx = (y * w + x) * 4;
-        const norm = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
-        const gDom = d[idx + 1] - Math.max(d[idx], d[idx + 2]);
-        if (norm > 1.15 || gDom > 32) {
-          const edge = Math.max(0, 1 - (norm - 0.95) * 3.5);
-          d[idx + 3] = gDom > 32 ? 0 : Math.round(d[idx + 3] * edge);
-        }
-      }
-    }
-  }
-
+  applyChromaKeyToRgba(imgData.data, w, h, clip.keying);
   ctx.putImageData(imgData, 0, 0);
   return srcCanvas;
 }
@@ -160,6 +115,12 @@ function buildFilterString(clip: TimelineClip): string {
   return parts.join(' ');
 }
 
+interface TransitionRenderOverride {
+  kind: TransitionKind;
+  progress: number;
+  role: 'outgoing' | 'incoming';
+}
+
 function renderClipVisual(
   ctx: CanvasRenderingContext2D,
   clip: TimelineClip,
@@ -168,7 +129,8 @@ function renderClipVisual(
   width: number,
   height: number,
   cache: MediaElementCache,
-  proxyScale: number
+  proxyScale: number,
+  transitionOverride?: TransitionRenderOverride
 ): void {
   const localTimeMs = Math.max(0, timeMs - clip.startMs);
   const sourceTimeMs = mapTimelineToSourceMs(clip, localTimeMs);
@@ -181,23 +143,33 @@ function renderClipVisual(
     localTimeMs,
     clip.transform.rotationDeg
   );
-  let opacity = evaluateKeyframes(clip.keyframes.opacity, localTimeMs, clip.transform.opacity);
+  const baseOpacity = evaluateKeyframes(
+    clip.keyframes.opacity,
+    localTimeMs,
+    clip.transform.opacity
+  );
 
-  // Transition In handling
-  let transSlideX = 0;
-  let transScale = 1;
-  if (clip.transitionIn !== 'none' && localTimeMs < clip.transitionDurationMs) {
-    const p = Math.max(0, Math.min(1, localTimeMs / Math.max(1, clip.transitionDurationMs)));
-    if (clip.transitionIn === 'cross-dissolve' || clip.transitionIn === 'fade-black') {
-      opacity *= p;
-    } else if (clip.transitionIn === 'slide-left' || clip.transitionIn === 'whip-pan') {
-      transSlideX = (1 - p) * width * 0.45;
-      opacity *= Math.min(1, p * 1.6);
-    } else if (clip.transitionIn === 'zoom-cut') {
-      transScale = 1 + (1 - p) * 0.35;
-      opacity *= p;
-    }
+  let activeTransition = transitionOverride;
+  if (!activeTransition && clip.transitionIn !== 'none' && localTimeMs < clip.transitionDurationMs) {
+    activeTransition = {
+      kind: clip.transitionIn,
+      progress: Math.max(0, Math.min(1, localTimeMs / Math.max(1, clip.transitionDurationMs))),
+      role: 'incoming',
+    };
   }
+
+  const transitionState = activeTransition
+    ? computeTransitionCompositing(
+        activeTransition.kind,
+        activeTransition.progress,
+        activeTransition.role,
+        width,
+        height
+      )
+    : { alphaMultiplier: 1, offsetX: 0, offsetY: 0, scaleMultiplier: 1 };
+
+  const opacity = baseOpacity * transitionState.alphaMultiplier;
+  if (opacity <= 0.001) return;
 
   // Shake & Glitch FX offsets
   const shakeFx = clip.effects.find((f) => f.kind === 'shake' && f.enabled);
@@ -209,15 +181,29 @@ function renderClipVisual(
     : 0;
 
   ctx.save();
+  if (transitionState.clipRect) {
+    ctx.beginPath();
+    ctx.rect(
+      transitionState.clipRect.x,
+      transitionState.clipRect.y,
+      transitionState.clipRect.w,
+      transitionState.clipRect.h
+    );
+    ctx.clip();
+  }
+
   ctx.globalAlpha = Math.max(0, Math.min(1, opacity));
   ctx.globalCompositeOperation =
     clip.transform.blendMode === 'normal' ? 'source-over' : clip.transform.blendMode;
 
-  const cx = width * 0.5 + xNorm * width + transSlideX + shakeX;
-  const cy = height * 0.5 + yNorm * height + shakeY;
+  const cx = width * 0.5 + xNorm * width + transitionState.offsetX + shakeX;
+  const cy = height * 0.5 + yNorm * height + transitionState.offsetY + shakeY;
   ctx.translate(cx, cy);
   ctx.rotate((rot * Math.PI) / 180);
-  ctx.scale(scale * transScale, scale * transScale);
+  ctx.scale(
+    scale * transitionState.scaleMultiplier,
+    scale * transitionState.scaleMultiplier
+  );
 
   // Mask clipping
   if (clip.transform.maskShape !== 'none') {
@@ -493,14 +479,38 @@ export function renderProjectFrame(
   const visibleTracks = soloTracks.length > 0 ? soloTracks : orderedTracks;
 
   for (const track of visibleTracks) {
-    const activeClips = project.clips.filter(
-      (c) =>
-        c.trackId === track.id &&
-        timeMs >= c.startMs &&
-        timeMs <= c.startMs + c.durationMs
-    );
+    const trackPairs = findAdjacentClipPairs(project.clips, track.id);
+    const outgoingByToClipId = new Map<string, TimelineClip>();
+    for (const pair of trackPairs) {
+      outgoingByToClipId.set(pair.toClip.id, pair.fromClip);
+    }
+
+    const activeClips = project.clips
+      .filter(
+        (c) =>
+          c.trackId === track.id &&
+          timeMs >= c.startMs &&
+          timeMs <= c.startMs + c.durationMs
+      )
+      .sort((a, b) => a.startMs - b.startMs);
+
+    const suppressedAsOutgoing = new Set<string>();
+    const activeOutgoingPartners = new Map<string, TimelineClip>();
+    for (const clip of activeClips) {
+      const localTimeMs = Math.max(0, timeMs - clip.startMs);
+      const trWindow = Math.max(1, clip.transitionDurationMs);
+      if (clip.transitionIn !== 'none' && localTimeMs < trWindow) {
+        const partner = outgoingByToClipId.get(clip.id);
+        if (partner) {
+          activeOutgoingPartners.set(clip.id, partner);
+          suppressedAsOutgoing.add(partner.id);
+        }
+      }
+    }
 
     for (const clip of activeClips) {
+      if (suppressedAsOutgoing.has(clip.id)) continue;
+
       if (track.kind === 'adjustment') {
         // Adjustment layer applies global color grade/vignette pass
         const vig = clip.effects.find((f) => f.kind === 'vignette' && f.enabled);
@@ -519,6 +529,33 @@ export function renderProjectFrame(
           ctx.fillRect(0, 0, width, height);
         }
         continue;
+      }
+
+      const localTimeMs = Math.max(0, timeMs - clip.startMs);
+      const trWindow = Math.max(1, clip.transitionDurationMs);
+      const inTransition = clip.transitionIn !== 'none' && localTimeMs < trWindow;
+      const transitionProgress = inTransition
+        ? Math.max(0, Math.min(1, localTimeMs / trWindow))
+        : 1;
+
+      const outgoingPartner = activeOutgoingPartners.get(clip.id);
+      if (inTransition && outgoingPartner) {
+        const outAsset = project.mediaBin.find((m) => m.id === outgoingPartner.mediaId);
+        renderClipVisual(
+          ctx,
+          outgoingPartner,
+          outAsset,
+          outgoingPartner.startMs + outgoingPartner.durationMs,
+          width,
+          height,
+          cache,
+          options.proxyScale ?? 1,
+          {
+            kind: clip.transitionIn,
+            progress: transitionProgress,
+            role: 'outgoing',
+          }
+        );
       }
 
       const asset = project.mediaBin.find((m) => m.id === clip.mediaId);
@@ -548,7 +585,14 @@ export function renderProjectFrame(
           width,
           height,
           cache,
-          options.proxyScale ?? 1
+          options.proxyScale ?? 1,
+          inTransition
+            ? {
+                kind: clip.transitionIn,
+                progress: transitionProgress,
+                role: 'incoming',
+              }
+            : undefined
         );
       }
     }

@@ -1,12 +1,13 @@
 import React from 'react';
 import {
   Bookmark,
+  ClipboardPaste,
+  Copy,
   FlipHorizontal,
   Layers,
   Lock,
   Magnet,
   MousePointer,
-  Plus,
   Scissors,
   Snowflake,
   Trash2,
@@ -17,11 +18,17 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { formatTimecode, getProjectDurationMs } from '../core/timeline';
+import {
+  findAdjacentClipPairs,
+  findNearestAdjacentPairAtTime,
+  TRANSITION_PRESETS,
+} from '../core/transitions';
 import type {
   CutbenchProject,
   EditTool,
   TimelineClip,
   TrackKind,
+  TransitionKind,
   WorkspaceMode,
 } from '../core/types';
 
@@ -32,11 +39,14 @@ interface TimelinePanelProps {
   editTool: EditTool;
   zoomPxPerSec: number;
   workspaceMode: WorkspaceMode;
+  hasCopiedClip: boolean;
   onSelectTool: (tool: EditTool) => void;
   onChangeZoom: (pxPerSec: number) => void;
   onSeek: (ms: number) => void;
   onSelectClip: (clipId: string, multi: boolean) => void;
   onSplitAtPlayhead: () => void;
+  onCopySelectedClip: () => void;
+  onPasteClipAtPlayhead: () => void;
   onDeleteSelected: (ripple: boolean) => void;
   onDeleteGaps: () => void;
   onFreezeFrame: () => void;
@@ -49,10 +59,50 @@ interface TimelinePanelProps {
   onCycleTrackHeight: (trackId: string) => void;
   onAddTrack: (kind: TrackKind) => void;
   onMoveClip: (clipId: string, nextStartMs: number, nextTrackId: string) => void;
+  onCommitClipMove: (clipId: string, origStartMs: number, origTrackId: string) => void;
   onTrimClip: (clipId: string, edge: 'left' | 'right', deltaMs: number) => void;
   onSlipOrSlideClip: (clipId: string, deltaMs: number) => void;
   onDropAssetOnTrack: (assetId: string, trackId: string, timeMs: number) => void;
+  onDropEffectOnClip: (
+    clipId: string,
+    payload:
+      | { kind: 'chain'; presetId: string; mode: 'replace' | 'append' }
+      | { kind: 'single'; effect: { kind: TimelineClip['effects'][number]['kind']; label: string; defaultIntensity: number } }
+      | { kind: 'lut'; lutId: string }
+  ) => void;
+  onDropTransitionBetweenClips: (
+    fromClipId: string,
+    toClipId: string,
+    kind: TransitionKind,
+    durationMs?: number
+  ) => void;
+  onSelectTransitionCut: (toClipId: string, seekTimeMs: number) => void;
   onSplitClipDirect: (clipId: string, splitMs: number) => void;
+}
+
+function getTransitionShortCode(kind: TransitionKind): string {
+  switch (kind) {
+    case 'cross-dissolve':
+      return 'DX';
+    case 'fade-black':
+      return 'FB';
+    case 'wipe-left':
+      return 'W→';
+    case 'wipe-right':
+      return '←W';
+    case 'wipe-up':
+      return 'W↑';
+    case 'slide-left':
+      return 'S←';
+    case 'slide-right':
+      return '→S';
+    case 'whip-pan':
+      return 'WP';
+    case 'zoom-cut':
+      return 'ZM';
+    default:
+      return '';
+  }
 }
 
 export const TimelinePanel: React.FC<TimelinePanelProps> = ({
@@ -62,11 +112,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   editTool,
   zoomPxPerSec,
   workspaceMode,
+  hasCopiedClip,
   onSelectTool,
   onChangeZoom,
   onSeek,
   onSelectClip,
   onSplitAtPlayhead,
+  onCopySelectedClip,
+  onPasteClipAtPlayhead,
   onDeleteSelected,
   onDeleteGaps,
   onFreezeFrame,
@@ -79,12 +132,18 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onCycleTrackHeight,
   onAddTrack,
   onMoveClip,
+  onCommitClipMove,
   onTrimClip,
   onSlipOrSlideClip,
   onDropAssetOnTrack,
+  onDropEffectOnClip,
+  onDropTransitionBetweenClips,
+  onSelectTransitionCut,
   onSplitClipDirect,
 }) => {
   const scrollRef = React.useRef<HTMLDivElement>(null);
+  const [dropTargetClipId, setDropTargetClipId] = React.useState<string | null>(null);
+  const [dropTargetSeamKey, setDropTargetSeamKey] = React.useState<string | null>(null);
   const durationMs = Math.max(15000, getProjectDurationMs(project.clips) + 4000);
   const timelineWidthPx = Math.max(820, Math.round((durationMs / 1000) * zoomPxPerSec));
 
@@ -138,6 +197,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     };
 
     const onMouseUp = () => {
+      const st = dragStateRef.current;
+      if (st?.kind === 'move' && st.clipId && st.origStartMs !== undefined && st.origTrackId) {
+        onCommitClipMove(st.clipId, st.origStartMs, st.origTrackId);
+      }
       dragStateRef.current = null;
     };
 
@@ -147,7 +210,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
     };
-  }, [zoomPxPerSec, onSeek, onMoveClip, onTrimClip, onSlipOrSlideClip]);
+  }, [zoomPxPerSec, onSeek, onMoveClip, onCommitClipMove, onTrimClip, onSlipOrSlideClip]);
 
   const orderedTracks = [...project.tracks].sort((a, b) => a.order - b.order);
 
@@ -229,11 +292,33 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           <button
             type="button"
             onClick={onSplitAtPlayhead}
-            title="Split clip at playhead"
+            title="Split clip at playhead (S)"
             className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
           >
             <Scissors className="w-3 h-3" />
             <span>Split</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={selectedClipIds.length === 0}
+            onClick={onCopySelectedClip}
+            title="Copy selected clip (Ctrl+C)"
+            className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 disabled:opacity-40 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
+          >
+            <Copy className="w-3 h-3" />
+            <span>Copy</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!hasCopiedClip}
+            onClick={onPasteClipAtPlayhead}
+            title="Paste clip at playhead (Ctrl+V)"
+            className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 disabled:opacity-40 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
+          >
+            <ClipboardPaste className="w-3 h-3" />
+            <span>Paste</span>
           </button>
 
           <button
@@ -461,6 +546,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   key={mk.id}
                   type="button"
                   title={`${mk.label} (${formatTimecode(mk.timeMs, project.settings.fps)})`}
+                  onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSeek(mk.timeMs);
@@ -474,15 +560,93 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             {/* Track Lanes */}
             {orderedTracks.map((track) => {
               const trackClips = project.clips.filter((c) => c.trackId === track.id);
+              const adjacentPairs =
+                track.kind !== 'audio' ? findAdjacentClipPairs(trackClips, track.id) : [];
               const hPx = getTrackHeightPx(track.heightMode);
+
+              const parseTransitionDrop = (
+                dt: DataTransfer
+              ): { kind: TransitionKind; durationMs?: number } | null => {
+                const raw = dt.getData('application/x-cutbench-transition');
+                if (raw) {
+                  try {
+                    return JSON.parse(raw) as {
+                      kind: TransitionKind;
+                      durationMs?: number;
+                    };
+                  } catch {
+                    return null;
+                  }
+                }
+                const plain = dt.getData('text/plain') as TransitionKind;
+                if (TRANSITION_PRESETS.some((p) => p.kind === plain)) {
+                  return { kind: plain };
+                }
+                return null;
+              };
+
               return (
                 <div
                   key={track.id}
                   data-testid={`track-lane-${track.id}`}
                   style={{ height: `${hPx}px` }}
-                  onDragOver={(e) => e.preventDefault()}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (
+                      !track.locked &&
+                      track.kind !== 'audio' &&
+                      e.dataTransfer.types.includes('application/x-cutbench-transition') &&
+                      scrollRef.current
+                    ) {
+                      const rect = scrollRef.current.getBoundingClientRect();
+                      const relX = e.clientX - rect.left + scrollRef.current.scrollLeft;
+                      const pair = findNearestAdjacentPairAtTime(
+                        trackClips,
+                        track.id,
+                        pxToMs(relX),
+                        1200
+                      );
+                      setDropTargetSeamKey(
+                        pair ? `${pair.fromClip.id}-${pair.toClip.id}` : null
+                      );
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDropTargetSeamKey(null);
+                    }
+                  }}
                   onDrop={(e) => {
                     e.preventDefault();
+                    if (
+                      !track.locked &&
+                      track.kind !== 'audio' &&
+                      e.dataTransfer.types.includes('application/x-cutbench-transition') &&
+                      scrollRef.current
+                    ) {
+                      const parsed = parseTransitionDrop(e.dataTransfer);
+                      setDropTargetSeamKey(null);
+                      if (parsed) {
+                        const rect = scrollRef.current.getBoundingClientRect();
+                        const relX = e.clientX - rect.left + scrollRef.current.scrollLeft;
+                        const pair = findNearestAdjacentPairAtTime(
+                          trackClips,
+                          track.id,
+                          pxToMs(relX),
+                          1200
+                        );
+                        if (pair) {
+                          onDropTransitionBetweenClips(
+                            pair.fromClip.id,
+                            pair.toClip.id,
+                            parsed.kind,
+                            parsed.durationMs
+                          );
+                          return;
+                        }
+                      }
+                    }
+
                     const assetId = e.dataTransfer.getData('application/x-cutbench-asset');
                     if (!assetId || !scrollRef.current) return;
                     const rect = scrollRef.current.getBoundingClientRect();
@@ -502,12 +666,118 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     );
                     const leftPx = msToPx(clip.startMs);
                     const widthPx = Math.max(26, msToPx(clip.durationMs));
+                    const isFxDropTarget = dropTargetClipId === clip.id;
+                    const activeFxCount = clip.effects.filter((fx) => fx.enabled).length;
+                    const hasLut = Boolean(clip.color.lutId);
+
+                    const hasEffectPayload = (dt: DataTransfer) =>
+                      dt.types.includes('application/x-cutbench-effect-chain') ||
+                      dt.types.includes('application/x-cutbench-single-effect') ||
+                      dt.types.includes('application/x-cutbench-lut');
 
                     return (
                       <div
                         key={clip.id}
                         data-testid={`timeline-clip-${clip.id}`}
                         style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
+                        onDragOver={(e) => {
+                          if (track.locked || track.kind === 'audio') return;
+                          if (hasEffectPayload(e.dataTransfer)) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect = 'copy';
+                            if (dropTargetClipId !== clip.id) {
+                              setDropTargetClipId(clip.id);
+                            }
+                            return;
+                          }
+                          if (
+                            e.dataTransfer.types.includes('application/x-cutbench-transition') &&
+                            scrollRef.current
+                          ) {
+                            const rect = scrollRef.current.getBoundingClientRect();
+                            const relX = e.clientX - rect.left + scrollRef.current.scrollLeft;
+                            const pair = findNearestAdjacentPairAtTime(
+                              trackClips,
+                              track.id,
+                              pxToMs(relX),
+                              1200
+                            );
+                            if (pair) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.dataTransfer.dropEffect = 'copy';
+                              setDropTargetSeamKey(`${pair.fromClip.id}-${pair.toClip.id}`);
+                            }
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          if (
+                            dropTargetClipId === clip.id &&
+                            !e.currentTarget.contains(e.relatedTarget as Node | null)
+                          ) {
+                            setDropTargetClipId(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (track.locked || track.kind === 'audio') return;
+
+                          if (
+                            e.dataTransfer.types.includes('application/x-cutbench-transition') &&
+                            scrollRef.current
+                          ) {
+                            const parsed = parseTransitionDrop(e.dataTransfer);
+                            setDropTargetSeamKey(null);
+                            if (parsed) {
+                              const rect = scrollRef.current.getBoundingClientRect();
+                              const relX = e.clientX - rect.left + scrollRef.current.scrollLeft;
+                              const pair = findNearestAdjacentPairAtTime(
+                                trackClips,
+                                track.id,
+                                pxToMs(relX),
+                                1200
+                              );
+                              if (pair) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onDropTransitionBetweenClips(
+                                  pair.fromClip.id,
+                                  pair.toClip.id,
+                                  parsed.kind,
+                                  parsed.durationMs
+                                );
+                                return;
+                              }
+                            }
+                          }
+
+                          const chainId = e.dataTransfer.getData('application/x-cutbench-effect-chain');
+                          const singleRaw = e.dataTransfer.getData('application/x-cutbench-single-effect');
+                          const lutId = e.dataTransfer.getData('application/x-cutbench-lut');
+                          if (!chainId && !singleRaw && !lutId) return;
+
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDropTargetClipId(null);
+                          onSelectClip(clip.id, false);
+
+                          if (chainId) {
+                            const mode =
+                              e.dataTransfer.getData('application/x-cutbench-apply-mode') === 'append'
+                                ? 'append'
+                                : 'replace';
+                            onDropEffectOnClip(clip.id, { kind: 'chain', presetId: chainId, mode });
+                          } else if (singleRaw) {
+                            try {
+                              const effect = JSON.parse(singleRaw);
+                              onDropEffectOnClip(clip.id, { kind: 'single', effect });
+                            } catch {
+                              // Ignore malformed drag payload
+                            }
+                          } else if (lutId) {
+                            onDropEffectOnClip(clip.id, { kind: 'lut', lutId });
+                          }
+                        }}
                         onMouseDown={(e) => {
                           e.stopPropagation();
                           if (track.locked) return;
@@ -536,10 +806,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             };
                           }
                         }}
-                        className={`absolute top-1 bottom-1 rounded border overflow-hidden cursor-grab active:cursor-grabbing flex flex-col justify-between px-1.5 py-0.5 ${getClipColorClasses(
-                          track.kind,
-                          isSelected
-                        )}`}
+                        className={`absolute top-1 bottom-1 rounded border overflow-hidden cursor-grab active:cursor-grabbing flex flex-col justify-between px-1.5 py-0.5 transition-shadow ${
+                          isFxDropTarget
+                            ? 'border-amber-400 bg-amber-500/35 ring-2 ring-amber-400 shadow-lg z-10'
+                            : getClipColorClasses(track.kind, isSelected)
+                        }`}
                       >
                         {/* Left Trim Handle */}
                         <div
@@ -564,7 +835,21 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             {clip.freezeFrameMs !== null ? '❄ ' : ''}
                             {clip.label}
                           </span>
-                          <span className="text-[9px] font-mono-tabular opacity-75 shrink-0">
+                          <span className="text-[9px] font-mono-tabular opacity-85 shrink-0 flex items-center gap-1">
+                            {isFxDropTarget && (
+                              <span className="px-1 py-0.2 rounded bg-amber-500 text-zinc-950 font-bold">
+                                Drop FX
+                              </span>
+                            )}
+                            {(activeFxCount > 0 || hasLut) && !isFxDropTarget && (
+                              <span className="px-1 rounded bg-black/35 text-amber-300">
+                                {hasLut && activeFxCount > 0
+                                  ? `LUT+${activeFxCount}`
+                                  : hasLut
+                                  ? 'LUT'
+                                  : `FX·${activeFxCount}`}
+                              </span>
+                            )}
                             {clip.speed.rate !== 1 ? `${clip.speed.rate}x ` : ''}
                             {kfCount > 0 ? `◆${kfCount}` : ''}
                           </span>
@@ -581,9 +866,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                   className="flex-1 bg-emerald-300 rounded-t-[1px]"
                                 />
                               ))
-                            ) : asset?.sourceUrl && track.kind === 'video' ? (
+                            ) : (asset?.thumbnailUrl || asset?.sourceUrl) && track.kind === 'video' ? (
                               <img
-                                src={asset.sourceUrl}
+                                src={asset.thumbnailUrl || asset.sourceUrl}
                                 alt=""
                                 referrerPolicy="no-referrer"
                                 className="h-full w-full object-cover rounded-[2px] opacity-55"
@@ -607,6 +892,102 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                           }}
                           className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-amber-400/80 z-10"
                         />
+                      </div>
+                    );
+                  })}
+                  {adjacentPairs.map((pair) => {
+                    const seamKey = `${pair.fromClip.id}-${pair.toClip.id}`;
+                    const isSeamHovered = dropTargetSeamKey === seamKey;
+                    const activeKind = pair.toClip.transitionIn;
+                    const hasTransition = activeKind !== 'none';
+                    const presetMeta = TRANSITION_PRESETS.find((p) => p.kind === activeKind);
+                    const trSpanPx = hasTransition
+                      ? Math.max(20, msToPx(pair.toClip.transitionDurationMs))
+                      : 0;
+
+                    return (
+                      <div
+                        key={seamKey}
+                        data-testid={`transition-seam-${seamKey}`}
+                        style={{ left: `${msToPx(pair.cutTimeMs)}px` }}
+                        onDragOver={(e) => {
+                          if (
+                            !track.locked &&
+                            e.dataTransfer.types.includes('application/x-cutbench-transition')
+                          ) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect = 'copy';
+                            if (dropTargetSeamKey !== seamKey) {
+                              setDropTargetSeamKey(seamKey);
+                            }
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          if (
+                            dropTargetSeamKey === seamKey &&
+                            !e.currentTarget.contains(e.relatedTarget as Node | null)
+                          ) {
+                            setDropTargetSeamKey(null);
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (track.locked) return;
+                          const parsed = parseTransitionDrop(e.dataTransfer);
+                          setDropTargetSeamKey(null);
+                          if (!parsed) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onDropTransitionBetweenClips(
+                            pair.fromClip.id,
+                            pair.toClip.id,
+                            parsed.kind,
+                            parsed.durationMs
+                          );
+                        }}
+                        className="absolute top-0 bottom-0 -translate-x-1/2 w-8 flex items-center justify-center z-15 pointer-events-auto"
+                      >
+                        {hasTransition && (
+                          <div
+                            style={{
+                              width: `${trSpanPx}px`,
+                              left: '50%',
+                            }}
+                            className="absolute top-1 bottom-1 bg-amber-400/20 border-x border-amber-400/45 pointer-events-none"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          title={
+                            hasTransition
+                              ? `${presetMeta?.label ?? activeKind} (${pair.toClip.transitionDurationMs}ms) — Click to preview, or drop transition to replace`
+                              : `Cut seam: ${pair.fromClip.label} → ${pair.toClip.label} (drop transition here)`
+                          }
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectTransitionCut(
+                              pair.toClip.id,
+                              pair.cutTimeMs +
+                                Math.round(
+                                  (hasTransition ? pair.toClip.transitionDurationMs : 200) * 0.5
+                                )
+                            );
+                          }}
+                          className={`relative px-1.5 py-0.5 rounded text-[9px] font-bold transition-all shadow-sm ${
+                            isSeamHovered
+                              ? 'bg-amber-400 text-zinc-950 ring-2 ring-amber-300 scale-110'
+                              : hasTransition
+                              ? 'bg-amber-500 text-zinc-950 hover:bg-amber-400'
+                              : 'w-2 h-6 px-0 rounded-full bg-zinc-500/40 hover:bg-amber-400/80 text-transparent'
+                          }`}
+                        >
+                          {isSeamHovered
+                            ? 'Drop'
+                            : hasTransition
+                            ? getTransitionShortCode(activeKind)
+                            : '·'}
+                        </button>
                       </div>
                     );
                   })}

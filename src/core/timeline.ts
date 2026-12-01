@@ -799,6 +799,42 @@ export function parseCubeLut(cubeText: string): {
 }
 
 /**
+ * Deep-clones a timeline clip for Ctrl+C / Ctrl+V clip copy/paste at the target time/track.
+ */
+export function duplicateClipAtTime(
+  clip: TimelineClip,
+  targetStartMs: number,
+  targetTrackId?: string
+): TimelineClip {
+  const clonedKeyframes: TimelineClip['keyframes'] = {};
+  (Object.keys(clip.keyframes) as KeyframeProperty[]).forEach((prop) => {
+    const arr = clip.keyframes[prop];
+    if (arr) {
+      clonedKeyframes[prop] = arr.map((k) => ({ ...k, id: makeId('kf') }));
+    }
+  });
+
+  return {
+    ...clip,
+    id: makeId('clip'),
+    trackId: targetTrackId ?? clip.trackId,
+    label: clip.label.endsWith(' (Copy)') ? clip.label : `${clip.label} (Copy)`,
+    startMs: Math.max(0, Math.round(targetStartMs)),
+    speed: {
+      ...clip.speed,
+      curvePoints: clip.speed.curvePoints.map((pt) => ({ ...pt })),
+    },
+    transform: { ...clip.transform },
+    keyframes: clonedKeyframes,
+    color: { ...clip.color },
+    keying: { ...clip.keying },
+    effects: clip.effects.map((fx) => ({ ...fx, id: makeId('fx') })),
+    audio: { ...clip.audio },
+    text: clip.text ? { ...clip.text } : undefined,
+  };
+}
+
+/**
  * Allows only empty string, browser-local blob: URLs, or bundled /src/assets/ paths.
  * Blocks external http/https URLs, javascript:, and data: URIs from untrusted project JSON.
  */
@@ -846,10 +882,14 @@ export function validateAndSanitizeProject(raw: unknown): CutbenchProject {
     .filter((m) => m && typeof m === 'object' && typeof m.id === 'string')
     .map((m) => {
       const url = typeof m.sourceUrl === 'string' ? m.sourceUrl.trim() : '';
+      const thumb = typeof m.thumbnailUrl === 'string' ? m.thumbnailUrl.trim() : '';
+      const safeThumb =
+        thumb.startsWith('data:image/jpeg;base64,') || isSafeMediaUrl(thumb) ? thumb : undefined;
       return {
         ...(m as unknown as CutbenchProject['mediaBin'][number]),
         name: typeof m.name === 'string' ? m.name.slice(0, 120) : 'Untitled Media',
         sourceUrl: isSafeMediaUrl(url) ? url : '',
+        thumbnailUrl: safeThumb,
       };
     });
 

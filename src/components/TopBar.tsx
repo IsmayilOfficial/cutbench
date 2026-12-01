@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Download,
+  FilePlus2,
   Keyboard,
   Redo2,
   SlidersHorizontal,
@@ -23,7 +24,10 @@ interface TopBarProps {
   workspaceMode: WorkspaceMode;
   onChangeWorkspaceMode: (mode: WorkspaceMode) => void;
   aspectPreset: AspectPreset;
+  canvasWidth: number;
+  canvasHeight: number;
   onChangeAspect: (preset: AspectPreset) => void;
+  onChangeCustomDimensions: (width: number, height: number) => void;
   fps: 24 | 30 | 60;
   onChangeFps: (fps: 24 | 30 | 60) => void;
   canUndo: boolean;
@@ -33,8 +37,9 @@ interface TopBarProps {
   theme: ThemeMode;
   onCycleTheme: () => void;
   lastSavedLabel: string;
+  onNewProject: () => void;
   onSaveProjectFile: () => void;
-  onLoadProjectFile: (file: File) => void;
+  onOpenProjectsModal: () => void;
   onOpenShortcuts: () => void;
   onOpenExport: () => void;
 }
@@ -45,7 +50,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   workspaceMode,
   onChangeWorkspaceMode,
   aspectPreset,
+  canvasWidth,
+  canvasHeight,
   onChangeAspect,
+  onChangeCustomDimensions,
   fps,
   onChangeFps,
   canUndo,
@@ -55,13 +63,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   theme,
   onCycleTheme,
   lastSavedLabel,
+  onNewProject,
   onSaveProjectFile,
-  onLoadProjectFile,
+  onOpenProjectsModal,
   onOpenShortcuts,
   onOpenExport,
 }) => {
-  const fileInputRef = React.useRef<HTMLInputElement>(null);
-
   return (
     <header className="h-12 px-4 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex items-center justify-between gap-4 shrink-0 hc-surface hc-border">
       {/* Zone 1: Brand + Editable Project Title */}
@@ -77,7 +84,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           aria-label="Project name"
           value={projectName}
           onChange={(e) => onRenameProject(e.target.value)}
-          className="bg-transparent text-xs font-medium text-zinc-800 dark:text-zinc-200 border border-transparent hover:border-zinc-300 dark:hover:border-zinc-700 focus:border-amber-500 rounded px-2 py-1 outline-none w-44 truncate"
+          className="bg-transparent text-xs font-medium text-zinc-800 dark:text-zinc-200 border border-transparent hover:border-zinc-300 dark:hover:border-zinc-700 focus:border-amber-500 rounded px-2 py-1 outline-none w-40 truncate"
         />
         <span className="hidden xl:inline text-[11px] text-zinc-500 dark:text-zinc-400 whitespace-nowrap font-mono-tabular">
           {lastSavedLabel}
@@ -129,6 +136,32 @@ export const TopBar: React.FC<TopBarProps> = ({
           <option value="custom">Custom</option>
         </select>
 
+        {aspectPreset === 'custom' && (
+          <div className="flex items-center gap-1">
+            <input
+              type="number"
+              aria-label="Custom canvas width"
+              min={256}
+              max={3840}
+              step={2}
+              value={canvasWidth}
+              onChange={(e) => onChangeCustomDimensions(Number(e.target.value), canvasHeight)}
+              className="w-14 h-7 px-1.5 text-[11px] rounded bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 font-mono-tabular outline-none focus:border-amber-500"
+            />
+            <span className="text-[10px] text-zinc-500">×</span>
+            <input
+              type="number"
+              aria-label="Custom canvas height"
+              min={256}
+              max={3840}
+              step={2}
+              value={canvasHeight}
+              onChange={(e) => onChangeCustomDimensions(canvasWidth, Number(e.target.value))}
+              className="w-14 h-7 px-1.5 text-[11px] rounded bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 font-mono-tabular outline-none focus:border-amber-500"
+            />
+          </div>
+        )}
+
         <select
           aria-label="Timeline frame rate"
           value={fps}
@@ -155,7 +188,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           type="button"
           aria-label="Redo"
-          title="Redo (Ctrl+Shift+Z)"
+          title="Redo (Ctrl+Y)"
           disabled={!canRedo}
           onClick={onRedo}
           className="p-1.5 rounded-md text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-35 disabled:pointer-events-none"
@@ -166,30 +199,28 @@ export const TopBar: React.FC<TopBarProps> = ({
 
       {/* Zone 3: Project IO, Theme, Shortcuts, Primary Export CTA */}
       <div className="flex items-center gap-1.5 shrink-0">
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".json,.cutbench.json"
-          className="hidden"
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) onLoadProjectFile(file);
-            e.target.value = '';
-          }}
-        />
         <button
           type="button"
-          aria-label="Open project file"
-          title="Open .cutbench.json"
-          onClick={() => fileInputRef.current?.click()}
+          aria-label="New blank project"
+          title="New Project"
+          onClick={onNewProject}
+          className="p-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
+        >
+          <FilePlus2 className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          aria-label="Open project manager"
+          title="Open Saved Project (IndexedDB / JSON)"
+          onClick={onOpenProjectsModal}
           className="p-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
         >
           <FolderOpen className="w-3.5 h-3.5" />
         </button>
         <button
           type="button"
-          aria-label="Download project JSON"
-          title="Save .cutbench.json"
+          aria-label="Save project to IndexedDB"
+          title="Save Project (IndexedDB)"
           onClick={onSaveProjectFile}
           className="p-1.5 rounded-md text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
         >

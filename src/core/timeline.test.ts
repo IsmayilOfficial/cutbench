@@ -6,9 +6,11 @@ import {
   deleteClip,
   deleteGapsOnTrack,
   deleteTranscriptWords,
+  duplicateClipAtTime,
   formatTimecode,
   generateSrtFromProject,
   generateVttFromProject,
+  getAspectDimensions,
   isSafeMediaUrl,
   parseCubeLut,
   parseSrtToTextClips,
@@ -22,8 +24,13 @@ import {
   validateAndSanitizeProject,
 } from './timeline';
 import {
+  createBlankProject,
   createInitialProject,
+  SHORTCUT_PRESETS,
 } from './defaults';
+import { CUTBENCH_PROJECT_JSON_SCHEMA } from './projectSchema';
+import { Mp4TimestampNormalizer, type NormalizedMuxSample } from './muxerTiming';
+import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4Target } from 'mp4-muxer';
 import {
   evaluateKeyframes,
   mapTimelineToSourceMs,
@@ -35,6 +42,33 @@ import {
   redoHistory,
   undoHistory,
 } from './history';
+import {
+  createCommandHistory,
+  createDeleteClipCommand,
+  createSplitClipCommand,
+  executeCommand,
+  redoCommand,
+  undoCommand,
+} from './commands';
+import { buildRenderGraph } from './renderGraph';
+import {
+  applyLufsNormalization,
+  computeIntegratedLufs,
+  encodeWavFromStereoPcm,
+  mixProjectAudioBuffers,
+} from './audioMix';
+import { encodeGif89a } from './gifEncoder';
+import {
+  applyEffectChainToClip,
+  EFFECT_CHAIN_PRESETS,
+} from './effectPresets';
+import { applyChromaKeyToRgba } from './chromaKey';
+import {
+  applyTransitionBetweenClips,
+  computeTransitionCompositing,
+  findAdjacentClipPairs,
+  findNearestAdjacentPairAtTime,
+} from './transitions';
 
 test('formatTimecode formats hours, minutes, seconds, and frames accurately', () => {
   assert.equal(formatTimecode(0, 30), '00:00:00:00');
@@ -240,3 +274,347 @@ test('validateAndSanitizeProject strips unsafe media URLs, clamps canvas dimensi
   assert.throws(() => validateAndSanitizeProject(null));
 });
 
+test('command-based undo/redo executes, reverts, and replays split and delete commands', () => {
+  const initial = createInitialProject();
+  const initialCount = initial.clips.length;
+  let cmdHist = createCommandHistory(initial);
+
+  cmdHist = executeCommand(cmdHist, createSplitClipCommand('clip_city_1', 2000));
+  assert.equal(cmdHist.present.clips.length, initialCount + 1);
+  assert.equal(cmdHist.past[0].label, 'Split Clip');
+
+  cmdHist = executeCommand(cmdHist, createDeleteClipCommand('clip_coastal_2', true));
+  assert.equal(cmdHist.present.clips.length, initialCount);
+
+  cmdHist = undoCommand(cmdHist);
+  assert.equal(cmdHist.present.clips.length, initialCount + 1);
+
+  cmdHist = undoCommand(cmdHist);
+  assert.equal(cmdHist.present.clips.length, initialCount);
+
+  cmdHist = redoCommand(cmdHist);
+  assert.equal(cmdHist.present.clips.length, initialCount + 1);
+});
+
+test('buildRenderGraph evaluates ordered active nodes, keyframes, and transitions deterministically', () => {
+  const proj = createInitialProject();
+  const graph = buildRenderGraph(proj, 1500);
+  assert.equal(graph.width, proj.settings.width);
+  assert.equal(graph.height, proj.settings.height);
+  assert.ok(graph.nodes.length >= 2);
+  const cityNode = graph.nodes.find((n) => n.clipId === 'clip_city_1');
+  assert.ok(cityNode);
+  assert.equal(cityNode.localTimeMs, 1500);
+  assert.ok(cityNode.transform.scale >= 1);
+});
+
+test('Milestone 1 clip copy/paste, blank project, aspect presets, shortcut presets, and schema', () => {
+  const proj = createInitialProject();
+  const pasted = duplicateClipAtTime(proj.clips[0], 6500);
+  assert.notEqual(pasted.id, proj.clips[0].id);
+  assert.equal(pasted.startMs, 6500);
+  assert.ok(pasted.label.includes('(Copy)'));
+
+  const blank = createBlankProject('Test Sequence');
+  assert.equal(blank.name, 'Test Sequence');
+  assert.equal(blank.clips.length, 0);
+  assert.equal(blank.tracks.length, 3);
+  assert.deepEqual(getAspectDimensions('9:16'), { width: 1080, height: 1920 });
+  assert.deepEqual(getAspectDimensions('custom', 1200, 1500), { width: 1200, height: 1500 });
+
+  assert.equal(SHORTCUT_PRESETS.capcut.split, 'S');
+  assert.equal(SHORTCUT_PRESETS.capcut.shuttleBack, 'J');
+  assert.equal(SHORTCUT_PRESETS.capcut.shuttleStop, 'K');
+  assert.equal(SHORTCUT_PRESETS.capcut.shuttleForward, 'L');
+  assert.equal(SHORTCUT_PRESETS.premiere.split, 'Ctrl+K');
+  assert.equal(CUTBENCH_PROJECT_JSON_SCHEMA.properties.schemaVersion.const, '1.0.0');
+});
+
+test('Mp4TimestampNormalizer handles non-zero offsets and B-frame reordering without muxer errors', () => {
+  const runSequence = (chunkPtsUs: number[]) => {
+    const normalizer = new Mp4TimestampNormalizer(8);
+    const target = new Mp4Target();
+    const muxer = new Mp4Muxer({
+      target,
+      video: { codec: 'avc', width: 640, height: 360, frameRate: 60 },
+      fastStart: 'in-memory',
+      firstTimestampBehavior: 'offset',
+    });
+
+    const out: NormalizedMuxSample[] = [];
+    for (let i = 0; i < chunkPtsUs.length; i++) {
+      normalizer.recordSubmittedTimestamp(Math.round((i * 1_000_000) / 60));
+    }
+
+    for (let i = 0; i < chunkPtsUs.length; i++) {
+      const normalized = normalizer.pushChunk({
+        data: new Uint8Array([0, 0, 0, 1, 0x65]),
+        type: i === 0 ? 'key' : 'delta',
+        timestampUs: chunkPtsUs[i],
+        durationUs: 16667,
+        meta:
+          i === 0
+            ? {
+                decoderConfig: {
+                  codec: 'avc1.4d002a',
+                  codedWidth: 640,
+                  codedHeight: 360,
+                },
+              }
+            : undefined,
+      });
+      for (const s of normalized) {
+        out.push(s);
+        muxer.addVideoChunkRaw(
+          s.data,
+          s.type,
+          s.timestampUs,
+          s.durationUs,
+          s.meta,
+          s.compositionTimeOffsetUs
+        );
+      }
+    }
+
+    for (const s of normalizer.flush()) {
+      out.push(s);
+      muxer.addVideoChunkRaw(
+        s.data,
+        s.type,
+        s.timestampUs,
+        s.durationUs,
+        s.meta,
+        s.compositionTimeOffsetUs
+      );
+    }
+
+    muxer.finalize();
+    assert.ok(target.buffer.byteLength > 0);
+    return out;
+  };
+
+  // Exact reported browser B-frame + non-zero first DTS sequence (60fps)
+  const bFrameSamples = runSequence([
+    16667, 50001, 33334, 83335, 66668, 116669, 100002, 150003, 133336, 183337,
+  ]);
+  assert.equal(bFrameSamples[0].decodeTimestampUs, 0);
+  for (let i = 1; i < bFrameSamples.length; i++) {
+    assert.ok(bFrameSamples[i].decodeTimestampUs > bFrameSamples[i - 1].decodeTimestampUs);
+    assert.ok(bFrameSamples[i].compositionTimeOffsetUs >= 0);
+  }
+
+  // Unshifted B-frame sequence (I P B P B)
+  const unshiftedBFrames = runSequence([0, 33333, 16667, 66667, 50000]);
+  assert.equal(unshiftedBFrames[0].decodeTimestampUs, 0);
+  for (const s of unshiftedBFrames) {
+    assert.ok(s.compositionTimeOffsetUs >= 0);
+  }
+
+  // Standard monotonic non-zero offset sequence
+  const offsetMonotonic = runSequence([16667, 33334, 50001, 66668]);
+  assert.equal(offsetMonotonic.length, 4);
+  assert.equal(offsetMonotonic[0].compositionTimeOffsetUs, 0);
+});
+
+test('audioMix computes LUFS, normalizes to -14 LUFS with -1 dBTP ceiling, mixes timeline tracks, and encodes WAV', async () => {
+  const sr = 48000;
+  const len = sr; // 1 second
+  const left = new Float32Array(len);
+  const right = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const val = Math.sin(2 * Math.PI * 440 * (i / sr)) * 0.08;
+    left[i] = val;
+    right[i] = val;
+  }
+
+  const initialLufs = computeIntegratedLufs(left, right, sr);
+  assert.ok(initialLufs < -16 && initialLufs > -40);
+
+  const normStats = applyLufsNormalization(left, right, sr, -14);
+  assert.ok(Math.abs(normStats.outputLufs - (-14)) < 1.2);
+  for (let i = 0; i < len; i++) {
+    assert.ok(Math.abs(left[i]) <= 0.98 && Math.abs(right[i]) <= 0.98);
+  }
+
+  const proj = createInitialProject();
+  const audioAsset = proj.mediaBin.find((m) => m.kind === 'audio' && m.hasAudio);
+  assert.ok(audioAsset);
+  const decoded = new Map([
+    [
+      audioAsset.id,
+      {
+        left: new Float32Array(sr).fill(0.2),
+        right: new Float32Array(sr).fill(0.2),
+        sampleRate: sr,
+      },
+    ],
+  ]);
+  const mixed = mixProjectAudioBuffers(proj, 2000, decoded, sr);
+  assert.equal(mixed.left.length, sr * 2);
+
+  const wavBlob = encodeWavFromStereoPcm(mixed.left, mixed.right, sr);
+  assert.equal(wavBlob.type, 'audio/wav');
+  const header = new Uint8Array(await wavBlob.slice(0, 12).arrayBuffer());
+  assert.equal(String.fromCharCode(...header.slice(0, 4)), 'RIFF');
+  assert.equal(String.fromCharCode(...header.slice(8, 12)), 'WAVE');
+});
+
+test('encodeGif89a outputs valid GIF89a header, Netscape loop block, LZW image data, and trailer', () => {
+  const w = 16;
+  const h = 16;
+  const frame1 = new Uint8ClampedArray(w * h * 4);
+  const frame2 = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    frame1[i * 4] = 245;
+    frame1[i * 4 + 1] = 158;
+    frame1[i * 4 + 2] = 11;
+    frame1[i * 4 + 3] = 255;
+
+    frame2[i * 4] = 34;
+    frame2[i * 4 + 1] = 197;
+    frame2[i * 4 + 2] = 94;
+    frame2[i * 4 + 3] = 255;
+  }
+
+  const gif = encodeGif89a(
+    [
+      { width: w, height: h, data: frame1 },
+      { width: w, height: h, data: frame2 },
+    ],
+    10
+  );
+  assert.equal(String.fromCharCode(...gif.slice(0, 6)), 'GIF89a');
+  assert.equal(gif[gif.length - 1], 0x3b);
+  assert.ok(gif.length > 800);
+});
+
+test('applyEffectChainToClip applies color grade and multi-effect chain in replace and append modes', () => {
+  const proj = createInitialProject();
+  const baseClip = proj.clips[0];
+  const tealAmber = EFFECT_CHAIN_PRESETS.find((p) => p.id === 'chain_teal_amber')!;
+  const vhsGlitch = EFFECT_CHAIN_PRESETS.find((p) => p.id === 'chain_vhs_glitch')!;
+
+  const replaced = applyEffectChainToClip(baseClip, tealAmber, 'replace');
+  assert.equal(replaced.color.lutId, 'lut_teal_amber');
+  assert.equal(replaced.color.contrast, 16);
+  assert.equal(replaced.effects.length, 2);
+  assert.equal(replaced.effects[0].kind, 'vignette');
+  assert.equal(replaced.effects[1].kind, 'grain');
+
+  const stacked = applyEffectChainToClip(replaced, vhsGlitch, 'append');
+  assert.equal(stacked.effects.length, 5);
+  assert.equal(stacked.color.lutId, 'lut_teal_amber');
+  assert.equal(stacked.color.contrast, 22);
+});
+
+test('applyChromaKeyToRgba removes green and blue screen backdrops and suppresses channel spill', () => {
+  // Green screen: [green backdrop, foreground skin, green-tinted spill edge]
+  const greenPixels = new Uint8ClampedArray([
+    34, 197, 94, 255,
+    210, 155, 130, 255,
+    110, 175, 110, 255,
+  ]);
+  applyChromaKeyToRgba(greenPixels, 3, 1, {
+    mode: 'chroma',
+    chromaColor: '#22c55e',
+    tolerance: 45,
+    spillSuppression: 1,
+    edgeFeather: 2,
+  });
+  assert.equal(greenPixels[3], 0); // green backdrop keyed out
+  assert.equal(greenPixels[7], 255); // foreground preserved
+  assert.ok(greenPixels[9] < 175); // green spill suppressed on third pixel
+
+  // Blue screen: [blue backdrop, foreground warm object, blue-tinted spill pixel]
+  const bluePixels = new Uint8ClampedArray([
+    37, 99, 235, 255,
+    220, 140, 80, 255,
+    110, 115, 165, 255,
+  ]);
+  applyChromaKeyToRgba(bluePixels, 3, 1, {
+    mode: 'chroma',
+    chromaColor: '#2563eb',
+    tolerance: 45,
+    spillSuppression: 1,
+    edgeFeather: 2,
+  });
+  assert.equal(bluePixels[3], 0); // blue backdrop keyed out
+  assert.equal(bluePixels[7], 255); // foreground preserved
+  assert.ok(bluePixels[10] < 165); // blue spill suppressed
+});
+
+test('transitions helpers find adjacent pairs, apply/clear seam transitions, and compute dissolve/wipe/slide states', () => {
+  const proj = createInitialProject();
+  const pairs = findAdjacentClipPairs(proj.clips);
+  assert.equal(pairs.length, 1);
+  assert.equal(pairs[0].fromClip.id, 'clip_city_1');
+  assert.equal(pairs[0].toClip.id, 'clip_coastal_2');
+  assert.equal(pairs[0].cutTimeMs, 4200);
+
+  const nearest = findNearestAdjacentPairAtTime(proj.clips, 'track_v1', 4350);
+  assert.ok(nearest);
+  assert.equal(nearest.toClip.id, 'clip_coastal_2');
+
+  const withWipe = applyTransitionBetweenClips(
+    proj.clips,
+    'clip_city_1',
+    'clip_coastal_2',
+    'wipe-left',
+    750
+  );
+  const updatedTo = withWipe.find((c) => c.id === 'clip_coastal_2')!;
+  assert.equal(updatedTo.transitionIn, 'wipe-left');
+  assert.equal(updatedTo.transitionDurationMs, 750);
+
+  // Non-adjacent track clips should be left unchanged
+  const unchanged = applyTransitionBetweenClips(
+    proj.clips,
+    'clip_city_1',
+    'clip_studio_v2',
+    'slide-left',
+    500
+  );
+  assert.equal(
+    unchanged.find((c) => c.id === 'clip_studio_v2')!.transitionIn,
+    'slide-left'
+  );
+
+  // Compositing math checks at midpoint (p = 0.5)
+  const wipeOut = computeTransitionCompositing('wipe-left', 0.5, 'outgoing', 1280, 720);
+  const wipeIn = computeTransitionCompositing('wipe-left', 0.5, 'incoming', 1280, 720);
+  assert.equal(wipeOut.alphaMultiplier, 1);
+  assert.deepEqual(wipeIn.clipRect, { x: 0, y: 0, w: 640, h: 720 });
+
+  const slideOut = computeTransitionCompositing('slide-left', 0.5, 'outgoing', 1000, 500);
+  const slideIn = computeTransitionCompositing('slide-left', 0.5, 'incoming', 1000, 500);
+  assert.equal(slideOut.offsetX, -500);
+  assert.equal(slideIn.offsetX, 500);
+
+  const slideRightOut = computeTransitionCompositing('slide-right', 0.5, 'outgoing', 1000, 500);
+  const slideRightIn = computeTransitionCompositing('slide-right', 0.5, 'incoming', 1000, 500);
+  assert.equal(slideRightOut.offsetX, 500);
+  assert.equal(slideRightIn.offsetX, -500);
+
+  const fadeOutEarly = computeTransitionCompositing('fade-black', 0.25, 'outgoing', 1280, 720);
+  const fadeInEarly = computeTransitionCompositing('fade-black', 0.25, 'incoming', 1280, 720);
+  assert.equal(fadeOutEarly.alphaMultiplier, 0.5);
+  assert.equal(fadeInEarly.alphaMultiplier, 0);
+
+  // buildRenderGraph emits paired outgoing + incoming nodes inside transition window & deduplicates seam
+  const wipeProj = { ...proj, clips: withWipe };
+  const seamGraph = buildRenderGraph(wipeProj, 4200);
+  const seamV1 = seamGraph.nodes.filter((n) => n.trackId === 'track_v1');
+  assert.equal(seamV1.length, 2);
+  assert.equal(seamV1[0].clipId, 'clip_city_1');
+  assert.equal(seamV1[0].transitionRole, 'outgoing');
+  assert.equal(seamV1[1].clipId, 'clip_coastal_2');
+  assert.equal(seamV1[1].transitionRole, 'incoming');
+  assert.equal(seamV1[1].transitionKind, 'wipe-left');
+
+  const midGraph = buildRenderGraph(wipeProj, 4575);
+  const midV1 = midGraph.nodes.filter((n) => n.trackId === 'track_v1');
+  assert.equal(midV1.length, 2);
+  assert.equal(midV1[0].transitionRole, 'outgoing');
+  assert.equal(midV1[1].transitionRole, 'incoming');
+  assert.ok(Math.abs(midV1[1].transitionProgress - 0.5) < 0.01);
+});

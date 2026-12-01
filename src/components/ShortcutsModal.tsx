@@ -20,7 +20,14 @@ interface ShortcutsModalProps {
 
 const ACTION_LABELS: Record<ShortcutAction, string> = {
   playPause: 'Play / Pause',
+  shuttleBack: 'Shuttle Reverse / Slower (J)',
+  shuttleStop: 'Shuttle Pause (K)',
+  shuttleForward: 'Shuttle Forward / Faster (L)',
+  frameBack: 'Step Back 1 Frame',
+  frameForward: 'Step Forward 1 Frame',
   split: 'Split Clip at Playhead',
+  copyClip: 'Copy Selected Clip',
+  pasteClip: 'Paste Clip at Playhead',
   delete: 'Delete Selected Clip',
   rippleDelete: 'Ripple Delete',
   undo: 'Undo',

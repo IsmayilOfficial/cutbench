@@ -10,7 +10,17 @@ export type TrackHeightMode = 'compact' | 'standard' | 'expanded';
 export type EasingType = 'linear' | 'easeIn' | 'easeOut' | 'easeInOut' | 'bezier' | 'hold';
 export type BlendMode = 'normal' | 'multiply' | 'screen' | 'overlay' | 'darken' | 'lighten';
 export type MaskShape = 'none' | 'rectangle' | 'circle' | 'ellipse';
-export type TransitionKind = 'none' | 'cross-dissolve' | 'fade-black' | 'slide-left' | 'zoom-cut' | 'whip-pan';
+export type TransitionKind =
+  | 'none'
+  | 'cross-dissolve'
+  | 'fade-black'
+  | 'wipe-left'
+  | 'wipe-right'
+  | 'wipe-up'
+  | 'slide-left'
+  | 'slide-right'
+  | 'zoom-cut'
+  | 'whip-pan';
 
 export interface Keyframe {
   id: string;
@@ -117,6 +127,7 @@ export interface MediaAsset {
   name: string;
   kind: 'video' | 'audio' | 'image' | 'compound';
   sourceUrl: string;
+  thumbnailUrl?: string;
   durationMs: number;
   width: number;
   height: number;
@@ -227,7 +238,14 @@ export type ShortcutPreset = 'capcut' | 'premiere';
 
 export type ShortcutAction =
   | 'playPause'
+  | 'shuttleBack'
+  | 'shuttleStop'
+  | 'shuttleForward'
+  | 'frameBack'
+  | 'frameForward'
   | 'split'
+  | 'copyClip'
+  | 'pasteClip'
   | 'delete'
   | 'rippleDelete'
   | 'undo'
@@ -239,9 +257,17 @@ export type ShortcutAction =
 
 export type ShortcutMap = Record<ShortcutAction, string>;
 
+// TODO(Milestone 2: Export): Extend ExportConfig for desktop FFmpeg NVENC/QSV/AMF IPC profiles.
+// TODO(Milestone 3: Keyframes & Effects): Extend ClipEffect/Keyframe graph evaluation in renderGraph.ts.
 export interface ExportConfig {
   preset: 'tiktok' | 'youtube' | 'instagram' | 'custom';
-  format: 'video-webm' | 'still-png' | 'audio-wav' | 'image-sequence';
+  format:
+    | 'video-mp4'
+    | 'video-webm'
+    | 'still-png'
+    | 'audio-wav'
+    | 'image-gif'
+    | 'image-sequence';
   codecLabel: 'H.264 (NVENC/MF)' | 'H.265 (HEVC)' | 'AV1 (SVT-AV1)' | 'ProRes 422' | 'VP9 / WebM';
   width: number;
   height: number;
@@ -256,8 +282,11 @@ export interface ExportJob {
   filename: string;
   presetLabel: string;
   format: ExportConfig['format'];
+  config: ExportConfig;
   status: 'queued' | 'rendering' | 'completed' | 'cancelled' | 'error';
   progress: number; // 0..100
+  codecUsed?: string;
+  fallbackNotice?: string;
   downloadUrl?: string;
   fileSizeBytes?: number;
   errorMessage?: string;

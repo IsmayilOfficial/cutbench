@@ -11,6 +11,7 @@ import {
   StepBack,
   StepForward,
 } from 'lucide-react';
+import { buildRenderGraph } from '../core/renderGraph';
 import { formatTimecode } from '../core/timeline';
 import type {
   CutbenchProject,
@@ -24,19 +25,30 @@ import {
 import {
   computeScopesFromCanvas,
   drawScopeCanvas,
+  type ScopeViewMode,
 } from '../engine/scopes';
+import {
+  cacheVideoElementFrame,
+  clearDecodedFrameCache,
+} from '../engine/webcodecsDecoder';
+import type {
+  RenderWorkerInMessage,
+  RenderWorkerOutMessage,
+} from '../workers/render.worker';
 
 interface PreviewStageProps {
   project: CutbenchProject;
   playheadMs: number;
   durationMs: number;
   isPlaying: boolean;
+  playbackRate: number;
   loopEnabled: boolean;
   safeZone: SafeZonePreset;
   workspaceMode: WorkspaceMode;
   mediaCache: MediaElementCache;
   mediaTick: number;
   onTogglePlay: () => void;
+  onChangePlaybackRate: (rate: number) => void;
   onToggleLoop: () => void;
   onSeek: (ms: number) => void;
   onChangeSafeZone: (preset: SafeZonePreset) => void;
@@ -48,12 +60,14 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   playheadMs,
   durationMs,
   isPlaying,
+  playbackRate,
   loopEnabled,
   safeZone,
   workspaceMode,
   mediaCache,
   mediaTick,
   onTogglePlay,
+  onChangePlaybackRate,
   onToggleLoop,
   onSeek,
   onChangeSafeZone,
@@ -62,20 +76,81 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   const stageRef = React.useRef<HTMLDivElement>(null);
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
   const scopeCanvasRef = React.useRef<HTMLCanvasElement>(null);
+  const workerRef = React.useRef<Worker | null>(null);
+  const uploadedBitmapsRef = React.useRef<Set<string>>(new Set());
+  const revisionRef = React.useRef(0);
+
   const [showScopes, setShowScopes] = React.useState(false);
-  const [scopeMode, setScopeMode] = React.useState<'histogram' | 'waveform' | 'vectorscope'>('histogram');
+  const [scopeMode, setScopeMode] = React.useState<ScopeViewMode>('all');
   const [isFullscreen, setIsFullscreen] = React.useState(false);
+
+  const scopeConfigRef = React.useRef({ showScopes, scopeMode });
+  scopeConfigRef.current = { showScopes, scopeMode };
 
   const proxyScale = project.settings.proxyMode === 'always' ? 0.5 : 1;
 
-  // Render frame onto preview canvas whenever project, playhead, safeZone, or media loads
+  React.useEffect(() => {
+    revisionRef.current += 1;
+  }, [project]);
+
+  // Spawn dedicated OffscreenCanvas Worker once for frame-cached compositing
+  React.useEffect(() => {
+    if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') {
+      return;
+    }
+    const worker = new Worker(
+      new URL('../workers/render.worker.ts', import.meta.url),
+      { type: 'module' }
+    );
+    workerRef.current = worker;
+
+    worker.onmessage = (e: MessageEvent<RenderWorkerOutMessage>) => {
+      const canvas = canvasRef.current;
+      if (!canvas) {
+        e.data.bitmap.close();
+        return;
+      }
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) {
+        e.data.bitmap.close();
+        return;
+      }
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(e.data.bitmap, 0, 0, canvas.width, canvas.height);
+      e.data.bitmap.close();
+
+      const cfg = scopeConfigRef.current;
+      if (cfg.showScopes && scopeCanvasRef.current) {
+        const data = computeScopesFromCanvas(canvas);
+        if (data) drawScopeCanvas(scopeCanvasRef.current, data, cfg.scopeMode);
+      }
+    };
+
+    return () => {
+      worker.terminate();
+      workerRef.current = null;
+      uploadedBitmapsRef.current.clear();
+      clearDecodedFrameCache();
+    };
+  }, []);
+
+  // Recompute scopes immediately when toggling Scopes panel or switching scope mode
+  React.useEffect(() => {
+    if (!showScopes) return;
+    const canvas = canvasRef.current;
+    const scopeCanvas = scopeCanvasRef.current;
+    if (!canvas || !scopeCanvas || canvas.width === 0 || canvas.height === 0) return;
+    const data = computeScopesFromCanvas(canvas);
+    if (data) drawScopeCanvas(scopeCanvas, data, scopeMode);
+  }, [showScopes, scopeMode]);
+
+  // Upload decoded image/video frames to OffscreenCanvas Worker and trigger composite
   React.useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
 
-    // Internal logical render size capped for responsive 60fps software/iGPU playback
     const maxDim = project.settings.proxyMode === 'always' ? 640 : 1280;
     const aspect = project.settings.width / project.settings.height;
     const renderW = aspect >= 1 ? maxDim : Math.round(maxDim * aspect);
@@ -86,12 +161,97 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       canvas.height = renderH;
     }
 
+    const graph = buildRenderGraph(project, playheadMs);
+    const hasLiveVideoOrKeying = graph.nodes.some(
+      (n) => n.keying.mode !== 'none' || mediaCache.videos.has(n.mediaId)
+    );
+
+    const worker = workerRef.current;
+    if (worker && !hasLiveVideoOrKeying && typeof createImageBitmap === 'function') {
+      let cancelled = false;
+      const pendingUploads: Promise<void>[] = [];
+      for (const asset of project.mediaBin) {
+        const img = mediaCache.images.get(asset.id);
+        if (
+          img &&
+          img.complete &&
+          img.naturalWidth > 0 &&
+          !uploadedBitmapsRef.current.has(asset.id)
+        ) {
+          pendingUploads.push(
+            createImageBitmap(img).then((bmp) => {
+              if (cancelled || !workerRef.current) {
+                bmp.close();
+                return;
+              }
+              uploadedBitmapsRef.current.add(asset.id);
+              const msg: RenderWorkerInMessage = {
+                type: 'setBitmap',
+                mediaId: asset.id,
+                bitmap: bmp,
+              };
+              workerRef.current.postMessage(msg, [bmp]);
+            })
+          );
+        }
+      }
+
+      const renderMsg: RenderWorkerInMessage = {
+        type: 'render',
+        graph,
+        safeZone,
+        proxyScale,
+        revision: revisionRef.current,
+        renderW,
+        renderH,
+      };
+
+      const allAssetsUploaded = graph.nodes.every(
+        (n) => Boolean(n.text || n.stickerEmoji || uploadedBitmapsRef.current.has(n.mediaId))
+      );
+
+      if (pendingUploads.length > 0 || !allAssetsUploaded) {
+        renderProjectFrame(ctx, project, playheadMs, mediaCache, {
+          safeZone,
+          proxyScale,
+        });
+        if (showScopes && scopeCanvasRef.current) {
+          const data = computeScopesFromCanvas(canvas);
+          if (data) drawScopeCanvas(scopeCanvasRef.current, data, scopeMode);
+        }
+      }
+
+      if (pendingUploads.length > 0) {
+        void Promise.all(pendingUploads).then(() => {
+          if (!cancelled) workerRef.current?.postMessage(renderMsg);
+        });
+      } else if (allAssetsUploaded) {
+        worker.postMessage(renderMsg);
+      }
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
     renderProjectFrame(ctx, project, playheadMs, mediaCache, {
       safeZone,
       proxyScale,
     });
 
-    if (workspaceMode === 'advanced' && showScopes && scopeCanvasRef.current) {
+    for (const c of project.clips) {
+      if (playheadMs >= c.startMs && playheadMs <= c.startMs + c.durationMs) {
+        const videoEl = mediaCache.videos.get(c.mediaId);
+        if (videoEl && videoEl.readyState >= 2) {
+          void cacheVideoElementFrame(
+            `${c.mediaId}_${Math.round(playheadMs / 33)}`,
+            videoEl
+          );
+        }
+      }
+    }
+
+    if (showScopes && scopeCanvasRef.current) {
       const data = computeScopesFromCanvas(canvas);
       if (data) {
         drawScopeCanvas(scopeCanvasRef.current, data, scopeMode);
@@ -161,20 +321,20 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
             Proxy: {project.settings.proxyMode === 'always' ? 'On' : 'Auto'}
           </button>
 
-          {workspaceMode === 'advanced' && (
-            <button
-              type="button"
-              onClick={() => setShowScopes((s) => !s)}
-              className={`h-6 px-2 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
-                showScopes
-                  ? 'border-amber-500 text-amber-500 bg-amber-500/10'
-                  : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
-              }`}
-            >
-              <Activity className="w-3 h-3" />
-              <span>Scopes</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setShowScopes((s) => !s)}
+            aria-pressed={showScopes}
+            title="Toggle real-time Video Scopes (Histogram, RGB Parade, Vectorscope)"
+            className={`h-6 px-2 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
+              showScopes
+                ? 'border-amber-500 text-amber-500 bg-amber-500/10'
+                : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Activity className="w-3 h-3" />
+            <span>Scopes</span>
+          </button>
         </div>
       </div>
 
@@ -184,8 +344,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
           className="relative flex items-center justify-center max-w-full max-h-full rounded-md overflow-hidden border border-zinc-300 dark:border-zinc-800 bg-black shadow-lg"
           style={{
             aspectRatio: `${project.settings.width} / ${project.settings.height}`,
-            height: project.settings.width >= project.settings.height ? '100%' : '100%',
-            width: project.settings.width >= project.settings.height ? 'auto' : 'auto',
+            height: '100%',
+            width: 'auto',
           }}
         >
           <canvas
@@ -195,32 +355,43 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
           />
         </div>
 
-        {workspaceMode === 'advanced' && showScopes && (
-          <div className="w-56 shrink-0 h-full max-h-64 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2.5 flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-1">
-              {(['histogram', 'waveform', 'vectorscope'] as const).map((mode) => (
+        {showScopes && (
+          <aside
+            aria-label="Real-time video scopes"
+            className="w-64 shrink-0 h-full max-h-[340px] rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2 flex flex-col gap-1.5"
+          >
+            <div className="flex items-center justify-between gap-0.5">
+              {(
+                [
+                  ['all', 'All'],
+                  ['histogram', 'Hist'],
+                  ['parade', 'Parade'],
+                  ['vectorscope', 'Vector'],
+                  ['waveform', 'Wave'],
+                ] as const
+              ).map(([mode, label]) => (
                 <button
                   key={mode}
                   type="button"
                   onClick={() => setScopeMode(mode)}
-                  className={`flex-1 py-1 text-[10px] font-medium rounded capitalize ${
+                  className={`flex-1 py-1 text-[10px] font-medium rounded ${
                     scopeMode === mode
-                      ? 'bg-amber-500 text-zinc-950'
+                      ? 'bg-amber-500 text-zinc-950 font-semibold'
                       : 'text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                   }`}
                 >
-                  {mode === 'vectorscope' ? 'Vector' : mode}
+                  {label}
                 </button>
               ))}
             </div>
             <canvas
               ref={scopeCanvasRef}
-              width={200}
-              height={150}
+              width={240}
+              height={scopeMode === 'all' ? 280 : 190}
               data-testid="scopes-canvas"
               className="w-full flex-1 rounded bg-zinc-950 border border-zinc-800"
             />
-          </div>
+          </aside>
         )}
       </div>
 
@@ -280,6 +451,31 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
+          <div
+            role="group"
+            aria-label="Preview playback speed"
+            className="flex items-center rounded border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-900 p-0.5 mr-1"
+          >
+            {[0.5, 1, 2].map((rate) => (
+              <button
+                key={rate}
+                type="button"
+                onClick={() => onChangePlaybackRate(rate)}
+                className={`px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold rounded transition-colors ${
+                  playbackRate === rate
+                    ? 'bg-amber-500 text-zinc-950'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                }`}
+              >
+                {rate}x
+              </button>
+            ))}
+            {playbackRate < 0 && (
+              <span className="px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold text-amber-400">
+                {playbackRate}x
+              </span>
+            )}
+          </div>
           <button
             type="button"
             aria-label="Toggle loop playback"
