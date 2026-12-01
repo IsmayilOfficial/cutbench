@@ -52,6 +52,20 @@ export interface ClipSpeedConfig {
   curvePoints: SpeedCurvePoint[];
 }
 
+export interface MaskPoint {
+  id: string;
+  x: number; // normalized 0..1 relative to clip frame width (0 = left, 1 = right)
+  y: number; // normalized 0..1 relative to clip frame height (0 = top, 1 = bottom)
+}
+
+export interface ClipMask {
+  shape: MaskShape;
+  mode: 'reveal' | 'hide';
+  featherPx: number; // 0..60 px
+  opacity: number; // 0..1
+  points: MaskPoint[];
+}
+
 export interface ClipTransform {
   x: number; // normalized offset -1..1 relative to canvas width
   y: number; // normalized offset -1..1 relative to canvas height
@@ -65,6 +79,7 @@ export interface ClipTransform {
   cropLeft: number;   // 0..0.45
   maskShape: MaskShape;
   maskFeather: number; // 0..40 px
+  mask?: ClipMask;
 }
 
 export interface ClipColorGrade {
@@ -91,7 +106,15 @@ export interface ClipKeying {
 
 export interface ClipEffect {
   id: string;
-  kind: 'blur' | 'glow' | 'vignette' | 'shake' | 'glitch' | 'grain' | 'duotone';
+  kind:
+    | 'blur'
+    | 'glow'
+    | 'vignette'
+    | 'shake'
+    | 'glitch'
+    | 'grain'
+    | 'duotone'
+    | 'motion-blur';
   label: string;
   enabled: boolean;
   intensity: number; // 0..1
@@ -136,7 +159,16 @@ export interface MediaAsset {
   aiGenerated?: boolean;
   synthPreset?: 'ambient' | 'beat' | 'whoosh' | 'city-motion' | 'coastal-motion';
   waveformPeaks: number[];
+  fileSizeBytes?: number;
+  estimatedBitrateMbps?: number;
   proxyGenerated?: boolean;
+  proxyUrl?: string;
+  proxyWidth?: number;
+  proxyHeight?: number;
+  proxyFileSizeBytes?: number;
+  proxyStatus?: 'none' | 'queued' | 'generating' | 'ready' | 'error';
+  proxyProgress?: number;
+  proxyError?: string;
   compoundClips?: TimelineClip[];
 }
 
@@ -289,6 +321,23 @@ export interface ExportJob {
   fallbackNotice?: string;
   downloadUrl?: string;
   fileSizeBytes?: number;
+  errorMessage?: string;
+  createdAt: string;
+}
+
+export interface ProxyJob {
+  id: string;
+  mediaId: string;
+  assetName: string;
+  sourceWidth: number;
+  sourceHeight: number;
+  targetWidth: number;
+  targetHeight: number;
+  estimatedBitrateMbps?: number;
+  status: 'queued' | 'generating' | 'completed' | 'cancelled' | 'error';
+  progress: number; // 0..100
+  codecUsed?: string;
+  proxySizeBytes?: number;
   errorMessage?: string;
   createdAt: string;
 }

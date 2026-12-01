@@ -1,8 +1,10 @@
 import React from 'react';
 import {
+  Cpu,
   Download,
   FilePlus2,
   Keyboard,
+  Loader2,
   Redo2,
   SlidersHorizontal,
   Sparkles,
@@ -14,9 +16,12 @@ import {
 } from 'lucide-react';
 import type {
   AspectPreset,
+  ProjectSettings,
+  ProxyJob,
   ThemeMode,
   WorkspaceMode,
 } from '../core/types';
+import { ProxyTasksPopover } from './ProxyTasksPopover';
 
 interface TopBarProps {
   projectName: string;
@@ -42,6 +47,12 @@ interface TopBarProps {
   onOpenProjectsModal: () => void;
   onOpenShortcuts: () => void;
   onOpenExport: () => void;
+  proxyJobs: ProxyJob[];
+  proxyMode: ProjectSettings['proxyMode'];
+  onChangeProxyMode: (mode: ProjectSettings['proxyMode']) => void;
+  onCancelProxyJob: (jobId: string) => void;
+  onRetryProxyJob: (mediaId: string) => void;
+  onClearFinishedProxyJobs: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -68,7 +79,20 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenProjectsModal,
   onOpenShortcuts,
   onOpenExport,
+  proxyJobs,
+  proxyMode,
+  onChangeProxyMode,
+  onCancelProxyJob,
+  onRetryProxyJob,
+  onClearFinishedProxyJobs,
 }) => {
+  const [proxyPopoverOpen, setProxyPopoverOpen] = React.useState(false);
+  const activeProxyJob = proxyJobs.find((j) => j.status === 'generating');
+  const queuedProxyCount = proxyJobs.filter(
+    (j) => j.status === 'queued' || j.status === 'generating'
+  ).length;
+  const completedProxyCount = proxyJobs.filter((j) => j.status === 'completed').length;
+
   return (
     <header className="h-12 px-4 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex items-center justify-between gap-4 shrink-0 hc-surface hc-border">
       {/* Zone 1: Brand + Editable Project Title */}
@@ -250,6 +274,50 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <Keyboard className="w-3.5 h-3.5" />
         </button>
+
+        <div className="relative">
+          <button
+            type="button"
+            aria-label="Background proxy tasks"
+            data-testid="proxy-queue-button"
+            title="Background 4K Proxy Queue"
+            onClick={() => setProxyPopoverOpen((v) => !v)}
+            className={`px-2 py-1 rounded-md text-[11px] font-medium flex items-center gap-1.5 border transition-colors whitespace-nowrap ${
+              queuedProxyCount > 0
+                ? 'border-amber-500/50 bg-amber-500/10 text-amber-400'
+                : completedProxyCount > 0
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
+                : 'border-transparent text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100'
+            }`}
+          >
+            {queuedProxyCount > 0 ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span className="font-mono-tabular">
+                  Proxies {activeProxyJob ? `${activeProxyJob.progress}%` : queuedProxyCount}
+                </span>
+              </>
+            ) : (
+              <>
+                <Cpu className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">
+                  {completedProxyCount > 0 ? `Proxies (${completedProxyCount})` : 'Proxies'}
+                </span>
+              </>
+            )}
+          </button>
+
+          <ProxyTasksPopover
+            isOpen={proxyPopoverOpen}
+            onClose={() => setProxyPopoverOpen(false)}
+            jobs={proxyJobs}
+            proxyMode={proxyMode}
+            onChangeProxyMode={onChangeProxyMode}
+            onCancelJob={onCancelProxyJob}
+            onRetryJob={onRetryProxyJob}
+            onClearFinished={onClearFinishedProxyJobs}
+          />
+        </div>
 
         <button
           type="button"

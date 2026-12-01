@@ -1,11 +1,15 @@
 import React from 'react';
 import {
+  Circle,
   ClipboardCopy,
   ClipboardPaste,
   Diamond,
   Palette,
+  PenTool,
+  Plus,
   Sliders,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   Volume2,
@@ -13,9 +17,19 @@ import {
 } from 'lucide-react';
 import { CHROMA_KEY_PRESETS } from '../core/chromaKey';
 import { BUILTIN_LUTS, createDefaultKeying } from '../core/defaults';
+import { evaluateKeyframes } from '../core/keyframes';
+import {
+  clampNormalized,
+  createDefaultMask,
+  createDefaultMaskPoints,
+  insertMaskPointOnLongestEdge,
+  resolveClipMask,
+} from '../core/mask';
+import { computeKeyframeMotionVector } from '../core/motionBlur';
 import { makeId, parseCubeLut } from '../core/timeline';
 import type {
   BlendMode,
+  ClipMask,
   CutbenchProject,
   EasingType,
   KeyframeProperty,
@@ -24,7 +38,7 @@ import type {
   WorkspaceMode,
 } from '../core/types';
 
-export type InspectorTab = 'basic' | 'keyframes' | 'color' | 'keying' | 'audio';
+export type InspectorTab = 'basic' | 'keyframes' | 'color' | 'mask' | 'keying' | 'audio';
 
 interface InspectorPanelProps {
   project: CutbenchProject;
@@ -32,6 +46,9 @@ interface InspectorPanelProps {
   playheadMs: number;
   workspaceMode: WorkspaceMode;
   hasCopiedAttributes: boolean;
+  isMaskEditing: boolean;
+  onToggleMaskEditing: (active: boolean) => void;
+  onJumpToTime: (ms: number) => void;
   onUpdateClip: (clipId: string, updater: (clip: TimelineClip) => TimelineClip) => void;
   onUpdateProjectSettings: (updater: (p: CutbenchProject) => CutbenchProject) => void;
   onCopyAttributes: (clip: TimelineClip) => void;
@@ -74,6 +91,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   playheadMs,
   workspaceMode,
   hasCopiedAttributes,
+  isMaskEditing,
+  onToggleMaskEditing,
+  onJumpToTime,
   onUpdateClip,
   onUpdateProjectSettings,
   onCopyAttributes,
@@ -88,11 +108,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const cubeInputRef = React.useRef<HTMLInputElement>(null);
 
   const tabs: Array<{ id: InspectorTab; label: string; icon: React.ReactNode; advancedOnly?: boolean }> = [
-    { id: 'basic', label: 'Basic', icon: <Sliders className="w-3.5 h-3.5" /> },
-    { id: 'keyframes', label: 'Graph', icon: <Diamond className="w-3.5 h-3.5" />, advancedOnly: true },
-    { id: 'color', label: 'Color', icon: <Palette className="w-3.5 h-3.5" /> },
-    { id: 'keying', label: 'Key/FX', icon: <Wand2 className="w-3.5 h-3.5" /> },
-    { id: 'audio', label: 'Audio', icon: <Volume2 className="w-3.5 h-3.5" /> },
+    { id: 'basic', label: 'Basic', icon: <Sliders className="w-3 h-3" /> },
+    { id: 'keyframes', label: 'Graph', icon: <Diamond className="w-3 h-3" />, advancedOnly: true },
+    { id: 'color', label: 'Color', icon: <Palette className="w-3 h-3" /> },
+    { id: 'mask', label: 'Mask', icon: <PenTool className="w-3 h-3" /> },
+    { id: 'keying', label: 'Key/FX', icon: <Wand2 className="w-3 h-3" /> },
+    { id: 'audio', label: 'Audio', icon: <Volume2 className="w-3 h-3" /> },
   ];
 
   const visibleTabs = tabs.filter(
@@ -104,6 +125,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       setActiveTab('basic');
     }
   }, [workspaceMode, activeTab]);
+
+  React.useEffect(() => {
+    if (activeTab !== 'mask' && isMaskEditing) {
+      onToggleMaskEditing(false);
+    }
+  }, [activeTab, isMaskEditing, onToggleMaskEditing]);
 
   if (!selectedClip) {
     return (
@@ -196,6 +223,105 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   };
 
   const currentKfs = selectedClip.keyframes[kfProperty] ?? [];
+  const motionBlurFx = selectedClip.effects.find((f) => f.kind === 'motion-blur');
+  const liveMotionVector = computeKeyframeMotionVector(
+    selectedClip,
+    localTimeMs,
+    project.settings.width,
+    project.settings.height,
+    project.settings.fps,
+    motionBlurFx?.intensity ?? 0.65
+  );
+
+  const toggleTransformKeyframe = (
+    prop: 'x' | 'y' | 'scale' | 'rotationDeg',
+    currentVal: number
+  ) => {
+    onUpdateClip(selectedClip.id, (c) => {
+      const existing = c.keyframes[prop] ?? [];
+      const atPlayhead = existing.find((k) => Math.abs(k.timeMs - localTimeMs) <= 40);
+      if (atPlayhead) {
+        return {
+          ...c,
+          keyframes: {
+            ...c.keyframes,
+            [prop]: existing.filter((k) => k.id !== atPlayhead.id),
+          },
+        };
+      }
+      return {
+        ...c,
+        keyframes: {
+          ...c.keyframes,
+          [prop]: [
+            ...existing,
+            {
+              id: makeId('kf'),
+              timeMs: Math.round(localTimeMs),
+              value: currentVal,
+              easing: 'easeInOut' as const,
+            },
+          ].sort((a, b) => a.timeMs - b.timeMs),
+        },
+      };
+    });
+  };
+
+  const updateTransformProp = (
+    prop: 'x' | 'y' | 'scale' | 'rotationDeg',
+    nextVal: number
+  ) => {
+    onUpdateClip(selectedClip.id, (c) => {
+      const existing = c.keyframes[prop] ?? [];
+      if (existing.length === 0) {
+        return {
+          ...c,
+          transform: { ...c.transform, [prop]: nextVal },
+        };
+      }
+      const filtered = existing.filter((k) => Math.abs(k.timeMs - localTimeMs) > 40);
+      return {
+        ...c,
+        transform: { ...c.transform, [prop]: nextVal },
+        keyframes: {
+          ...c.keyframes,
+          [prop]: [
+            ...filtered,
+            {
+              id: makeId('kf'),
+              timeMs: Math.round(localTimeMs),
+              value: nextVal,
+              easing: 'easeInOut' as const,
+            },
+          ].sort((a, b) => a.timeMs - b.timeMs),
+        },
+      };
+    });
+  };
+
+  const evalScale = evaluateKeyframes(
+    selectedClip.keyframes.scale,
+    localTimeMs,
+    selectedClip.transform.scale
+  );
+  const evalX = evaluateKeyframes(
+    selectedClip.keyframes.x,
+    localTimeMs,
+    selectedClip.transform.x
+  );
+  const evalY = evaluateKeyframes(
+    selectedClip.keyframes.y,
+    localTimeMs,
+    selectedClip.transform.y
+  );
+  const evalRot = evaluateKeyframes(
+    selectedClip.keyframes.rotationDeg,
+    localTimeMs,
+    selectedClip.transform.rotationDeg
+  );
+
+  const hasKfAtPlayhead = (prop: 'x' | 'y' | 'scale' | 'rotationDeg') =>
+    (selectedClip.keyframes[prop] ?? []).some((k) => Math.abs(k.timeMs - localTimeMs) <= 40);
 
   return (
     <aside
@@ -234,8 +360,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <button
             key={t.id}
             type="button"
-            onClick={() => setActiveTab(t.id)}
-            className={`flex-1 py-2 text-[11px] font-medium flex items-center justify-center gap-1 border-b-2 transition-colors whitespace-nowrap ${
+            data-testid={`inspector-tab-${t.id}`}
+            onClick={() => {
+              setActiveTab(t.id);
+              if (t.id === 'mask') {
+                onToggleMaskEditing(true);
+              }
+            }}
+            className={`flex-1 py-2 px-1 text-[10.5px] font-medium flex items-center justify-center gap-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === t.id
                 ? 'border-amber-500 text-amber-600 dark:text-amber-400'
                 : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
@@ -329,92 +461,144 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
 
               <label className="block space-y-1">
-                <div className="flex justify-between">
+                <div className="flex justify-between items-center">
                   <span className="text-zinc-500">Scale</span>
-                  <span className="font-mono-tabular">
-                    {Math.round(selectedClip.transform.scale * 100)}%
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono-tabular">
+                      {Math.round(evalScale * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Toggle Scale keyframe"
+                      title="Toggle Scale keyframe at playhead"
+                      onClick={() => toggleTransformKeyframe('scale', evalScale)}
+                      className={`p-0.5 rounded ${
+                        hasKfAtPlayhead('scale')
+                          ? 'text-amber-500'
+                          : (selectedClip.keyframes.scale?.length ?? 0) > 0
+                          ? 'text-amber-400/60 hover:text-amber-500'
+                          : 'text-zinc-500 hover:text-amber-500'
+                      }`}
+                    >
+                      <Diamond className="w-3 h-3" />
+                    </button>
+                  </div>
                 </div>
                 <input
                   type="range"
+                  aria-label="Transform scale"
                   min={0.2}
                   max={3}
                   step={0.02}
-                  value={selectedClip.transform.scale}
-                  onChange={(e) =>
-                    onUpdateClip(selectedClip.id, (c) => ({
-                      ...c,
-                      transform: { ...c.transform, scale: Number(e.target.value) },
-                    }))
-                  }
+                  value={evalScale}
+                  onChange={(e) => updateTransformProp('scale', Number(e.target.value))}
                   className="w-full accent-amber-500"
                 />
               </label>
 
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1">
-                  <div className="flex justify-between">
+                  <div className="flex justify-between items-center">
                     <span className="text-zinc-500">Pos X</span>
-                    <span className="font-mono-tabular">
-                      {Math.round(selectedClip.transform.x * 100)}%
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <span className="font-mono-tabular">
+                        {Math.round(evalX * 100)}%
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="Toggle Pos X keyframe"
+                        title="Toggle Pos X keyframe at playhead"
+                        onClick={() => toggleTransformKeyframe('x', evalX)}
+                        className={`p-0.5 rounded ${
+                          hasKfAtPlayhead('x')
+                            ? 'text-amber-500'
+                            : (selectedClip.keyframes.x?.length ?? 0) > 0
+                            ? 'text-amber-400/60 hover:text-amber-500'
+                            : 'text-zinc-500 hover:text-amber-500'
+                        }`}
+                      >
+                        <Diamond className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
                   </div>
                   <input
                     type="range"
+                    aria-label="Transform Pos X"
                     min={-0.8}
                     max={0.8}
                     step={0.02}
-                    value={selectedClip.transform.x}
-                    onChange={(e) =>
-                      onUpdateClip(selectedClip.id, (c) => ({
-                        ...c,
-                        transform: { ...c.transform, x: Number(e.target.value) },
-                      }))
-                    }
+                    value={evalX}
+                    onChange={(e) => updateTransformProp('x', Number(e.target.value))}
                     className="w-full accent-amber-500"
                   />
                 </label>
                 <label className="space-y-1">
-                  <div className="flex justify-between">
+                  <div className="flex justify-between items-center">
                     <span className="text-zinc-500">Pos Y</span>
-                    <span className="font-mono-tabular">
-                      {Math.round(selectedClip.transform.y * 100)}%
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <span className="font-mono-tabular">
+                        {Math.round(evalY * 100)}%
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="Toggle Pos Y keyframe"
+                        title="Toggle Pos Y keyframe at playhead"
+                        onClick={() => toggleTransformKeyframe('y', evalY)}
+                        className={`p-0.5 rounded ${
+                          hasKfAtPlayhead('y')
+                            ? 'text-amber-500'
+                            : (selectedClip.keyframes.y?.length ?? 0) > 0
+                            ? 'text-amber-400/60 hover:text-amber-500'
+                            : 'text-zinc-500 hover:text-amber-500'
+                        }`}
+                      >
+                        <Diamond className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
                   </div>
                   <input
                     type="range"
+                    aria-label="Transform Pos Y"
                     min={-0.8}
                     max={0.8}
                     step={0.02}
-                    value={selectedClip.transform.y}
-                    onChange={(e) =>
-                      onUpdateClip(selectedClip.id, (c) => ({
-                        ...c,
-                        transform: { ...c.transform, y: Number(e.target.value) },
-                      }))
-                    }
+                    value={evalY}
+                    onChange={(e) => updateTransformProp('y', Number(e.target.value))}
                     className="w-full accent-amber-500"
                   />
                 </label>
               </div>
 
               <label className="block space-y-1">
-                <div className="flex justify-between">
+                <div className="flex justify-between items-center">
                   <span className="text-zinc-500">Rotation</span>
-                  <span className="font-mono-tabular">{selectedClip.transform.rotationDeg}°</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono-tabular">{Math.round(evalRot)}°</span>
+                    <button
+                      type="button"
+                      aria-label="Toggle Rotation keyframe"
+                      title="Toggle Rotation keyframe at playhead"
+                      onClick={() => toggleTransformKeyframe('rotationDeg', evalRot)}
+                      className={`p-0.5 rounded ${
+                        hasKfAtPlayhead('rotationDeg')
+                          ? 'text-amber-500'
+                          : (selectedClip.keyframes.rotationDeg?.length ?? 0) > 0
+                          ? 'text-amber-400/60 hover:text-amber-500'
+                          : 'text-zinc-500 hover:text-amber-500'
+                      }`}
+                    >
+                      <Diamond className="w-3 h-3" />
+                    </button>
+                  </div>
                 </div>
                 <input
                   type="range"
+                  aria-label="Transform rotation"
                   min={-180}
                   max={180}
                   step={1}
-                  value={selectedClip.transform.rotationDeg}
-                  onChange={(e) =>
-                    onUpdateClip(selectedClip.id, (c) => ({
-                      ...c,
-                      transform: { ...c.transform, rotationDeg: Number(e.target.value) },
-                    }))
-                  }
+                  value={evalRot}
+                  onChange={(e) => updateTransformProp('rotationDeg', Number(e.target.value))}
                   className="w-full accent-amber-500"
                 />
               </label>
@@ -441,6 +625,91 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   className="w-full accent-amber-500"
                 />
               </label>
+
+              {/* Keyframe-Driven Directional Motion Blur */}
+              <div
+                data-testid="inspector-motion-blur"
+                className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-1.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-700 dark:text-zinc-300 font-medium">
+                    Motion Blur
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="toggle-motion-blur"
+                    aria-pressed={Boolean(motionBlurFx?.enabled)}
+                    onClick={() =>
+                      onUpdateClip(selectedClip.id, (c) => {
+                        const existing = c.effects.find((f) => f.kind === 'motion-blur');
+                        if (existing) {
+                          return {
+                            ...c,
+                            effects: c.effects.map((f) =>
+                              f.id === existing.id ? { ...f, enabled: !f.enabled } : f
+                            ),
+                          };
+                        }
+                        return {
+                          ...c,
+                          effects: [
+                            ...c.effects,
+                            {
+                              id: makeId('fx'),
+                              kind: 'motion-blur',
+                              label: 'Directional Motion Blur',
+                              enabled: true,
+                              intensity: 0.65,
+                            },
+                          ],
+                        };
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded border text-[10px] font-semibold transition-colors ${
+                      motionBlurFx?.enabled
+                        ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                        : 'border-zinc-300 dark:border-zinc-700 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    {motionBlurFx?.enabled ? 'On' : 'Off'}
+                  </button>
+                </div>
+
+                {motionBlurFx?.enabled && (
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[10px] text-zinc-500">
+                      <span>Shutter Blur</span>
+                      <span className="font-mono-tabular text-amber-500">
+                        {Math.round(motionBlurFx.intensity * 360)}° ·{' '}
+                        {liveMotionVector.magnitudePx >= 1
+                          ? `${liveMotionVector.magnitudePx.toFixed(1)} px/f (${liveMotionVector.angleDeg}°)`
+                          : liveMotionVector.hasKeyframeMotion
+                          ? '0.0 px/f'
+                          : 'Needs keyframes'}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Motion blur shutter intensity"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={motionBlurFx.intensity}
+                      onChange={(e) =>
+                        onUpdateClip(selectedClip.id, (c) => ({
+                          ...c,
+                          effects: c.effects.map((f) =>
+                            f.id === motionBlurFx.id
+                              ? { ...f, intensity: Number(e.target.value) }
+                              : f
+                          ),
+                        }))
+                      }
+                      className="w-full accent-amber-500"
+                    />
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Speed & Speed Curve Presets */}
@@ -779,6 +1048,347 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </div>
         )}
 
+        {activeTab === 'mask' && (() => {
+          const resolvedMask = resolveClipMask(selectedClip.transform);
+          const isPlayheadOnClip =
+            playheadMs >= selectedClip.startMs &&
+            playheadMs <= selectedClip.startMs + selectedClip.durationMs;
+
+          const updateMask = (updater: (cur: ClipMask) => ClipMask) => {
+            onUpdateClip(selectedClip.id, (c) => {
+              const nextMask = updater(resolveClipMask(c.transform));
+              return {
+                ...c,
+                transform: {
+                  ...c.transform,
+                  maskShape: nextMask.shape,
+                  maskFeather: nextMask.featherPx,
+                  mask: nextMask,
+                },
+              };
+            });
+          };
+
+          const selectMaskShape = (shape: MaskShape) => {
+            if (shape !== 'none') {
+              onToggleMaskEditing(true);
+              if (!isPlayheadOnClip) {
+                onJumpToTime(selectedClip.startMs + Math.round(selectedClip.durationMs * 0.5));
+              }
+            }
+            updateMask((cur) => ({
+              ...cur,
+              shape,
+              points:
+                shape === 'none'
+                  ? []
+                  : createDefaultMaskPoints(shape),
+            }));
+          };
+
+          return (
+            <div className="space-y-3" data-testid="inspector-mask-panel">
+              <div className="flex items-center justify-between">
+                <h3 className="font-semibold text-zinc-800 dark:text-zinc-200">
+                  Path Mask
+                </h3>
+                {resolvedMask.shape !== 'none' && (
+                  <button
+                    type="button"
+                    data-testid="clear-mask-btn"
+                    onClick={() =>
+                      onUpdateClip(selectedClip.id, (c) => ({
+                        ...c,
+                        transform: {
+                          ...c.transform,
+                          maskShape: 'none',
+                          maskFeather: 0,
+                          mask: createDefaultMask(),
+                        },
+                      }))
+                    }
+                    className="text-[11px] text-zinc-500 hover:text-amber-500"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {!isPlayheadOnClip && (
+                <div className="p-2 rounded border border-amber-500/30 bg-amber-500/10 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="text-zinc-700 dark:text-zinc-300">
+                    Move playhead onto clip to draw on preview.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onJumpToTime(selectedClip.startMs + Math.round(selectedClip.durationMs * 0.5))
+                    }
+                    className="px-2 py-0.5 rounded bg-amber-500 text-zinc-950 font-semibold shrink-0"
+                  >
+                    Seek
+                  </button>
+                </div>
+              )}
+
+              {/* Shape Presets */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] text-zinc-500">Mask Shape</span>
+                <div className="grid grid-cols-3 gap-1">
+                  <button
+                    type="button"
+                    data-testid="mask-shape-none"
+                    onClick={() => selectMaskShape('none')}
+                    className={`py-1.5 px-2 rounded border text-[11px] font-medium ${
+                      resolvedMask.shape === 'none'
+                        ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                        : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    None
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mask-shape-rectangle"
+                    onClick={() => selectMaskShape('rectangle')}
+                    className={`py-1.5 px-2 rounded border text-[11px] font-medium flex items-center justify-center gap-1 ${
+                      resolvedMask.shape === 'rectangle'
+                        ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                        : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    <Square className="w-3 h-3" />
+                    <span>Rect</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mask-shape-ellipse"
+                    onClick={() => selectMaskShape('ellipse')}
+                    className={`py-1.5 px-2 rounded border text-[11px] font-medium flex items-center justify-center gap-1 ${
+                      resolvedMask.shape === 'ellipse' || resolvedMask.shape === 'circle'
+                        ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                        : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    <Circle className="w-3 h-3" />
+                    <span>Ellipse</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Reveal vs Hide Mode */}
+              <div className="space-y-1.5">
+                <span className="text-[11px] text-zinc-500">Mask Mode</span>
+                <div className="grid grid-cols-2 gap-1">
+                  <button
+                    type="button"
+                    data-testid="mask-mode-reveal"
+                    onClick={() => updateMask((cur) => ({ ...cur, mode: 'reveal' }))}
+                    className={`py-1.5 px-2 rounded border text-[11px] font-medium ${
+                      resolvedMask.mode === 'reveal'
+                        ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                        : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    Reveal Inside
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mask-mode-hide"
+                    onClick={() => updateMask((cur) => ({ ...cur, mode: 'hide' }))}
+                    className={`py-1.5 px-2 rounded border text-[11px] font-medium ${
+                      resolvedMask.mode === 'hide'
+                        ? 'border-red-500 bg-red-500/15 text-red-400'
+                        : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    Hide Inside
+                  </button>
+                </div>
+              </div>
+
+              {/* Preview Draw Overlay Toggle */}
+              <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-700 dark:text-zinc-300 font-medium">
+                    Preview Handles
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="toggle-mask-draw"
+                    aria-pressed={isMaskEditing}
+                    onClick={() => {
+                      const next = !isMaskEditing;
+                      onToggleMaskEditing(next);
+                      if (next && !isPlayheadOnClip) {
+                        onJumpToTime(
+                          selectedClip.startMs + Math.round(selectedClip.durationMs * 0.5)
+                        );
+                      }
+                    }}
+                    className={`px-2 py-0.5 rounded border text-[10px] font-semibold transition-colors ${
+                      isMaskEditing
+                        ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                        : 'border-zinc-300 dark:border-zinc-700 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    {isMaskEditing ? 'On' : 'Off'}
+                  </button>
+                </div>
+                <p className="text-[10px] text-zinc-500 leading-snug">
+                  Drag across the preview to draw a mask, or drag any amber path point to reshape.
+                </p>
+              </div>
+
+              {resolvedMask.shape !== 'none' && (
+                <>
+                  {/* Feather & Opacity */}
+                  <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
+                    <label className="block space-y-0.5">
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">Edge Feather</span>
+                        <span className="font-mono-tabular">{resolvedMask.featherPx} px</span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Mask feather"
+                        min={0}
+                        max={60}
+                        step={1}
+                        value={resolvedMask.featherPx}
+                        onChange={(e) =>
+                          updateMask((cur) => ({
+                            ...cur,
+                            featherPx: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full accent-amber-500"
+                      />
+                    </label>
+
+                    <label className="block space-y-0.5">
+                      <div className="flex justify-between">
+                        <span className="text-zinc-500">Mask Strength</span>
+                        <span className="font-mono-tabular">
+                          {Math.round(resolvedMask.opacity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Mask strength"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={resolvedMask.opacity}
+                        onChange={(e) =>
+                          updateMask((cur) => ({
+                            ...cur,
+                            opacity: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full accent-amber-500"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Path Points Editor */}
+                  <div
+                    className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2"
+                    data-testid="mask-points-list"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-zinc-700 dark:text-zinc-300">
+                        Path Points ({resolvedMask.points.length})
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="add-mask-point-btn"
+                        onClick={() =>
+                          updateMask((cur) => ({
+                            ...cur,
+                            points: insertMaskPointOnLongestEdge(cur.points, cur.shape),
+                          }))
+                        }
+                        className="px-2 py-0.5 rounded border border-zinc-300 dark:border-zinc-700 hover:border-amber-500 text-[10px] font-medium flex items-center gap-1"
+                      >
+                        <Plus className="w-2.5 h-2.5" />
+                        <span>Add Point</span>
+                      </button>
+                    </div>
+
+                    <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
+                      {resolvedMask.points.map((pt, idx) => (
+                        <div
+                          key={pt.id}
+                          className="grid grid-cols-[24px_1fr_1fr_20px] items-center gap-1.5 text-[10px]"
+                        >
+                          <span className="font-mono-tabular text-zinc-500">P{idx + 1}</span>
+                          <label className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950">
+                            <span className="text-zinc-400">X</span>
+                            <input
+                              type="number"
+                              aria-label={`Point ${idx + 1} X percent`}
+                              min={-25}
+                              max={125}
+                              step={1}
+                              value={Math.round(pt.x * 100)}
+                              onChange={(e) => {
+                                const nextX = clampNormalized(Number(e.target.value) / 100);
+                                updateMask((cur) => ({
+                                  ...cur,
+                                  points: cur.points.map((p, i) =>
+                                    i === idx ? { ...p, x: nextX } : p
+                                  ),
+                                }));
+                              }}
+                              className="w-full bg-transparent outline-none font-mono-tabular text-right"
+                            />
+                          </label>
+                          <label className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950">
+                            <span className="text-zinc-400">Y</span>
+                            <input
+                              type="number"
+                              aria-label={`Point ${idx + 1} Y percent`}
+                              min={-25}
+                              max={125}
+                              step={1}
+                              value={Math.round(pt.y * 100)}
+                              onChange={(e) => {
+                                const nextY = clampNormalized(Number(e.target.value) / 100);
+                                updateMask((cur) => ({
+                                  ...cur,
+                                  points: cur.points.map((p, i) =>
+                                    i === idx ? { ...p, y: nextY } : p
+                                  ),
+                                }));
+                              }}
+                              className="w-full bg-transparent outline-none font-mono-tabular text-right"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            disabled={resolvedMask.points.length <= 3}
+                            aria-label={`Delete point ${idx + 1}`}
+                            onClick={() =>
+                              updateMask((cur) => ({
+                                ...cur,
+                                points: cur.points.filter((_, i) => i !== idx),
+                              }))
+                            }
+                            className="p-0.5 text-zinc-400 hover:text-red-500 disabled:opacity-25"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          );
+        })()}
+
         {activeTab === 'keying' && (
           <div className="space-y-3" data-testid="inspector-keying-panel">
             <div className="flex items-center justify-between">
@@ -951,17 +1561,42 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             )}
 
             <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
-              <h4 className="font-semibold">Mask & Blend Mode</h4>
+              <div className="flex items-center justify-between">
+                <h4 className="font-semibold">Mask &amp; Blend Mode</h4>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('mask');
+                    onToggleMaskEditing(true);
+                  }}
+                  className="text-[10px] text-amber-500 hover:underline font-medium"
+                >
+                  Open Mask Tool
+                </button>
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <select
                   aria-label="Mask shape"
-                  value={selectedClip.transform.maskShape}
-                  onChange={(e) =>
-                    onUpdateClip(selectedClip.id, (c) => ({
-                      ...c,
-                      transform: { ...c.transform, maskShape: e.target.value as MaskShape },
-                    }))
-                  }
+                  value={resolveClipMask(selectedClip.transform).shape}
+                  onChange={(e) => {
+                    const shape = e.target.value as MaskShape;
+                    onUpdateClip(selectedClip.id, (c) => {
+                      const cur = resolveClipMask(c.transform);
+                      return {
+                        ...c,
+                        transform: {
+                          ...c.transform,
+                          maskShape: shape,
+                          mask: {
+                            ...cur,
+                            shape,
+                            points:
+                              shape === 'none' ? [] : createDefaultMaskPoints(shape),
+                          },
+                        },
+                      };
+                    });
+                  }}
                   className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-[11px]"
                 >
                   <option value="none">No Mask</option>
@@ -1052,6 +1687,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       }
                       className="w-full accent-amber-500"
                     />
+                    {fx.kind === 'motion-blur' && (
+                      <div className="flex justify-between text-[10px] text-zinc-500 font-mono-tabular">
+                        <span>Shutter {Math.round(fx.intensity * 360)}°</span>
+                        <span className="text-amber-500">
+                          {liveMotionVector.magnitudePx >= 1
+                            ? `${liveMotionVector.magnitudePx.toFixed(1)} px/f · ${liveMotionVector.angleDeg}°`
+                            : liveMotionVector.hasKeyframeMotion
+                            ? '0.0 px/f'
+                            : 'Add Transform keyframes'}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 ))
               )}

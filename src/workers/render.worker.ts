@@ -1,4 +1,5 @@
 import { BUILTIN_LUTS } from '../core/defaults';
+import { resolveClipMask, traceMaskSubpath } from '../core/mask';
 import type { RenderClipNode, RenderFrameGraph } from '../core/renderGraph';
 import { computeTransitionCompositing } from '../core/transitions';
 import type { SafeZonePreset } from '../core/types';
@@ -28,6 +29,21 @@ const bitmaps = new Map<string, ImageBitmap>();
 const frameCache = new Map<string, ImageBitmap>();
 const MAX_FRAME_CACHE = 32;
 let workCanvas: OffscreenCanvas | null = null;
+let motionSrcCanvas: OffscreenCanvas | null = null;
+let motionAccumCanvas: OffscreenCanvas | null = null;
+let maskContentCanvas: OffscreenCanvas | null = null;
+let maskAlphaCanvas: OffscreenCanvas | null = null;
+
+function ensureWorkerCanvas(
+  existing: OffscreenCanvas | null,
+  w: number,
+  h: number
+): OffscreenCanvas {
+  if (!existing || existing.width !== w || existing.height !== h) {
+    return new OffscreenCanvas(w, h);
+  }
+  return existing;
+}
 
 function putFrameCache(key: string, bmp: ImageBitmap): void {
   if (frameCache.has(key)) {
@@ -94,7 +110,9 @@ function drawNode(
   ctx: OffscreenCanvasRenderingContext2D,
   node: RenderClipNode,
   w: number,
-  h: number
+  h: number,
+  graphW: number,
+  skipMotionBlur = false
 ): void {
   const transitionState =
     node.transitionKind !== 'none' && node.transitionRole
@@ -114,6 +132,77 @@ function drawNode(
   const shakeX = shakeFx ? Math.sin(node.localTimeMs * 0.045) * 14 * shakeFx.intensity : 0;
   const shakeY = shakeFx ? Math.cos(node.localTimeMs * 0.062) * 10 * shakeFx.intensity : 0;
 
+  const cx = w * 0.5 + node.transform.x * w + transitionState.offsetX + shakeX;
+  const cy = h * 0.5 + node.transform.y * h + transitionState.offsetY + shakeY;
+  const coordScale = w / Math.max(1, graphW);
+  const mv = node.motionVector;
+
+  if (!skipMotionBlur && mv && mv.magnitudePx * coordScale >= 1.0 && mv.samples.length > 1) {
+    motionSrcCanvas = ensureWorkerCanvas(motionSrcCanvas, w, h);
+    motionAccumCanvas = ensureWorkerCanvas(motionAccumCanvas, w, h);
+    const srcCtx = motionSrcCanvas.getContext('2d');
+    const accumCtx = motionAccumCanvas.getContext('2d');
+    if (srcCtx && accumCtx) {
+      srcCtx.clearRect(0, 0, w, h);
+      const neutralNode: RenderClipNode = {
+        ...node,
+        transitionKind: 'none',
+        transitionRole: undefined,
+        motionVector: undefined,
+        transform: {
+          ...node.transform,
+          x: 0,
+          y: 0,
+          scale: 1,
+          rotationDeg: 0,
+          opacity: 1,
+          blendMode: 'normal',
+        },
+      };
+      drawNode(srcCtx, neutralNode, w, h, graphW, true);
+
+      accumCtx.clearRect(0, 0, w, h);
+      accumCtx.save();
+      accumCtx.globalCompositeOperation = 'lighter';
+      const scaledBridgeBlur = mv.bridgeBlurPx * coordScale;
+      if (scaledBridgeBlur > 0.25) {
+        accumCtx.filter = `blur(${scaledBridgeBlur.toFixed(2)}px)`;
+      }
+      for (const tap of mv.samples) {
+        accumCtx.save();
+        accumCtx.globalAlpha = tap.weight;
+        accumCtx.translate(cx + tap.dxPx * coordScale, cy + tap.dyPx * coordScale);
+        accumCtx.rotate(((node.transform.rotationDeg + tap.rotationDeltaDeg) * Math.PI) / 180);
+        const tapScale = Math.max(
+          0.05,
+          node.transform.scale * transitionState.scaleMultiplier + tap.scaleDelta
+        );
+        accumCtx.scale(tapScale, tapScale);
+        accumCtx.drawImage(motionSrcCanvas, -w * 0.5, -h * 0.5, w, h);
+        accumCtx.restore();
+      }
+      accumCtx.restore();
+
+      ctx.save();
+      if (transitionState.clipRect) {
+        ctx.beginPath();
+        ctx.rect(
+          transitionState.clipRect.x,
+          transitionState.clipRect.y,
+          transitionState.clipRect.w,
+          transitionState.clipRect.h
+        );
+        ctx.clip();
+      }
+      ctx.globalAlpha = Math.max(0, Math.min(1, opacity));
+      ctx.globalCompositeOperation =
+        node.transform.blendMode === 'normal' ? 'source-over' : node.transform.blendMode;
+      ctx.drawImage(motionAccumCanvas, 0, 0, w, h);
+      ctx.restore();
+      return;
+    }
+  }
+
   ctx.save();
   if (transitionState.clipRect) {
     ctx.beginPath();
@@ -129,26 +218,94 @@ function drawNode(
   ctx.globalAlpha = Math.max(0, Math.min(1, opacity));
   ctx.globalCompositeOperation =
     node.transform.blendMode === 'normal' ? 'source-over' : node.transform.blendMode;
-  ctx.translate(
-    w * 0.5 + node.transform.x * w + transitionState.offsetX + shakeX,
-    h * 0.5 + node.transform.y * h + transitionState.offsetY + shakeY
-  );
+  ctx.translate(cx, cy);
   ctx.rotate((node.transform.rotationDeg * Math.PI) / 180);
   ctx.scale(
     node.transform.scale * transitionState.scaleMultiplier,
     node.transform.scale * transitionState.scaleMultiplier
   );
 
-  if (node.transform.maskShape !== 'none') {
-    ctx.beginPath();
-    if (node.transform.maskShape === 'circle') {
-      ctx.arc(0, 0, Math.min(w, h) * 0.36, 0, Math.PI * 2);
-    } else if (node.transform.maskShape === 'ellipse') {
-      ctx.ellipse(0, 0, w * 0.42, h * 0.32, 0, 0, Math.PI * 2);
-    } else {
-      ctx.rect(-w * 0.38, -h * 0.38, w * 0.76, h * 0.76);
+  const resolvedMask = resolveClipMask(node.transform);
+  if (resolvedMask.shape !== 'none' && resolvedMask.points.length >= 3) {
+    if (resolvedMask.featherPx > 0.5 || resolvedMask.opacity < 0.99) {
+      maskContentCanvas = ensureWorkerCanvas(maskContentCanvas, w, h);
+      maskAlphaCanvas = ensureWorkerCanvas(maskAlphaCanvas, w, h);
+      const cCtx = maskContentCanvas.getContext('2d');
+      const aCtx = maskAlphaCanvas.getContext('2d');
+      if (cCtx && aCtx) {
+        cCtx.clearRect(0, 0, w, h);
+        const unmaskedNode: RenderClipNode = {
+          ...node,
+          transitionKind: 'none',
+          transitionRole: undefined,
+          motionVector: undefined,
+          transform: {
+            ...node.transform,
+            x: 0,
+            y: 0,
+            scale: 1,
+            rotationDeg: 0,
+            opacity: 1,
+            blendMode: 'normal',
+            maskShape: 'none',
+            maskFeather: 0,
+            mask: undefined,
+          },
+        };
+        drawNode(cCtx, unmaskedNode, w, h, graphW, true);
+
+        aCtx.clearRect(0, 0, w, h);
+        aCtx.save();
+        const scaledFeather = resolvedMask.featherPx * coordScale;
+        if (resolvedMask.mode === 'reveal') {
+          if (resolvedMask.opacity < 0.99) {
+            aCtx.fillStyle = `rgba(255, 255, 255, ${(1 - resolvedMask.opacity).toFixed(3)})`;
+            aCtx.fillRect(0, 0, w, h);
+          }
+          aCtx.translate(w * 0.5, h * 0.5);
+          if (scaledFeather > 0.25) {
+            aCtx.filter = `blur(${scaledFeather.toFixed(2)}px)`;
+          }
+          aCtx.fillStyle = '#ffffff';
+          aCtx.beginPath();
+          traceMaskSubpath(aCtx, resolvedMask, w, h);
+          aCtx.fill();
+        } else {
+          aCtx.fillStyle = '#ffffff';
+          aCtx.fillRect(0, 0, w, h);
+          aCtx.translate(w * 0.5, h * 0.5);
+          aCtx.globalCompositeOperation = 'destination-out';
+          aCtx.globalAlpha = resolvedMask.opacity;
+          if (scaledFeather > 0.25) {
+            aCtx.filter = `blur(${scaledFeather.toFixed(2)}px)`;
+          }
+          aCtx.fillStyle = '#ffffff';
+          aCtx.beginPath();
+          traceMaskSubpath(aCtx, resolvedMask, w, h);
+          aCtx.fill();
+        }
+        aCtx.restore();
+
+        cCtx.save();
+        cCtx.globalCompositeOperation = 'destination-in';
+        cCtx.drawImage(maskAlphaCanvas, 0, 0, w, h);
+        cCtx.restore();
+
+        ctx.drawImage(maskContentCanvas, -w * 0.5, -h * 0.5, w, h);
+        ctx.restore();
+        return;
+      }
     }
-    ctx.clip();
+
+    ctx.beginPath();
+    if (resolvedMask.mode === 'hide') {
+      ctx.rect(-w * 2, -h * 2, w * 4, h * 4);
+      traceMaskSubpath(ctx, resolvedMask, w, h);
+      ctx.clip('evenodd');
+    } else {
+      traceMaskSubpath(ctx, resolvedMask, w, h);
+      ctx.clip();
+    }
   }
 
   const { cropTop, cropRight, cropBottom, cropLeft } = node.transform;
@@ -315,7 +472,7 @@ self.onmessage = async (e: MessageEvent<RenderWorkerInMessage>) => {
     ctx.fillStyle = '#09090b';
     ctx.fillRect(0, 0, renderW, renderH);
     for (const node of graph.nodes) {
-      drawNode(ctx, node, renderW, renderH);
+      drawNode(ctx, node, renderW, renderH, graph.width);
     }
     drawSafeZone(ctx, renderW, renderH, safeZone);
 

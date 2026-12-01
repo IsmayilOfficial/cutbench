@@ -1,3 +1,4 @@
+import { createDefaultMask } from './mask';
 import type {
   ClipColorGrade,
   ClipEffect,
@@ -34,6 +35,7 @@ export const EFFECT_PRESETS: Array<{
   label: string;
   defaultIntensity: number;
 }> = [
+  { kind: 'motion-blur', label: 'Directional Motion Blur', defaultIntensity: 0.65 },
   { kind: 'vignette', label: 'Optical Vignette', defaultIntensity: 0.45 },
   { kind: 'blur', label: 'Gaussian Soft Blur', defaultIntensity: 0.35 },
   { kind: 'glow', label: 'Halation Bloom', defaultIntensity: 0.4 },
@@ -98,6 +100,7 @@ export function createDefaultTransform(): ClipTransform {
     cropLeft: 0,
     maskShape: 'none',
     maskFeather: 0,
+    mask: createDefaultMask(),
   };
 }
 

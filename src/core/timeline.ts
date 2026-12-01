@@ -1,3 +1,4 @@
+import { cloneClipMask, createDefaultMask } from './mask';
 import type {
   AspectPreset,
   CutbenchProject,
@@ -690,6 +691,7 @@ export function parseSrtToTextClips(
         cropLeft: 0,
         maskShape: 'none',
         maskFeather: 0,
+        mask: createDefaultMask(),
       },
       keyframes: {},
       color: {
@@ -824,7 +826,7 @@ export function duplicateClipAtTime(
       ...clip.speed,
       curvePoints: clip.speed.curvePoints.map((pt) => ({ ...pt })),
     },
-    transform: { ...clip.transform },
+    transform: { ...clip.transform, mask: cloneClipMask(clip.transform.mask) },
     keyframes: clonedKeyframes,
     color: { ...clip.color },
     keying: { ...clip.keying },
@@ -882,6 +884,7 @@ export function validateAndSanitizeProject(raw: unknown): CutbenchProject {
     .filter((m) => m && typeof m === 'object' && typeof m.id === 'string')
     .map((m) => {
       const url = typeof m.sourceUrl === 'string' ? m.sourceUrl.trim() : '';
+      const rawProxyUrl = typeof m.proxyUrl === 'string' ? m.proxyUrl.trim() : '';
       const thumb = typeof m.thumbnailUrl === 'string' ? m.thumbnailUrl.trim() : '';
       const safeThumb =
         thumb.startsWith('data:image/jpeg;base64,') || isSafeMediaUrl(thumb) ? thumb : undefined;
@@ -889,6 +892,7 @@ export function validateAndSanitizeProject(raw: unknown): CutbenchProject {
         ...(m as unknown as CutbenchProject['mediaBin'][number]),
         name: typeof m.name === 'string' ? m.name.slice(0, 120) : 'Untitled Media',
         sourceUrl: isSafeMediaUrl(url) ? url : '',
+        proxyUrl: rawProxyUrl && isSafeMediaUrl(rawProxyUrl) ? rawProxyUrl : undefined,
         thumbnailUrl: safeThumb,
       };
     });

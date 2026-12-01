@@ -16,6 +16,7 @@ import {
   createInitialProject,
   SHORTCUT_PRESETS,
 } from './core/defaults';
+import { cloneClipMask } from './core/mask';
 import {
   createCommandHistory,
   createDeleteClipCommand,
@@ -47,6 +48,10 @@ import {
   unnestCompoundClip,
   validateAndSanitizeProject,
 } from './core/timeline';
+import {
+  computeProxyDimensions,
+  isHighBitrateOr4KAsset,
+} from './core/proxy';
 import type {
   AspectPreset,
   ClipEffect,
@@ -55,6 +60,7 @@ import type {
   ExportConfig,
   ExportJob,
   MediaAsset,
+  ProxyJob,
   SafeZonePreset,
   ShortcutAction,
   ShortcutMap,
@@ -69,6 +75,7 @@ import { CutbenchAudioEngine } from './engine/audioEngine';
 import { createMediaCache, preloadMediaAsset } from './engine/compositor';
 import { runExportJob } from './engine/exporter';
 import { probeMediaFile } from './engine/mediaProbe';
+import { generateAssetProxy } from './engine/proxyGenerator';
 import {
   deleteProjectFromIndexedDb,
   listProjectsFromIndexedDb,
@@ -139,6 +146,7 @@ export default function App() {
   const [isExportOpen, setIsExportOpen] = React.useState(false);
   const [isShortcutsOpen, setIsShortcutsOpen] = React.useState(false);
   const [exportJobs, setExportJobs] = React.useState<ExportJob[]>([]);
+  const [proxyJobs, setProxyJobs] = React.useState<ProxyJob[]>([]);
   const [lastSavedLabel, setLastSavedLabel] = React.useState('Autosave ready');
   const [recoveryCandidate, setRecoveryCandidate] = React.useState<CutbenchProject | null>(null);
   const [statusNotice, setStatusNotice] = React.useState<string | null>(null);
@@ -147,13 +155,16 @@ export default function App() {
   const [isRecordingVo, setIsRecordingVo] = React.useState(false);
   const [voLevel, setVoLevel] = React.useState(0);
   const [isTranscribingWhisper, setIsTranscribingWhisper] = React.useState(false);
+  const [isMaskEditing, setIsMaskEditing] = React.useState(false);
 
   const dragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
+  const maskDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
 
   const mediaCacheRef = React.useRef(createMediaCache());
   const audioEngineRef = React.useRef<CutbenchAudioEngine | null>(null);
   const voStopperRef = React.useRef<(() => Promise<{ url: string; durationMs: number; peaks: number[] }>) | null>(null);
   const exportAbortMapRef = React.useRef<Map<string, AbortController>>(new Map());
+  const proxyAbortMapRef = React.useRef<Map<string, AbortController>>(new Map());
 
   if (!audioEngineRef.current) {
     audioEngineRef.current = new CutbenchAudioEngine();
@@ -180,6 +191,82 @@ export default function App() {
     },
     []
   );
+
+  // Updates MediaAsset proxy metadata silently without polluting timeline Undo/Redo history
+  const updateAssetSilently = React.useCallback(
+    (mediaId: string, updater: (asset: MediaAsset) => MediaAsset) => {
+      setHistory((h) => {
+        const idx = h.present.mediaBin.findIndex((m) => m.id === mediaId);
+        if (idx === -1) return h;
+        const prevAsset = h.present.mediaBin[idx];
+        const nextAsset = updater(prevAsset);
+        if (nextAsset === prevAsset) return h;
+        const nextBin = [...h.present.mediaBin];
+        nextBin[idx] = nextAsset;
+        return {
+          ...h,
+          present: {
+            ...h.present,
+            mediaBin: nextBin,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const enqueueProxyForAssets = React.useCallback(
+    (assets: MediaAsset[]) => {
+      if (assets.length === 0) return;
+      const newJobs: ProxyJob[] = [];
+      for (const asset of assets) {
+        if (!asset.sourceUrl || !asset.sourceUrl.startsWith('blob:')) continue;
+        const targetDims = computeProxyDimensions(asset.width, asset.height);
+        const jobId = makeId('prx');
+        proxyAbortMapRef.current.set(jobId, new AbortController());
+        newJobs.push({
+          id: jobId,
+          mediaId: asset.id,
+          assetName: asset.name,
+          sourceWidth: asset.width,
+          sourceHeight: asset.height,
+          targetWidth: targetDims.width,
+          targetHeight: targetDims.height,
+          estimatedBitrateMbps: asset.estimatedBitrateMbps,
+          status: 'queued',
+          progress: 0,
+          createdAt: new Date().toISOString(),
+        });
+        updateAssetSilently(asset.id, (m) => ({
+          ...m,
+          proxyStatus: 'queued',
+          proxyProgress: 0,
+          proxyError: undefined,
+        }));
+      }
+
+      if (newJobs.length > 0) {
+        setProxyJobs((prev) => {
+          const activeMediaIds = new Set(
+            prev
+              .filter((j) => j.status === 'queued' || j.status === 'generating')
+              .map((j) => j.mediaId)
+          );
+          const filtered = newJobs.filter((j) => !activeMediaIds.has(j.mediaId));
+          return [...filtered.reverse(), ...prev];
+        });
+      }
+    },
+    [updateAssetSilently]
+  );
+
+  const resetProxyQueue = React.useCallback(() => {
+    for (const controller of proxyAbortMapRef.current.values()) {
+      controller.abort();
+    }
+    proxyAbortMapRef.current.clear();
+    setProxyJobs([]);
+  }, []);
 
   // Apply theme classes to <html>
   React.useEffect(() => {
@@ -511,11 +598,31 @@ export default function App() {
     }
 
     if (newAssets.length > 0) {
-      commitProject((p) => ({
-        ...p,
-        mediaBin: [...p.mediaBin, ...newAssets],
-      }), 'Import Local Media');
-      showNotice(`Imported ${newAssets.length} file(s) · waveforms & thumbnails ready`);
+      const qualifying =
+        project.settings.proxyMode !== 'off'
+          ? newAssets.filter(isHighBitrateOr4KAsset)
+          : [];
+      const qualifyingIds = new Set(qualifying.map((a) => a.id));
+      const markedAssets = newAssets.map((a) =>
+        qualifyingIds.has(a.id) ? { ...a, proxyStatus: 'queued' as const, proxyProgress: 0 } : a
+      );
+
+      commitProject(
+        (p) => ({
+          ...p,
+          mediaBin: [...p.mediaBin, ...markedAssets],
+        }),
+        'Import Local Media'
+      );
+
+      if (qualifying.length > 0) {
+        enqueueProxyForAssets(qualifying);
+        showNotice(
+          `Imported ${newAssets.length} file(s) · generating 540p background proxy for ${qualifying.length} 4K/high-bitrate asset(s)`
+        );
+      } else {
+        showNotice(`Imported ${newAssets.length} file(s) · waveforms & thumbnails ready`);
+      }
     }
   };
 
@@ -692,6 +799,139 @@ export default function App() {
       });
   }, [exportJobs, project, playheadMs]);
 
+  // Global watchdog: automatically enqueue unproxied 4K/high-bitrate blob assets when proxyMode is enabled
+  React.useEffect(() => {
+    if (project.settings.proxyMode === 'off') return;
+    const queuedOrRunningIds = new Set(
+      proxyJobs
+        .filter((j) => j.status === 'queued' || j.status === 'generating')
+        .map((j) => j.mediaId)
+    );
+    const missing = project.mediaBin.filter(
+      (m) =>
+        m.sourceUrl.startsWith('blob:') &&
+        !m.proxyUrl &&
+        (!m.proxyStatus || m.proxyStatus === 'none') &&
+        !queuedOrRunningIds.has(m.id) &&
+        isHighBitrateOr4KAsset(m)
+    );
+    if (missing.length > 0) {
+      enqueueProxyForAssets(missing);
+    }
+  }, [project.mediaBin, project.settings.proxyMode, proxyJobs, enqueueProxyForAssets]);
+
+  // Sequential global background proxy generator runner (keeps UI & playback responsive on lower-end systems)
+  React.useEffect(() => {
+    const isGenerating = proxyJobs.some((j) => j.status === 'generating');
+    if (isGenerating) return;
+
+    const nextQueued = [...proxyJobs].reverse().find((j) => j.status === 'queued');
+    if (!nextQueued) return;
+
+    const targetAsset = project.mediaBin.find((m) => m.id === nextQueued.mediaId);
+    if (!targetAsset) {
+      setProxyJobs((prev) =>
+        prev.map((j) =>
+          j.id === nextQueued.id
+            ? { ...j, status: 'cancelled', errorMessage: 'Source asset removed' }
+            : j
+        )
+      );
+      return;
+    }
+
+    const jobId = nextQueued.id;
+    const controller =
+      proxyAbortMapRef.current.get(jobId) ?? new AbortController();
+    proxyAbortMapRef.current.set(jobId, controller);
+
+    setProxyJobs((prev) =>
+      prev.map((j) =>
+        j.id === jobId ? { ...j, status: 'generating', progress: 4 } : j
+      )
+    );
+    updateAssetSilently(targetAsset.id, (m) => ({
+      ...m,
+      proxyStatus: 'generating',
+      proxyProgress: 4,
+    }));
+
+    void generateAssetProxy(
+      targetAsset,
+      (pct) => {
+        setProxyJobs((prev) =>
+          prev.map((j) => (j.id === jobId ? { ...j, progress: pct } : j))
+        );
+        updateAssetSilently(targetAsset.id, (m) => ({
+          ...m,
+          proxyProgress: pct,
+        }));
+      },
+      controller.signal
+    )
+      .then((res) => {
+        updateAssetSilently(targetAsset.id, (m) => {
+          if (m.proxyUrl && m.proxyUrl !== res.proxyUrl && m.proxyUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(m.proxyUrl);
+          }
+          return {
+            ...m,
+            proxyGenerated: true,
+            proxyUrl: res.proxyUrl,
+            proxyWidth: res.width,
+            proxyHeight: res.height,
+            proxyFileSizeBytes: res.fileSizeBytes,
+            proxyStatus: 'ready',
+            proxyProgress: 100,
+            proxyError: undefined,
+          };
+        });
+        setProxyJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId
+              ? {
+                  ...j,
+                  status: 'completed',
+                  progress: 100,
+                  targetWidth: res.width,
+                  targetHeight: res.height,
+                  codecUsed: res.codecUsed,
+                  proxySizeBytes: res.fileSizeBytes,
+                }
+              : j
+          )
+        );
+        showNotice(
+          `540p proxy ready for "${targetAsset.name}" (${res.width}×${res.height})`
+        );
+      })
+      .catch((err) => {
+        const cancelled = controller.signal.aborted;
+        const msg = cancelled
+          ? 'Cancelled by user'
+          : err instanceof Error
+          ? err.message
+          : String(err);
+        updateAssetSilently(targetAsset.id, (m) => ({
+          ...m,
+          proxyStatus: cancelled ? 'none' : 'error',
+          proxyProgress: 0,
+          proxyError: cancelled ? undefined : msg,
+        }));
+        setProxyJobs((prev) =>
+          prev.map((j) =>
+            j.id === jobId
+              ? {
+                  ...j,
+                  status: cancelled ? 'cancelled' : 'error',
+                  errorMessage: msg,
+                }
+              : j
+          )
+        );
+      });
+  }, [proxyJobs, project.mediaBin, updateAssetSilently, showNotice]);
+
   const downloadTextFile = (content: string, filename: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
@@ -748,6 +988,7 @@ export default function App() {
         }
         lastSavedLabel={lastSavedLabel}
         onNewProject={() => {
+          resetProxyQueue();
           const blank = createBlankProject();
           setHistory(createCommandHistory(blank));
           setPlayheadMs(0);
@@ -766,6 +1007,36 @@ export default function App() {
         }}
         onOpenShortcuts={() => setIsShortcutsOpen(true)}
         onOpenExport={() => setIsExportOpen(true)}
+        proxyJobs={proxyJobs}
+        proxyMode={project.settings.proxyMode}
+        onChangeProxyMode={(mode) =>
+          commitProject(
+            (p) => ({
+              ...p,
+              settings: { ...p.settings, proxyMode: mode },
+            }),
+            'Change Proxy Mode'
+          )
+        }
+        onCancelProxyJob={(jobId) => {
+          proxyAbortMapRef.current.get(jobId)?.abort();
+          setProxyJobs((prev) =>
+            prev.map((j) =>
+              j.id === jobId && j.status === 'queued'
+                ? { ...j, status: 'cancelled', errorMessage: 'Cancelled by user' }
+                : j
+            )
+          );
+        }}
+        onRetryProxyJob={(mediaId) => {
+          const asset = project.mediaBin.find((m) => m.id === mediaId);
+          if (asset) enqueueProxyForAssets([asset]);
+        }}
+        onClearFinishedProxyJobs={() =>
+          setProxyJobs((prev) =>
+            prev.filter((j) => j.status === 'queued' || j.status === 'generating')
+          )
+        }
       />
 
       {/* Crash Recovery Banner or Brief Action Notice */}
@@ -821,14 +1092,25 @@ export default function App() {
               showNotice(`Linked ${picked.files.length} local file(s) via File System Access API`);
             }
           }}
-          onToggleAssetProxy={(assetId) =>
+          onToggleAssetProxy={(assetId) => {
+            const asset = project.mediaBin.find((m) => m.id === assetId);
+            if (!asset) return;
+            if (asset.proxyStatus === 'generating' || asset.proxyStatus === 'queued') {
+              showNotice(`Generating 540p proxy for "${asset.name}"...`);
+              return;
+            }
+            if (!asset.proxyUrl && asset.sourceUrl.startsWith('blob:')) {
+              enqueueProxyForAssets([asset]);
+              showNotice(`Queued background 540p proxy for "${asset.name}"`);
+              return;
+            }
             commitProject((p) => ({
               ...p,
               mediaBin: p.mediaBin.map((m) =>
                 m.id === assetId ? { ...m, proxyGenerated: !m.proxyGenerated } : m
               ),
-            }), 'Toggle Asset Proxy')
-          }
+            }), 'Toggle Asset Proxy');
+          }}
           isTranscribingWhisper={isTranscribingWhisper}
           onRunWhisperWorker={async () => {
             if (typeof Worker === 'undefined' || isTranscribingWhisper) return;
@@ -1155,6 +1437,38 @@ export default function App() {
           workspaceMode={workspaceMode}
           mediaCache={mediaCacheRef.current}
           mediaTick={mediaTick}
+          selectedClip={selectedClip}
+          isMaskEditing={isMaskEditing}
+          onPreviewMaskDrag={(clipId, updater) => {
+            setHistory((h) => {
+              const p = h.present;
+              if (!maskDragOrigClipsRef.current) {
+                maskDragOrigClipsRef.current = p.clips;
+              }
+              return {
+                ...h,
+                present: {
+                  ...p,
+                  clips: p.clips.map((c) => (c.id === clipId ? updater(c) : c)),
+                },
+              };
+            });
+          }}
+          onCommitMaskDrag={() => {
+            const origClips = maskDragOrigClipsRef.current;
+            maskDragOrigClipsRef.current = null;
+            if (!origClips) return;
+            setHistory((h) => {
+              if (origClips === h.present.clips) return h;
+              const prevProj = { ...h.present, clips: origClips };
+              const cmd = createPatchCommand('Edit Clip Mask', prevProj, h.present);
+              return {
+                past: [...h.past, cmd],
+                present: h.present,
+                future: [],
+              };
+            });
+          }}
           onTogglePlay={() => setIsPlaying((p) => !p)}
           onChangePlaybackRate={(rate) => {
             setPlaybackRate(rate);
@@ -1180,6 +1494,9 @@ export default function App() {
           playheadMs={playheadMs}
           workspaceMode={workspaceMode}
           hasCopiedAttributes={copiedAttrs !== null}
+          isMaskEditing={isMaskEditing}
+          onToggleMaskEditing={setIsMaskEditing}
+          onJumpToTime={handleSeek}
           onUpdateClip={(clipId, updater) =>
             commitProject((p) => ({
               ...p,
@@ -1189,7 +1506,10 @@ export default function App() {
           onUpdateProjectSettings={commitProject}
           onCopyAttributes={(clip) => {
             setCopiedAttrs({
-              transform: { ...clip.transform },
+              transform: {
+                ...clip.transform,
+                mask: cloneClipMask(clip.transform.mask),
+              },
               color: { ...clip.color },
               effects: clip.effects.map((e) => ({ ...e })),
               keying: { ...clip.keying },
@@ -1204,7 +1524,10 @@ export default function App() {
                 c.id === clipId
                   ? {
                       ...c,
-                      transform: { ...copiedAttrs.transform },
+                      transform: {
+                        ...copiedAttrs.transform,
+                        mask: cloneClipMask(copiedAttrs.transform.mask),
+                      },
                       color: { ...copiedAttrs.color },
                       effects: copiedAttrs.effects.map((e) => ({ ...e, id: makeId('fx') })),
                       keying: { ...copiedAttrs.keying },
@@ -1516,6 +1839,7 @@ export default function App() {
         currentProjectId={project.projectId}
         savedProjects={savedProjects}
         onNewProject={() => {
+          resetProxyQueue();
           const blank = createBlankProject();
           setHistory(createCommandHistory(blank));
           setPlayheadMs(0);
@@ -1541,6 +1865,7 @@ export default function App() {
         onLoadFromIndexedDb={async (projectId) => {
           const loaded = await loadProjectFromIndexedDb(projectId);
           if (loaded) {
+            resetProxyQueue();
             setHistory(createCommandHistory(loaded));
             setPlayheadMs(0);
             setIsPlaying(false);
@@ -1555,6 +1880,7 @@ export default function App() {
         onLoadJsonFile={async (file) => {
           try {
             const sanitized = validateAndSanitizeProject(JSON.parse(await file.text()));
+            resetProxyQueue();
             setHistory(createCommandHistory(sanitized));
             setPlayheadMs(0);
             showNotice(`Loaded project "${sanitized.name}"`);

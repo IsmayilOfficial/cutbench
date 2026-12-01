@@ -69,6 +69,22 @@ import {
   findAdjacentClipPairs,
   findNearestAdjacentPairAtTime,
 } from './transitions';
+import {
+  computeProxyDimensions,
+  estimateAssetBitrateMbps,
+  isHighBitrateOr4KAsset,
+  shouldUseProxyPlayback,
+} from './proxy';
+import { computeKeyframeMotionVector, MOTION_BLUR_TAP_COUNT } from './motionBlur';
+import {
+  buildSvgMaskPath,
+  computeMaskSegments,
+  createMaskPointsFromBounds,
+  insertMaskPointOnLongestEdge,
+  isPointInMaskPolygon,
+  projectToClipNormalized,
+  resolveClipMask,
+} from './mask';
 
 test('formatTimecode formats hours, minutes, seconds, and frames accurately', () => {
   assert.equal(formatTimecode(0, 30), '00:00:00:00');
@@ -618,3 +634,213 @@ test('transitions helpers find adjacent pairs, apply/clear seam transitions, and
   assert.equal(midV1[1].transitionRole, 'incoming');
   assert.ok(Math.abs(midV1[1].transitionProgress - 0.5) < 0.01);
 });
+
+test('proxy qualification detects 4K/high-bitrate assets, scales to 540p, and bypasses proxies during export', () => {
+  // 25 MB across 5s = 40 Mbps
+  assert.equal(estimateAssetBitrateMbps(25_000_000, 5000), 40);
+  assert.equal(estimateAssetBitrateMbps(0, 5000), 0);
+
+  // 4K UHD video qualifies
+  assert.equal(
+    isHighBitrateOr4KAsset({ kind: 'video', width: 3840, height: 2160, estimatedBitrateMbps: 12 }),
+    true
+  );
+  // High-bitrate 1080p video (>= 20 Mbps) qualifies
+  assert.equal(
+    isHighBitrateOr4KAsset({ kind: 'video', width: 1920, height: 1080, estimatedBitrateMbps: 35 }),
+    true
+  );
+  // Standard lightweight 1080p clip does not trigger auto proxy
+  assert.equal(
+    isHighBitrateOr4KAsset({
+      kind: 'video',
+      width: 1920,
+      height: 1080,
+      estimatedBitrateMbps: 8,
+      fileSizeBytes: 5_000_000,
+    }),
+    false
+  );
+  // 4K still image qualifies; audio never qualifies
+  assert.equal(isHighBitrateOr4KAsset({ kind: 'image', width: 4096, height: 2160 }), true);
+  assert.equal(isHighBitrateOr4KAsset({ kind: 'audio', width: 0, height: 0 }), false);
+
+  // 16:9 4K -> 960x540; 9:16 4K -> 540x960
+  assert.deepEqual(computeProxyDimensions(3840, 2160), { width: 960, height: 540 });
+  assert.deepEqual(computeProxyDimensions(2160, 3840), { width: 540, height: 960 });
+
+  const proxiedAsset = { proxyGenerated: true, proxyUrl: 'blob:http://localhost:3000/proxy-540p' };
+  assert.equal(shouldUseProxyPlayback(proxiedAsset, 'auto', false), true);
+  assert.equal(shouldUseProxyPlayback(proxiedAsset, 'off', false), false);
+  // Exports pass preferOriginalSource = true so full-res source is always preserved
+  assert.equal(shouldUseProxyPlayback(proxiedAsset, 'always', true), false);
+});
+
+test('computeKeyframeMotionVector derives per-frame directional vectors across keyframes and populates renderGraph', () => {
+  const proj = createInitialProject();
+  const baseClip = proj.clips[0];
+
+  // Static clip without multi-keyframe transform motion returns 0 velocity and single pass
+  const staticClip = { ...baseClip, keyframes: {} };
+  const staticVec = computeKeyframeMotionVector(staticClip, 500, 1920, 1080, 30, 0.75);
+  assert.equal(staticVec.hasKeyframeMotion, false);
+  assert.equal(staticVec.magnitudePx, 0);
+  assert.equal(staticVec.samples.length, 1);
+
+  // Linear horizontal + vertical pan: x from -0.25 to +0.25 over 1000ms at 30fps, intensity 0.5 (1x shutter)
+  // Expect dxPerFrame = (0.5 / 30) * 1920 = 32 px/frame
+  const panClip = {
+    ...baseClip,
+    durationMs: 1000,
+    keyframes: {
+      x: [
+        { id: 'kx1', timeMs: 0, value: -0.25, easing: 'linear' as const },
+        { id: 'kx2', timeMs: 1000, value: 0.25, easing: 'linear' as const },
+      ],
+      y: [
+        { id: 'ky1', timeMs: 0, value: 0, easing: 'linear' as const },
+        { id: 'ky2', timeMs: 1000, value: 0, easing: 'linear' as const },
+      ],
+    },
+  };
+  const linearVec = computeKeyframeMotionVector(panClip, 500, 1920, 1080, 30, 0.5);
+  assert.equal(linearVec.hasKeyframeMotion, true);
+  assert.ok(Math.abs(linearVec.dxPx - 32) < 0.2);
+  assert.ok(Math.abs(linearVec.dyPx) < 0.01);
+  assert.equal(linearVec.angleDeg, 0);
+  assert.equal(linearVec.samples.length, 16);
+  const weightSum = linearVec.samples.reduce((s, t) => s + t.weight, 0);
+  assert.ok(Math.abs(weightSum - 1) < 1e-6);
+  // Moderate velocity (intensity 0.25 -> 16 px/f <= 28) uses 8 taps
+  const moderateVec = computeKeyframeMotionVector(panClip, 500, 1920, 1080, 30, 0.25);
+  assert.equal(moderateVec.samples.length, MOTION_BLUR_TAP_COUNT);
+
+  // Eased curve + rotation/scale: peak velocity at 500ms must exceed velocity near 30ms endpoint
+  const easedClip = {
+    ...baseClip,
+    durationMs: 1000,
+    keyframes: {
+      x: [
+        { id: 'ex1', timeMs: 0, value: -0.3, easing: 'easeInOut' as const },
+        { id: 'ex2', timeMs: 1000, value: 0.3, easing: 'linear' as const },
+      ],
+      rotationDeg: [
+        { id: 'er1', timeMs: 0, value: -30, easing: 'easeInOut' as const },
+        { id: 'er2', timeMs: 1000, value: 30, easing: 'linear' as const },
+      ],
+    },
+  };
+  const edgeVec = computeKeyframeMotionVector(easedClip, 40, 1920, 1080, 30, 0.75);
+  const midVec = computeKeyframeMotionVector(easedClip, 500, 1920, 1080, 30, 0.75);
+  assert.ok(midVec.magnitudePx > edgeVec.magnitudePx * 3);
+  assert.ok(midVec.dRotationDeg > 1);
+  assert.ok(midVec.bridgeBlurPx > 0);
+
+  // buildRenderGraph attaches motionVector only when motion-blur effect is enabled
+  const mbProj = {
+    ...proj,
+    clips: proj.clips.map((c) =>
+      c.id === 'clip_city_1'
+        ? {
+            ...panClip,
+            effects: [
+              ...c.effects,
+              {
+                id: 'fx_mb_test',
+                kind: 'motion-blur' as const,
+                label: 'Directional Motion Blur',
+                enabled: true,
+                intensity: 0.5,
+              },
+            ],
+          }
+        : c
+    ),
+  };
+  const graph = buildRenderGraph(mbProj, 500);
+  const node = graph.nodes.find((n) => n.clipId === 'clip_city_1')!;
+  assert.ok(node.motionVector);
+  assert.ok(Math.abs(node.motionVector.dxPx - 32) < 0.2);
+});
+
+test('mask path geometry generates rectangular/elliptical path points, Bezier tangents, and renderGraph nodes', () => {
+  // Rectangle creates 4 corner path points
+  const rectPts = createMaskPointsFromBounds('rectangle', 0.2, 0.25, 0.8, 0.75);
+  assert.equal(rectPts.length, 4);
+  assert.deepEqual(
+    rectPts.map((p) => [Number(p.x.toFixed(2)), Number(p.y.toFixed(2))]),
+    [
+      [0.2, 0.25],
+      [0.8, 0.25],
+      [0.8, 0.75],
+      [0.2, 0.75],
+    ]
+  );
+  assert.equal(isPointInMaskPolygon(0.5, 0.5, rectPts), true);
+  assert.equal(isPointInMaskPolygon(0.1, 0.5, rectPts), false);
+
+  const expandedRect = insertMaskPointOnLongestEdge(rectPts);
+  assert.equal(expandedRect.length, 5);
+
+  // Ellipse creates 4 cardinal points with exact cubic Bezier curve segments
+  const ellipsePts = createMaskPointsFromBounds('ellipse', 0.2, 0.2, 0.8, 0.8);
+  assert.equal(ellipsePts.length, 4);
+  const ellipseMask = {
+    shape: 'ellipse' as const,
+    mode: 'hide' as const,
+    featherPx: 12,
+    opacity: 1,
+    points: ellipsePts,
+  };
+  const segs = computeMaskSegments(ellipseMask, 1000, 1000, true);
+  assert.ok(segs);
+  assert.equal(segs.segments.length, 4);
+  assert.equal(segs.segments[0].kind, 'cubic');
+  const svgD = buildSvgMaskPath(ellipseMask, 1920, 1080);
+  assert.ok(svgD.startsWith('M '));
+  assert.ok(svgD.includes(' C '));
+  assert.ok(svgD.endsWith('Z'));
+
+  // Inverse projection under 90-degree rotated, translated, scaled clip
+  const unproj = projectToClipNormalized(
+    1920 * 0.5,
+    1080 * 0.5 + 108,
+    { x: 0, y: 0, scale: 1, rotationDeg: 90 },
+    1920,
+    1080
+  );
+  // 90 deg rotation maps clip +X (right) to screen +Y (down), so +108px Y maps to u > 0.5, v = 0.5
+  assert.ok(unproj.u > 0.54 && unproj.u < 0.57);
+  assert.ok(Math.abs(unproj.v - 0.5) < 0.005);
+
+  // Legacy maskShape fallback & buildRenderGraph propagation
+  const legacyResolved = resolveClipMask({ maskShape: 'ellipse', maskFeather: 8 });
+  assert.equal(legacyResolved.shape, 'ellipse');
+  assert.equal(legacyResolved.points.length, 4);
+  assert.equal(legacyResolved.featherPx, 8);
+
+  const proj = createInitialProject();
+  const maskedProj = {
+    ...proj,
+    clips: proj.clips.map((c) =>
+      c.id === 'clip_city_1'
+        ? {
+            ...c,
+            transform: {
+              ...c.transform,
+              maskShape: 'ellipse' as const,
+              maskFeather: 12,
+              mask: ellipseMask,
+            },
+          }
+        : c
+    ),
+  };
+  const graph = buildRenderGraph(maskedProj, 500);
+  const node = graph.nodes.find((n) => n.clipId === 'clip_city_1')!;
+  assert.equal(node.transform.mask?.mode, 'hide');
+  assert.equal(node.transform.mask?.points.length, 4);
+});
+
+
+

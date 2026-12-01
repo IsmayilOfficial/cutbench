@@ -387,7 +387,10 @@ export async function exportWithWebCodecs(
       const nextTimestampUs = Math.round(((i + 1) * 1_000_000) / fps);
       const frameDurationUs = Math.max(1, nextTimestampUs - timestampUs);
 
-      renderProjectFrame(ctx, project, tMs, mediaCache, { safeZone: 'none' });
+      renderProjectFrame(ctx, project, tMs, mediaCache, {
+        safeZone: 'none',
+        preferOriginalSource: true,
+      });
       mp4Normalizer?.recordSubmittedTimestamp(timestampUs);
 
       const frame = new VideoFrame(canvas, { timestamp: timestampUs, duration: frameDurationUs });

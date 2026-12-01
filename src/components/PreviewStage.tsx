@@ -11,11 +11,24 @@ import {
   StepBack,
   StepForward,
 } from 'lucide-react';
+import { shouldUseProxyPlayback } from '../core/proxy';
+import { evaluateKeyframes } from '../core/keyframes';
+import {
+  buildSvgMaskPath,
+  clampNormalized,
+  createMaskPointsFromBounds,
+  isPointInMaskPolygon,
+  projectToClipNormalized,
+  resolveClipMask,
+} from '../core/mask';
 import { buildRenderGraph } from '../core/renderGraph';
 import { formatTimecode } from '../core/timeline';
 import type {
   CutbenchProject,
+  MaskPoint,
+  MaskShape,
   SafeZonePreset,
+  TimelineClip,
   WorkspaceMode,
 } from '../core/types';
 import {
@@ -47,6 +60,13 @@ interface PreviewStageProps {
   workspaceMode: WorkspaceMode;
   mediaCache: MediaElementCache;
   mediaTick: number;
+  selectedClip: TimelineClip | null;
+  isMaskEditing: boolean;
+  onPreviewMaskDrag?: (
+    clipId: string,
+    updater: (clip: TimelineClip) => TimelineClip
+  ) => void;
+  onCommitMaskDrag?: (clipId: string) => void;
   onTogglePlay: () => void;
   onChangePlaybackRate: (rate: number) => void;
   onToggleLoop: () => void;
@@ -66,6 +86,10 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   workspaceMode,
   mediaCache,
   mediaTick,
+  selectedClip,
+  isMaskEditing,
+  onPreviewMaskDrag,
+  onCommitMaskDrag,
   onTogglePlay,
   onChangePlaybackRate,
   onToggleLoop,
@@ -77,17 +101,67 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
   const scopeCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const workerRef = React.useRef<Worker | null>(null);
-  const uploadedBitmapsRef = React.useRef<Set<string>>(new Set());
+  const uploadedBitmapsRef = React.useRef<Map<string, string>>(new Map());
   const revisionRef = React.useRef(0);
 
   const [showScopes, setShowScopes] = React.useState(false);
   const [scopeMode, setScopeMode] = React.useState<ScopeViewMode>('all');
   const [isFullscreen, setIsFullscreen] = React.useState(false);
 
+  const maskOverlayRef = React.useRef<SVGSVGElement>(null);
+  const maskDragRef = React.useRef<
+    | {
+        kind: 'point';
+        pointIndex: number;
+        dirty: boolean;
+      }
+    | {
+        kind: 'move';
+        startU: number;
+        startV: number;
+        origPoints: MaskPoint[];
+        dirty: boolean;
+      }
+    | {
+        kind: 'draw';
+        shape: MaskShape;
+        startU: number;
+        startV: number;
+        dirty: boolean;
+      }
+    | null
+  >(null);
+
   const scopeConfigRef = React.useRef({ showScopes, scopeMode });
   scopeConfigRef.current = { showScopes, scopeMode };
 
   const proxyScale = project.settings.proxyMode === 'always' ? 0.5 : 1;
+
+  const isSelectedClipActive = Boolean(
+    selectedClip &&
+      playheadMs >= selectedClip.startMs &&
+      playheadMs <= selectedClip.startMs + selectedClip.durationMs
+  );
+  const maskLocalMs = selectedClip
+    ? Math.max(0, Math.min(selectedClip.durationMs, playheadMs - selectedClip.startMs))
+    : 0;
+  const evalMaskTransform = selectedClip
+    ? {
+        x: evaluateKeyframes(selectedClip.keyframes.x, maskLocalMs, selectedClip.transform.x),
+        y: evaluateKeyframes(selectedClip.keyframes.y, maskLocalMs, selectedClip.transform.y),
+        scale: evaluateKeyframes(
+          selectedClip.keyframes.scale,
+          maskLocalMs,
+          selectedClip.transform.scale
+        ),
+        rotationDeg: evaluateKeyframes(
+          selectedClip.keyframes.rotationDeg,
+          maskLocalMs,
+          selectedClip.transform.rotationDeg
+        ),
+      }
+    : null;
+  const activeMask = selectedClip ? resolveClipMask(selectedClip.transform) : null;
 
   React.useEffect(() => {
     revisionRef.current += 1;
@@ -171,12 +245,19 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       let cancelled = false;
       const pendingUploads: Promise<void>[] = [];
       for (const asset of project.mediaBin) {
-        const img = mediaCache.images.get(asset.id);
+        const useProxy = shouldUseProxyPlayback(asset, project.settings.proxyMode);
+        const proxyImg = useProxy ? mediaCache.proxyImages.get(asset.id) : undefined;
+        const origImg = mediaCache.images.get(asset.id);
+        const img =
+          proxyImg && proxyImg.complete && proxyImg.naturalWidth > 0 ? proxyImg : origImg;
+        const targetUrl =
+          img === proxyImg && asset.proxyUrl ? asset.proxyUrl : asset.sourceUrl;
+
         if (
           img &&
           img.complete &&
           img.naturalWidth > 0 &&
-          !uploadedBitmapsRef.current.has(asset.id)
+          uploadedBitmapsRef.current.get(asset.id) !== targetUrl
         ) {
           pendingUploads.push(
             createImageBitmap(img).then((bmp) => {
@@ -184,7 +265,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
                 bmp.close();
                 return;
               }
-              uploadedBitmapsRef.current.add(asset.id);
+              uploadedBitmapsRef.current.set(asset.id, targetUrl);
               const msg: RenderWorkerInMessage = {
                 type: 'setBitmap',
                 mediaId: asset.id,
@@ -353,6 +434,232 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
             data-testid="preview-canvas"
             className="w-full h-full object-contain block"
           />
+          {isMaskEditing && selectedClip && isSelectedClipActive && evalMaskTransform && activeMask && (
+            <svg
+              ref={maskOverlayRef}
+              data-testid="mask-overlay"
+              viewBox={`0 0 ${project.settings.width} ${project.settings.height}`}
+              className="absolute inset-0 w-full h-full touch-none select-none cursor-crosshair"
+              onPointerDown={(e) => {
+                const svg = maskOverlayRef.current;
+                if (!svg || !onPreviewMaskDrag) return;
+                const rect = svg.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return;
+                const W = project.settings.width;
+                const H = project.settings.height;
+                const px = ((e.clientX - rect.left) / rect.width) * W;
+                const py = ((e.clientY - rect.top) / rect.height) * H;
+                const { u, v } = projectToClipNormalized(px, py, evalMaskTransform, W, H);
+
+                // 1. Hit test individual path point handles first
+                const hitThreshold = Math.max(0.025, 16 / Math.max(1, rect.width));
+                let hitIdx = -1;
+                let bestDist = hitThreshold;
+                if (activeMask.shape !== 'none') {
+                  activeMask.points.forEach((pt, idx) => {
+                    const d = Math.hypot(pt.x - u, pt.y - v);
+                    if (d < bestDist) {
+                      bestDist = d;
+                      hitIdx = idx;
+                    }
+                  });
+                }
+
+                svg.setPointerCapture(e.pointerId);
+                if (hitIdx >= 0) {
+                  maskDragRef.current = { kind: 'point', pointIndex: hitIdx, dirty: false };
+                  return;
+                }
+
+                // 2. Dragging inside existing mask translates all path points
+                if (
+                  activeMask.shape !== 'none' &&
+                  activeMask.points.length >= 3 &&
+                  isPointInMaskPolygon(u, v, activeMask.points)
+                ) {
+                  maskDragRef.current = {
+                    kind: 'move',
+                    startU: u,
+                    startV: v,
+                    origPoints: activeMask.points.map((p) => ({ ...p })),
+                    dirty: false,
+                  };
+                  return;
+                }
+
+                // 3. Dragging elsewhere draws a fresh rectangular or elliptical mask
+                const drawShape: MaskShape =
+                  activeMask.shape === 'none' ? 'rectangle' : activeMask.shape;
+                maskDragRef.current = {
+                  kind: 'draw',
+                  shape: drawShape,
+                  startU: u,
+                  startV: v,
+                  dirty: false,
+                };
+              }}
+              onPointerMove={(e) => {
+                const drag = maskDragRef.current;
+                const svg = maskOverlayRef.current;
+                if (!drag || !svg || !onPreviewMaskDrag) return;
+                const rect = svg.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return;
+                const W = project.settings.width;
+                const H = project.settings.height;
+                const px = ((e.clientX - rect.left) / rect.width) * W;
+                const py = ((e.clientY - rect.top) / rect.height) * H;
+                const { u, v } = projectToClipNormalized(px, py, evalMaskTransform, W, H);
+
+                if (drag.kind === 'point') {
+                  drag.dirty = true;
+                  onPreviewMaskDrag(selectedClip.id, (c) => {
+                    const cur = resolveClipMask(c.transform);
+                    const nextPts = cur.points.map((pt, idx) =>
+                      idx === drag.pointIndex
+                        ? { ...pt, x: clampNormalized(u), y: clampNormalized(v) }
+                        : pt
+                    );
+                    return {
+                      ...c,
+                      transform: {
+                        ...c.transform,
+                        maskShape: cur.shape,
+                        maskFeather: cur.featherPx,
+                        mask: { ...cur, points: nextPts },
+                      },
+                    };
+                  });
+                } else if (drag.kind === 'move') {
+                  const du = u - drag.startU;
+                  const dv = v - drag.startV;
+                  if (Math.hypot(du, dv) < 0.003 && !drag.dirty) return;
+                  drag.dirty = true;
+                  onPreviewMaskDrag(selectedClip.id, (c) => {
+                    const cur = resolveClipMask(c.transform);
+                    const nextPts = drag.origPoints.map((pt) => ({
+                      ...pt,
+                      x: clampNormalized(pt.x + du),
+                      y: clampNormalized(pt.y + dv),
+                    }));
+                    return {
+                      ...c,
+                      transform: {
+                        ...c.transform,
+                        maskShape: cur.shape,
+                        maskFeather: cur.featherPx,
+                        mask: { ...cur, points: nextPts },
+                      },
+                    };
+                  });
+                } else if (drag.kind === 'draw') {
+                  if (Math.hypot(u - drag.startU, v - drag.startV) < 0.012 && !drag.dirty) {
+                    return;
+                  }
+                  drag.dirty = true;
+                  const pts = createMaskPointsFromBounds(drag.shape, drag.startU, drag.startV, u, v);
+                  onPreviewMaskDrag(selectedClip.id, (c) => {
+                    const cur = resolveClipMask(c.transform);
+                    return {
+                      ...c,
+                      transform: {
+                        ...c.transform,
+                        maskShape: drag.shape,
+                        maskFeather: cur.featherPx,
+                        mask: {
+                          ...cur,
+                          shape: drag.shape,
+                          points: pts,
+                        },
+                      },
+                    };
+                  });
+                }
+              }}
+              onPointerUp={(e) => {
+                const drag = maskDragRef.current;
+                maskDragRef.current = null;
+                if (maskOverlayRef.current?.hasPointerCapture(e.pointerId)) {
+                  maskOverlayRef.current.releasePointerCapture(e.pointerId);
+                }
+                if (drag?.dirty) {
+                  onCommitMaskDrag?.(selectedClip.id);
+                }
+              }}
+              onPointerCancel={() => {
+                const drag = maskDragRef.current;
+                maskDragRef.current = null;
+                if (drag?.dirty) {
+                  onCommitMaskDrag?.(selectedClip.id);
+                }
+              }}
+            >
+              {(() => {
+                const W = project.settings.width;
+                const H = project.settings.height;
+                const cx = W * 0.5 + evalMaskTransform.x * W;
+                const cy = H * 0.5 + evalMaskTransform.y * H;
+                const pathD =
+                  activeMask.shape !== 'none' && activeMask.points.length >= 3
+                    ? buildSvgMaskPath(activeMask, W, H)
+                    : '';
+                const strokeColor = activeMask.mode === 'hide' ? '#ef4444' : '#f59e0b';
+                const strokeW = Math.max(2, W * 0.0024);
+                const handleR = Math.max(6, W * 0.0065);
+                return (
+                  <g
+                    transform={`translate(${cx} ${cy}) rotate(${evalMaskTransform.rotationDeg}) scale(${evalMaskTransform.scale}) translate(${-W * 0.5} ${-H * 0.5})`}
+                  >
+                    {pathD && activeMask.mode === 'reveal' && (
+                      <path
+                        d={`M 0 0 H ${W} V ${H} H 0 Z ${pathD}`}
+                        fill="rgba(9, 9, 11, 0.36)"
+                        fillRule="evenodd"
+                        className="pointer-events-none"
+                      />
+                    )}
+                    {pathD && activeMask.mode === 'hide' && (
+                      <path
+                        d={pathD}
+                        fill="rgba(239, 68, 68, 0.18)"
+                        className="pointer-events-none"
+                      />
+                    )}
+                    {pathD && (
+                      <path
+                        d={pathD}
+                        fill="transparent"
+                        stroke={strokeColor}
+                        strokeWidth={strokeW}
+                        strokeDasharray={`${Math.max(6, W * 0.007)} ${Math.max(4, W * 0.005)}`}
+                        className="cursor-move"
+                      />
+                    )}
+                    {activeMask.points.map((pt, idx) => (
+                      <g key={pt.id}>
+                        <circle
+                          cx={pt.x * W}
+                          cy={pt.y * H}
+                          r={handleR * 2.1}
+                          fill="transparent"
+                          className="cursor-grab active:cursor-grabbing"
+                        />
+                        <circle
+                          data-testid={`mask-point-${idx}`}
+                          cx={pt.x * W}
+                          cy={pt.y * H}
+                          r={handleR}
+                          fill={strokeColor}
+                          stroke="#09090b"
+                          strokeWidth={Math.max(2, W * 0.0022)}
+                          className="cursor-grab active:cursor-grabbing"
+                        />
+                      </g>
+                    ))}
+                  </g>
+                );
+              })()}
+            </svg>
+          )}
         </div>
 
         {showScopes && (

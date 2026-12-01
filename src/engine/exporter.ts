@@ -30,7 +30,10 @@ export async function runExportJob(
     canvas.height = config.height;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Unable to initialize 2D canvas context for PNG export.');
-    renderProjectFrame(ctx, project, playheadMs, mediaCache, { safeZone: 'none' });
+    renderProjectFrame(ctx, project, playheadMs, mediaCache, {
+      safeZone: 'none',
+      preferOriginalSource: true,
+    });
     const blob = await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob(
         (b) => (b ? resolve(b) : reject(new Error('Failed to encode PNG still'))),
@@ -78,7 +81,10 @@ export async function runExportJob(
     for (let i = 0; i < frameCount; i++) {
       if (signal.aborted) throw new Error('Export cancelled');
       const tMs = (i / Math.max(1, frameCount - 1)) * exportDurMs;
-      renderProjectFrame(ctx, project, tMs, mediaCache, { safeZone: 'none' });
+      renderProjectFrame(ctx, project, tMs, mediaCache, {
+        safeZone: 'none',
+        preferOriginalSource: true,
+      });
       const imgData = ctx.getImageData(0, 0, gifW, gifH);
       frames.push({ width: gifW, height: gifH, data: imgData.data });
       onProgress(Math.min(88, Math.round(((i + 1) / frameCount) * 88)));
@@ -106,7 +112,10 @@ export async function runExportJob(
     for (let i = 0; i < frameCount; i++) {
       if (signal.aborted) throw new Error('Export cancelled');
       const t = (i / (frameCount - 1)) * durationMs;
-      renderProjectFrame(ctx, project, t, mediaCache, { safeZone: 'none' });
+      renderProjectFrame(ctx, project, t, mediaCache, {
+        safeZone: 'none',
+        preferOriginalSource: true,
+      });
       frames.push({ timeMs: Math.round(t), dataUrl: canvas.toDataURL('image/png') });
       onProgress(Math.round(((i + 1) / frameCount) * 100));
       await new Promise((r) => setTimeout(r, 20));
@@ -178,7 +187,10 @@ export async function runExportJob(
       recorder.stop();
       throw new Error('Export cancelled');
     }
-    renderProjectFrame(ctx, project, t, mediaCache, { safeZone: 'none' });
+    renderProjectFrame(ctx, project, t, mediaCache, {
+      safeZone: 'none',
+      preferOriginalSource: true,
+    });
     onProgress(Math.min(96, Math.round((t / Math.max(1, exportDurationMs)) * 96)));
     await new Promise((r) => setTimeout(r, Math.max(16, stepMs * 0.45)));
   }

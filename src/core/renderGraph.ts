@@ -1,10 +1,13 @@
 import { evaluateKeyframes, mapTimelineToSourceMs } from './keyframes';
+import { cloneClipMask } from './mask';
+import { computeKeyframeMotionVector, type FrameMotionVector } from './motionBlur';
 import { findAdjacentClipPairs } from './transitions';
 import type {
   BlendMode,
   ClipColorGrade,
   ClipEffect,
   ClipKeying,
+  ClipMask,
   ClipTextSettings,
   MaskShape,
   MediaAsset,
@@ -27,6 +30,7 @@ export interface EvaluatedTransform {
   cropLeft: number;
   maskShape: MaskShape;
   maskFeather: number;
+  mask?: ClipMask;
 }
 
 export interface RenderClipNode {
@@ -49,6 +53,7 @@ export interface RenderClipNode {
   color: ClipColorGrade;
   keying: ClipKeying;
   effects: ClipEffect[];
+  motionVector?: FrameMotionVector;
   text?: ClipTextSettings;
   stickerEmoji?: string;
 }
@@ -82,6 +87,7 @@ function evaluateClipTransform(clip: TimelineClip, localMs: number): EvaluatedTr
     cropLeft: clip.transform.cropLeft,
     maskShape: clip.transform.maskShape,
     maskFeather: clip.transform.maskFeather,
+    mask: cloneClipMask(clip.transform.mask),
   };
 }
 
@@ -92,9 +98,18 @@ function createRenderNode(
   localTimeMs: number,
   transitionKind: TransitionKind,
   transitionProgress: number,
+  width: number,
+  height: number,
+  fps: number,
   transitionRole?: 'outgoing' | 'incoming'
 ): RenderClipNode {
   const asset = mediaMap.get(clip.mediaId);
+  const enabledEffects = clip.effects.filter((fx) => fx.enabled);
+  const mbFx = enabledEffects.find((fx) => fx.kind === 'motion-blur');
+  const motionVector =
+    mbFx && mbFx.intensity > 0
+      ? computeKeyframeMotionVector(clip, localTimeMs, width, height, fps, mbFx.intensity)
+      : undefined;
   return {
     clipId: clip.id,
     trackId: clip.trackId,
@@ -114,7 +129,8 @@ function createRenderNode(
     transform: evaluateClipTransform(clip, localTimeMs),
     color: clip.color,
     keying: clip.keying,
-    effects: clip.effects.filter((fx) => fx.enabled),
+    effects: enabledEffects,
+    motionVector,
     text: clip.text,
     stickerEmoji: clip.stickerEmoji,
   };
@@ -191,6 +207,9 @@ export function buildRenderGraph(
           outgoingPartner.durationMs,
           clip.transitionIn,
           transitionProgress,
+          project.settings.width,
+          project.settings.height,
+          project.settings.fps,
           'outgoing'
         )
       );
@@ -204,6 +223,9 @@ export function buildRenderGraph(
         localTimeMs,
         inTransition ? clip.transitionIn : 'none',
         transitionProgress,
+        project.settings.width,
+        project.settings.height,
+        project.settings.fps,
         inTransition ? 'incoming' : undefined
       )
     );

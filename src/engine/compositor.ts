@@ -1,6 +1,9 @@
 import { applyChromaKeyToRgba } from '../core/chromaKey';
 import { BUILTIN_LUTS } from '../core/defaults';
 import { evaluateKeyframes, mapTimelineToSourceMs } from '../core/keyframes';
+import { resolveClipMask, traceMaskSubpath } from '../core/mask';
+import { computeKeyframeMotionVector } from '../core/motionBlur';
+import { shouldUseProxyPlayback } from '../core/proxy';
 import { isSafeMediaUrl } from '../core/timeline';
 import {
   computeTransitionCompositing,
@@ -17,13 +20,34 @@ import type {
 export interface MediaElementCache {
   images: Map<string, HTMLImageElement>;
   videos: Map<string, HTMLVideoElement>;
+  proxyImages: Map<string, HTMLImageElement>;
+  proxyVideos: Map<string, HTMLVideoElement>;
+  proxyUrls: Map<string, string>;
+  motionSrcCanvas?: HTMLCanvasElement;
+  motionAccumCanvas?: HTMLCanvasElement;
+  maskContentCanvas?: HTMLCanvasElement;
+  maskAlphaCanvas?: HTMLCanvasElement;
 }
 
 export function createMediaCache(): MediaElementCache {
   return {
     images: new Map(),
     videos: new Map(),
+    proxyImages: new Map(),
+    proxyVideos: new Map(),
+    proxyUrls: new Map(),
   };
+}
+
+function ensureScratchCanvas(
+  existing: HTMLCanvasElement | undefined,
+  width: number,
+  height: number
+): HTMLCanvasElement {
+  const cvs = existing ?? document.createElement('canvas');
+  if (cvs.width !== width) cvs.width = width;
+  if (cvs.height !== height) cvs.height = height;
+  return cvs;
 }
 
 export function preloadMediaAsset(
@@ -47,15 +71,35 @@ export function preloadMediaAsset(
       video.onloadeddata = () => onReady?.();
       cache.videos.set(asset.id, video);
     }
-    return;
-  }
-
-  if (!cache.images.has(asset.id)) {
+  } else if (!cache.images.has(asset.id)) {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => onReady?.();
     img.src = asset.sourceUrl;
     cache.images.set(asset.id, img);
+  }
+
+  // Also preload lightweight 540p proxy media if generated (never overwrites original source)
+  if (asset.proxyUrl && isSafeMediaUrl(asset.proxyUrl)) {
+    const prevProxyUrl = cache.proxyUrls.get(asset.id);
+    if (prevProxyUrl !== asset.proxyUrl) {
+      cache.proxyUrls.set(asset.id, asset.proxyUrl);
+      if (asset.kind === 'video') {
+        const proxyVideo = document.createElement('video');
+        proxyVideo.src = asset.proxyUrl;
+        proxyVideo.muted = true;
+        proxyVideo.playsInline = true;
+        proxyVideo.preload = 'auto';
+        proxyVideo.onloadeddata = () => onReady?.();
+        cache.proxyVideos.set(asset.id, proxyVideo);
+      } else if (asset.kind === 'image') {
+        const proxyImg = new Image();
+        proxyImg.crossOrigin = 'anonymous';
+        proxyImg.onload = () => onReady?.();
+        proxyImg.src = asset.proxyUrl;
+        cache.proxyImages.set(asset.id, proxyImg);
+      }
+    }
   }
 }
 
@@ -130,7 +174,11 @@ function renderClipVisual(
   height: number,
   cache: MediaElementCache,
   proxyScale: number,
-  transitionOverride?: TransitionRenderOverride
+  transitionOverride?: TransitionRenderOverride,
+  useProxy = false,
+  fps = 30,
+  skipMotionBlur = false,
+  projectWidth = width
 ): void {
   const localTimeMs = Math.max(0, timeMs - clip.startMs);
   const sourceTimeMs = mapTimelineToSourceMs(clip, localTimeMs);
@@ -180,6 +228,108 @@ function renderClipVisual(
     ? Math.cos(localTimeMs * 0.062) * 10 * shakeFx.intensity
     : 0;
 
+  const cx = width * 0.5 + xNorm * width + transitionState.offsetX + shakeX;
+  const cy = height * 0.5 + yNorm * height + transitionState.offsetY + shakeY;
+
+  if (!skipMotionBlur) {
+    const motionBlurFx = clip.effects.find((f) => f.kind === 'motion-blur' && f.enabled);
+    if (motionBlurFx && motionBlurFx.intensity > 0) {
+      const motionVec = computeKeyframeMotionVector(
+        clip,
+        localTimeMs,
+        width,
+        height,
+        fps,
+        motionBlurFx.intensity
+      );
+      if (motionVec.magnitudePx >= 1.0 && motionVec.samples.length > 1) {
+        cache.motionSrcCanvas = ensureScratchCanvas(cache.motionSrcCanvas, width, height);
+        cache.motionAccumCanvas = ensureScratchCanvas(cache.motionAccumCanvas, width, height);
+        const srcCtx = cache.motionSrcCanvas.getContext('2d');
+        const accumCtx = cache.motionAccumCanvas.getContext('2d');
+        if (srcCtx && accumCtx) {
+          srcCtx.clearRect(0, 0, width, height);
+          const neutralClip: TimelineClip = {
+            ...clip,
+            transitionIn: 'none',
+            transform: {
+              ...clip.transform,
+              x: 0,
+              y: 0,
+              scale: 1,
+              rotationDeg: 0,
+              opacity: 1,
+              blendMode: 'normal',
+            },
+            keyframes: {},
+          };
+          renderClipVisual(
+            srcCtx,
+            neutralClip,
+            asset,
+            clip.startMs + localTimeMs,
+            width,
+            height,
+            cache,
+            proxyScale,
+            undefined,
+            useProxy,
+            fps,
+            true,
+            projectWidth
+          );
+
+          accumCtx.clearRect(0, 0, width, height);
+          accumCtx.save();
+          accumCtx.globalCompositeOperation = 'lighter';
+          if (motionVec.bridgeBlurPx > 0.25) {
+            accumCtx.filter = `blur(${motionVec.bridgeBlurPx.toFixed(2)}px)`;
+          }
+          for (const tap of motionVec.samples) {
+            accumCtx.save();
+            accumCtx.globalAlpha = tap.weight;
+            accumCtx.translate(cx + tap.dxPx, cy + tap.dyPx);
+            accumCtx.rotate(((rot + tap.rotationDeltaDeg) * Math.PI) / 180);
+            const tapScale = Math.max(
+              0.05,
+              scale * transitionState.scaleMultiplier + tap.scaleDelta
+            );
+            accumCtx.scale(tapScale, tapScale);
+            accumCtx.drawImage(
+              cache.motionSrcCanvas,
+              -width * 0.5,
+              -height * 0.5,
+              width,
+              height
+            );
+            accumCtx.restore();
+          }
+          accumCtx.restore();
+
+          ctx.save();
+          if (transitionState.clipRect) {
+            ctx.beginPath();
+            ctx.rect(
+              transitionState.clipRect.x,
+              transitionState.clipRect.y,
+              transitionState.clipRect.w,
+              transitionState.clipRect.h
+            );
+            ctx.clip();
+          }
+          ctx.globalAlpha = Math.max(0, Math.min(1, opacity));
+          ctx.globalCompositeOperation =
+            clip.transform.blendMode === 'normal'
+              ? 'source-over'
+              : clip.transform.blendMode;
+          ctx.drawImage(cache.motionAccumCanvas, 0, 0, width, height);
+          ctx.restore();
+          return;
+        }
+      }
+    }
+  }
+
   ctx.save();
   if (transitionState.clipRect) {
     ctx.beginPath();
@@ -196,8 +346,6 @@ function renderClipVisual(
   ctx.globalCompositeOperation =
     clip.transform.blendMode === 'normal' ? 'source-over' : clip.transform.blendMode;
 
-  const cx = width * 0.5 + xNorm * width + transitionState.offsetX + shakeX;
-  const cy = height * 0.5 + yNorm * height + transitionState.offsetY + shakeY;
   ctx.translate(cx, cy);
   ctx.rotate((rot * Math.PI) / 180);
   ctx.scale(
@@ -205,17 +353,102 @@ function renderClipVisual(
     scale * transitionState.scaleMultiplier
   );
 
-  // Mask clipping
-  if (clip.transform.maskShape !== 'none') {
-    ctx.beginPath();
-    if (clip.transform.maskShape === 'circle') {
-      ctx.arc(0, 0, Math.min(width, height) * 0.36, 0, Math.PI * 2);
-    } else if (clip.transform.maskShape === 'ellipse') {
-      ctx.ellipse(0, 0, width * 0.42, height * 0.32, 0, 0, Math.PI * 2);
-    } else {
-      ctx.rect(-width * 0.38, -height * 0.38, width * 0.76, height * 0.76);
+  // Mask clipping (Reveal / Hide with path points & optional feathering)
+  const resolvedMask = resolveClipMask(clip.transform);
+  const coordScale = width / Math.max(1, projectWidth);
+  if (resolvedMask.shape !== 'none' && resolvedMask.points.length >= 3) {
+    if (resolvedMask.featherPx > 0.5 || resolvedMask.opacity < 0.99) {
+      cache.maskContentCanvas = ensureScratchCanvas(cache.maskContentCanvas, width, height);
+      cache.maskAlphaCanvas = ensureScratchCanvas(cache.maskAlphaCanvas, width, height);
+      const cCtx = cache.maskContentCanvas.getContext('2d');
+      const aCtx = cache.maskAlphaCanvas.getContext('2d');
+      if (cCtx && aCtx) {
+        cCtx.clearRect(0, 0, width, height);
+        const unmaskedClip: TimelineClip = {
+          ...clip,
+          transitionIn: 'none',
+          transform: {
+            ...clip.transform,
+            x: 0,
+            y: 0,
+            scale: 1,
+            rotationDeg: 0,
+            opacity: 1,
+            blendMode: 'normal',
+            maskShape: 'none',
+            maskFeather: 0,
+            mask: undefined,
+          },
+          keyframes: {},
+        };
+        renderClipVisual(
+          cCtx,
+          unmaskedClip,
+          asset,
+          clip.startMs + localTimeMs,
+          width,
+          height,
+          cache,
+          proxyScale,
+          undefined,
+          useProxy,
+          fps,
+          true,
+          projectWidth
+        );
+
+        aCtx.clearRect(0, 0, width, height);
+        aCtx.save();
+        const scaledFeather = resolvedMask.featherPx * coordScale;
+        if (resolvedMask.mode === 'reveal') {
+          if (resolvedMask.opacity < 0.99) {
+            aCtx.fillStyle = `rgba(255, 255, 255, ${(1 - resolvedMask.opacity).toFixed(3)})`;
+            aCtx.fillRect(0, 0, width, height);
+          }
+          aCtx.translate(width * 0.5, height * 0.5);
+          if (scaledFeather > 0.25) {
+            aCtx.filter = `blur(${scaledFeather.toFixed(2)}px)`;
+          }
+          aCtx.fillStyle = '#ffffff';
+          aCtx.beginPath();
+          traceMaskSubpath(aCtx, resolvedMask, width, height);
+          aCtx.fill();
+        } else {
+          aCtx.fillStyle = '#ffffff';
+          aCtx.fillRect(0, 0, width, height);
+          aCtx.translate(width * 0.5, height * 0.5);
+          aCtx.globalCompositeOperation = 'destination-out';
+          aCtx.globalAlpha = resolvedMask.opacity;
+          if (scaledFeather > 0.25) {
+            aCtx.filter = `blur(${scaledFeather.toFixed(2)}px)`;
+          }
+          aCtx.fillStyle = '#ffffff';
+          aCtx.beginPath();
+          traceMaskSubpath(aCtx, resolvedMask, width, height);
+          aCtx.fill();
+        }
+        aCtx.restore();
+
+        cCtx.save();
+        cCtx.globalCompositeOperation = 'destination-in';
+        cCtx.drawImage(cache.maskAlphaCanvas, 0, 0, width, height);
+        cCtx.restore();
+
+        ctx.drawImage(cache.maskContentCanvas, -width * 0.5, -height * 0.5, width, height);
+        ctx.restore();
+        return;
+      }
     }
-    ctx.clip();
+
+    ctx.beginPath();
+    if (resolvedMask.mode === 'hide') {
+      ctx.rect(-width * 2, -height * 2, width * 4, height * 4);
+      traceMaskSubpath(ctx, resolvedMask, width, height);
+      ctx.clip('evenodd');
+    } else {
+      traceMaskSubpath(ctx, resolvedMask, width, height);
+      ctx.clip();
+    }
   }
 
   // Crop region
@@ -291,8 +524,17 @@ function renderClipVisual(
   // Video / Image source draw
   ctx.filter = buildFilterString(clip);
 
-  const videoEl = asset ? cache.videos.get(asset.id) : undefined;
-  const imgEl = asset ? cache.images.get(asset.id) : undefined;
+  const proxyVideoEl = useProxy && asset ? cache.proxyVideos.get(asset.id) : undefined;
+  const origVideoEl = asset ? cache.videos.get(asset.id) : undefined;
+  const videoEl =
+    proxyVideoEl && proxyVideoEl.readyState >= 2 ? proxyVideoEl : origVideoEl;
+
+  const proxyImgEl = useProxy && asset ? cache.proxyImages.get(asset.id) : undefined;
+  const origImgEl = asset ? cache.images.get(asset.id) : undefined;
+  const imgEl =
+    proxyImgEl && proxyImgEl.complete && proxyImgEl.naturalWidth > 0
+      ? proxyImgEl
+      : origImgEl;
 
   // Subtle synthesized motion for procedural sample motion clips
   const motionDrift =
@@ -463,7 +705,7 @@ export function renderProjectFrame(
   project: CutbenchProject,
   timeMs: number,
   cache: MediaElementCache,
-  options: { safeZone: SafeZonePreset; proxyScale?: number }
+  options: { safeZone: SafeZonePreset; proxyScale?: number; preferOriginalSource?: boolean }
 ): void {
   const { width, height } = ctx.canvas;
   ctx.clearRect(0, 0, width, height);
@@ -541,6 +783,11 @@ export function renderProjectFrame(
       const outgoingPartner = activeOutgoingPartners.get(clip.id);
       if (inTransition && outgoingPartner) {
         const outAsset = project.mediaBin.find((m) => m.id === outgoingPartner.mediaId);
+        const outUseProxy = shouldUseProxyPlayback(
+          outAsset,
+          project.settings.proxyMode,
+          options.preferOriginalSource
+        );
         renderClipVisual(
           ctx,
           outgoingPartner,
@@ -554,16 +801,30 @@ export function renderProjectFrame(
             kind: clip.transitionIn,
             progress: transitionProgress,
             role: 'outgoing',
-          }
+          },
+          outUseProxy,
+          project.settings.fps,
+          false,
+          project.settings.width
         );
       }
 
       const asset = project.mediaBin.find((m) => m.id === clip.mediaId);
+      const useProxy = shouldUseProxyPlayback(
+        asset,
+        project.settings.proxyMode,
+        options.preferOriginalSource
+      );
       if (asset?.kind === 'compound' && asset.compoundClips) {
         for (const sub of asset.compoundClips) {
           const localTime = timeMs - clip.startMs;
           if (localTime >= sub.startMs && localTime <= sub.startMs + sub.durationMs) {
             const subAsset = project.mediaBin.find((m) => m.id === sub.mediaId);
+            const subUseProxy = shouldUseProxyPlayback(
+              subAsset,
+              project.settings.proxyMode,
+              options.preferOriginalSource
+            );
             renderClipVisual(
               ctx,
               sub,
@@ -572,7 +833,12 @@ export function renderProjectFrame(
               width,
               height,
               cache,
-              options.proxyScale ?? 1
+              options.proxyScale ?? 1,
+              undefined,
+              subUseProxy,
+              project.settings.fps,
+              false,
+              project.settings.width
             );
           }
         }
@@ -592,7 +858,11 @@ export function renderProjectFrame(
                 progress: transitionProgress,
                 role: 'incoming',
               }
-            : undefined
+            : undefined,
+          useProxy,
+          project.settings.fps,
+          false,
+          project.settings.width
         );
       }
     }

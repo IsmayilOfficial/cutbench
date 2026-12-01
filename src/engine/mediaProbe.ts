@@ -1,3 +1,4 @@
+import { estimateAssetBitrateMbps } from '../core/proxy';
 import { makeId } from '../core/timeline';
 import type { MediaAsset } from '../core/types';
 import type { WaveformRequest, WaveformResponse } from '../workers/waveform.worker';
@@ -89,22 +90,46 @@ export async function probeMediaFile(file: File): Promise<MediaAsset> {
       const finish = () => {
         if (done) return;
         done = true;
+        probe.onloadedmetadata = null;
+        probe.onloadeddata = null;
+        probe.onseeked = null;
+        probe.onerror = null;
+        probe.pause();
+        probe.removeAttribute('src');
+        probe.load();
         res();
       };
       probe.onloadedmetadata = () => {
-        if (Number.isFinite(probe.duration) && probe.duration > 0) {
-          durationMs = Math.round(probe.duration * 1000);
+        const seekableEnd =
+          probe.seekable && probe.seekable.length > 0
+            ? probe.seekable.end(probe.seekable.length - 1)
+            : 0;
+        const resolvedSec =
+          Number.isFinite(probe.duration) && probe.duration > 0
+            ? probe.duration
+            : Number.isFinite(seekableEnd) && seekableEnd > 0
+            ? seekableEnd
+            : 0;
+        if (resolvedSec > 0) {
+          durationMs = Math.max(250, Math.round(resolvedSec * 1000));
         }
         width = probe.videoWidth || 1920;
         height = probe.videoHeight || 1080;
-        probe.currentTime = Math.min(0.4, (probe.duration || 1) / 3);
+        if (Number.isFinite(probe.duration) && probe.duration > 0.6) {
+          probe.currentTime = Math.min(0.4, probe.duration / 3);
+        }
       };
       probe.onseeked = () => {
         thumbnailUrl = captureVideoThumbnail(probe);
         finish();
       };
       probe.onloadeddata = () => {
+        width = probe.videoWidth || width;
+        height = probe.videoHeight || height;
         if (!thumbnailUrl) thumbnailUrl = captureVideoThumbnail(probe);
+        if (!Number.isFinite(probe.duration) || probe.duration <= 0.6) {
+          finish();
+        }
       };
       probe.onerror = finish;
       setTimeout(finish, 3000);
@@ -115,14 +140,24 @@ export async function probeMediaFile(file: File): Promise<MediaAsset> {
     const probe = document.createElement('audio');
     probe.src = url;
     await new Promise<void>((res) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        probe.onloadedmetadata = null;
+        probe.onerror = null;
+        probe.removeAttribute('src');
+        probe.load();
+        res();
+      };
       probe.onloadedmetadata = () => {
         if (Number.isFinite(probe.duration) && probe.duration > 0) {
           durationMs = Math.round(probe.duration * 1000);
         }
-        res();
+        finish();
       };
-      probe.onerror = () => res();
-      setTimeout(res, 2500);
+      probe.onerror = finish;
+      setTimeout(finish, 2500);
     });
     waveformPeaks = await extractWaveformInWorker(file);
   } else if (isImage) {
@@ -138,6 +173,10 @@ export async function probeMediaFile(file: File): Promise<MediaAsset> {
     });
   }
 
+  const estimatedBitrateMbps = !isImage
+    ? estimateAssetBitrateMbps(file.size, durationMs)
+    : undefined;
+
   return {
     id: makeId('media'),
     name: file.name,
@@ -150,5 +189,8 @@ export async function probeMediaFile(file: File): Promise<MediaAsset> {
     fps: 30,
     hasAudio: !isImage,
     waveformPeaks,
+    fileSizeBytes: file.size,
+    estimatedBitrateMbps,
+    proxyStatus: 'none',
   };
 }

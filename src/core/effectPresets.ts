@@ -168,10 +168,27 @@ export const EFFECT_CHAIN_PRESETS: EffectChainPreset[] = [
     ],
   },
   {
+    id: 'chain_kinetic_motion',
+    name: 'Kinetic Motion Blur',
+    category: 'vfx',
+    description: 'Keyframe-driven shutter streak & directional velocity blur for smooth pans and zooms',
+    previewGradient: 'linear-gradient(135deg, #0f172a 0%, #2563eb 50%, #38bdf8 100%)',
+    previewCssFilter: 'contrast(1.14) saturate(1.1) blur(0.8px)',
+    badge: 'Vector Blur',
+    colorPatch: {
+      contrast: 10,
+      saturation: 8,
+    },
+    effects: [
+      { kind: 'motion-blur', label: 'Directional Motion Blur', intensity: 0.75 },
+      { kind: 'vignette', label: 'Optical Vignette', intensity: 0.32 },
+    ],
+  },
+  {
     id: 'chain_action_impact',
     name: 'Action Whip Impact',
     category: 'vfx',
-    description: 'Dynamic whip-pan entry + kinetic camera shake & punchy contrast vignette',
+    description: 'Dynamic whip-pan entry, directional motion blur, micro-shake & contrast vignette',
     previewGradient: 'linear-gradient(135deg, #450a0a 0%, #dc2626 50%, #f97316 100%)',
     previewCssFilter: 'contrast(1.2) saturate(1.18)',
     badge: 'Motion + FX',
@@ -180,6 +197,7 @@ export const EFFECT_CHAIN_PRESETS: EffectChainPreset[] = [
       saturation: 12,
     },
     effects: [
+      { kind: 'motion-blur', label: 'Directional Motion Blur', intensity: 0.7 },
       { kind: 'shake', label: 'Handheld Micro Shake', intensity: 0.55 },
       { kind: 'vignette', label: 'Optical Vignette', intensity: 0.4 },
     ],

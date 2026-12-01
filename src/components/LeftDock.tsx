@@ -236,19 +236,33 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                   className="group rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 overflow-hidden flex flex-col"
                 >
                   <div className="aspect-video bg-zinc-900 relative overflow-hidden">
-                    {(asset.thumbnailUrl || asset.sourceUrl) &&
-                    asset.kind !== 'audio' &&
-                    (asset.thumbnailUrl?.startsWith('data:image/jpeg;base64,') ||
-                      isSafeMediaUrl(asset.thumbnailUrl || asset.sourceUrl)) ? (
+                    {asset.kind !== 'audio' &&
+                    (asset.kind === 'image'
+                      ? asset.thumbnailUrl || asset.sourceUrl
+                      : asset.thumbnailUrl) &&
+                    ((asset.thumbnailUrl?.startsWith('data:image/jpeg;base64,') ||
+                      isSafeMediaUrl(
+                        asset.kind === 'image'
+                          ? asset.thumbnailUrl || asset.sourceUrl
+                          : asset.thumbnailUrl!
+                      ))) ? (
                       <img
-                        src={asset.thumbnailUrl || asset.sourceUrl}
+                        src={
+                          asset.kind === 'image'
+                            ? asset.thumbnailUrl || asset.sourceUrl
+                            : asset.thumbnailUrl!
+                        }
                         alt={asset.name}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
                     ) : (
                       <div className="w-full h-full flex items-center justify-center bg-zinc-900 text-amber-400">
-                        <Music className="w-5 h-5" />
+                        {asset.kind === 'audio' ? (
+                          <Music className="w-5 h-5" />
+                        ) : (
+                          <Film className="w-5 h-5" />
+                        )}
                       </div>
                     )}
                     <button
@@ -268,20 +282,41 @@ export const LeftDock: React.FC<LeftDockProps> = ({
                       {asset.name}
                     </p>
                     <div className="flex items-center justify-between gap-1">
-                      <p className="text-[10px] text-zinc-500 font-mono-tabular">
-                        {(asset.durationMs / 1000).toFixed(1)}s · {asset.kind}
+                      <p className="text-[10px] text-zinc-500 font-mono-tabular whitespace-nowrap">
+                        {(asset.durationMs / 1000).toFixed(1)}s ·{' '}
+                        {Math.max(asset.width, asset.height) >= 2560
+                          ? '4K'
+                          : asset.kind}
                       </p>
-                      {onToggleAssetProxy && asset.kind === 'video' && (
+                      {onToggleAssetProxy && (asset.kind === 'video' || asset.proxyUrl || asset.proxyStatus === 'generating' || asset.proxyStatus === 'queued') && (
                         <button
                           type="button"
+                          data-testid={`proxy-toggle-${asset.id}`}
+                          title={
+                            asset.proxyStatus === 'generating' || asset.proxyStatus === 'queued'
+                              ? 'Generating 540p background proxy...'
+                              : asset.proxyGenerated && asset.proxyUrl
+                              ? `Using ${asset.proxyWidth ?? ''}×${asset.proxyHeight ?? 540} proxy (click to use original)`
+                              : 'Using original source (click to generate/enable 540p proxy)'
+                          }
                           onClick={() => onToggleAssetProxy(asset.id)}
-                          className={`text-[9px] px-1 rounded border ${
-                            asset.proxyGenerated
-                              ? 'border-amber-500/60 text-amber-500'
-                              : 'border-zinc-700 text-zinc-500'
+                          className={`text-[9px] px-1 rounded border shrink-0 font-mono-tabular ${
+                            asset.proxyStatus === 'generating' || asset.proxyStatus === 'queued'
+                              ? 'border-amber-500/70 text-amber-400 bg-amber-500/10'
+                              : asset.proxyGenerated
+                              ? 'border-amber-500/60 text-amber-500 bg-amber-500/10'
+                              : 'border-zinc-700 text-zinc-500 hover:text-zinc-300'
                           }`}
                         >
-                          {asset.proxyGenerated ? 'Proxy' : 'Orig'}
+                          {asset.proxyStatus === 'generating'
+                            ? `${asset.proxyProgress ?? 0}%`
+                            : asset.proxyStatus === 'queued'
+                            ? 'Wait'
+                            : asset.proxyGenerated && asset.proxyUrl
+                            ? `${asset.proxyHeight ?? 540}p`
+                            : asset.proxyGenerated
+                            ? 'Proxy'
+                            : 'Orig'}
                         </button>
                       )}
                     </div>
