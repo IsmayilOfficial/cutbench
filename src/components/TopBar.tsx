@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Cpu,
   Download,
+  ExternalLink,
   FilePlus2,
   Keyboard,
   Loader2,
@@ -97,9 +98,16 @@ export const TopBar: React.FC<TopBarProps> = ({
     <header className="h-12 px-4 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex items-center justify-between gap-4 shrink-0 hc-surface hc-border">
       {/* Zone 1: Brand + Editable Project Title */}
       <div className="flex items-center gap-3 min-w-0">
-        <span className="font-display text-sm font-bold tracking-tight text-zinc-950 dark:text-zinc-50 whitespace-nowrap shrink-0">
-          Cutbench
-        </span>
+        <a
+          href="https://cutbench.ai.studio"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Open Cutbench Live (https://cutbench.ai.studio)"
+          className="font-display text-sm font-bold tracking-tight text-zinc-950 dark:text-zinc-50 hover:text-amber-500 dark:hover:text-amber-400 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1"
+        >
+          <span>Cutbench</span>
+          <ExternalLink className="w-3 h-3 opacity-60" aria-hidden="true" />
+        </a>
         <span className="text-zinc-300 dark:text-zinc-700 shrink-0" aria-hidden="true">
           /
         </span>

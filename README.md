@@ -1,5 +1,7 @@
 # Cutbench — Non-Linear Video Editor
 
+Live Web App: [https://cutbench.ai.studio](https://cutbench.ai.studio)
+
 **Cutbench** is an original, local-first, watermark-free non-linear video editor designed to pair beginner-friendly speed (in the spirit of CapCut Desktop) with pro-grade editing controls (inspired by Adobe Premiere Pro). It launches clean and uncluttered for quick social cuts, and expands on demand into an **Advanced** workspace with a Bezier keyframe graph editor, live color scopes, speed ramping curves, chroma key, multi-track audio mixing, and transcript-driven editing.
 
 ---

@@ -1,5 +1,5 @@
 import React from 'react';
-import { ShieldCheck, X } from 'lucide-react';
+import { ExternalLink, ShieldCheck, X } from 'lucide-react';
 import type {
   ShortcutAction,
   ShortcutMap,
@@ -176,8 +176,19 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({
 
           <div className="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 flex items-start gap-2.5">
             <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-            <div className="space-y-0.5">
-              <p className="font-semibold">Local-First Privacy & Licensing</p>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-semibold">Local-First Privacy & Licensing</p>
+                <a
+                  href="https://cutbench.ai.studio"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-500 hover:text-amber-400 hover:underline"
+                >
+                  <span>cutbench.ai.studio</span>
+                  <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                </a>
+              </div>
               <p className="text-[11px] text-zinc-500 leading-relaxed">
                 Edits stay on your machine with 30-second autosave recovery. Desktop distribution uses MIT/Apache-2.0/BSD dependencies and LGPL-linked FFmpeg without GPL contamination or watermarks.
               </p>
