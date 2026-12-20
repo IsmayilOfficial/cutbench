@@ -165,19 +165,22 @@ export function computeMaskSegments(
     return { startX: pts[0].x, startY: pts[0].y, segments };
   }
 
-  // Smooth C1 closed cubic Bezier loop; exact mathematical ellipse when N = 4 cardinal points
-  const sinStep = Math.sin((2 * Math.PI) / n);
-  const tangentScale =
-    Math.abs(sinStep) > 1e-4
-      ? ((4 / 3) * Math.tan(Math.PI / (2 * n))) / (2 * sinStep)
-      : 0.25;
-
-  const tangents = pts.map((_, i) => {
+  // Smooth C1 closed cubic Bezier loop with chord-length-weighted tangents.
+  // Matches exact 0.55228 * radius Bezier constant at N = 4 while staying smooth on subdivided arcs.
+  const k = (4 / 3) * (Math.SQRT2 - 1); // ~0.55228
+  const tangents = pts.map((curr, i) => {
     const prev = pts[(i - 1 + n) % n];
     const next = pts[(i + 1) % n];
+    const dIn = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+    const dOut = Math.hypot(next.x - curr.x, next.y - curr.y);
+    const total = Math.max(1e-5, dIn + dOut);
+    const vx = (next.x - prev.x) / total;
+    const vy = (next.y - prev.y) / total;
     return {
-      tx: (next.x - prev.x) * tangentScale,
-      ty: (next.y - prev.y) * tangentScale,
+      inX: vx * dIn * k,
+      inY: vy * dIn * k,
+      outX: vx * dOut * k,
+      outY: vy * dOut * k,
     };
   });
 
@@ -190,10 +193,10 @@ export function computeMaskSegments(
     const tNext = tangents[nextIdx];
     segments.push({
       kind: 'cubic',
-      cp1x: curr.x + tCurr.tx,
-      cp1y: curr.y + tCurr.ty,
-      cp2x: next.x - tNext.tx,
-      cp2y: next.y - tNext.ty,
+      cp1x: curr.x + tCurr.outX,
+      cp1y: curr.y + tCurr.outY,
+      cp2x: next.x - tNext.inX,
+      cp2y: next.y - tNext.inY,
       x1: next.x,
       y1: next.y,
     });
@@ -290,17 +293,16 @@ export function insertMaskPointOnLongestEdge(
   let midY = (a.y + b.y) * 0.5;
 
   if (shape === 'ellipse' || shape === 'circle') {
-    const sinStep = Math.sin((2 * Math.PI) / n);
-    const tangentScale =
-      Math.abs(sinStep) > 1e-4
-        ? ((4 / 3) * Math.tan(Math.PI / (2 * n))) / (2 * sinStep)
-        : 0.25;
+    const k = (4 / 3) * (Math.SQRT2 - 1);
     const prevA = points[(bestIdx - 1 + n) % n];
     const nextB = points[(bestIdx + 2) % n];
-    const cp1x = a.x + (b.x - prevA.x) * tangentScale;
-    const cp1y = a.y + (b.y - prevA.y) * tangentScale;
-    const cp2x = b.x - (nextB.x - a.x) * tangentScale;
-    const cp2y = b.y - (nextB.y - a.y) * tangentScale;
+    const dInA = Math.hypot(a.x - prevA.x, a.y - prevA.y);
+    const dOutA = Math.hypot(b.x - a.x, b.y - a.y);
+    const dOutB = Math.hypot(nextB.x - b.x, nextB.y - b.y);
+    const cp1x = a.x + ((b.x - prevA.x) / Math.max(1e-5, dInA + dOutA)) * dOutA * k;
+    const cp1y = a.y + ((b.y - prevA.y) / Math.max(1e-5, dInA + dOutA)) * dOutA * k;
+    const cp2x = b.x - ((nextB.x - a.x) / Math.max(1e-5, dOutA + dOutB)) * dOutA * k;
+    const cp2y = b.y - ((nextB.y - a.y) / Math.max(1e-5, dOutA + dOutB)) * dOutA * k;
     midX = 0.125 * a.x + 0.375 * cp1x + 0.375 * cp2x + 0.125 * b.x;
     midY = 0.125 * a.y + 0.375 * cp1y + 0.375 * cp2y + 0.125 * b.y;
   }
