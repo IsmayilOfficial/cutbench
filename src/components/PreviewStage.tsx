@@ -3,6 +3,7 @@ import {
   Activity,
   Maximize2,
   Minimize2,
+  Move,
   Pause,
   Play,
   Repeat,
@@ -23,6 +24,15 @@ import {
 } from '../core/mask';
 import { buildRenderGraph } from '../core/renderGraph';
 import { formatTimecode } from '../core/timeline';
+import {
+  type ActiveSnapGuide,
+  applyTransformKeyframedUpdate,
+  computeClipGizmoBox,
+  type GizmoHandleId,
+  hitTestClipAtPoint,
+  snapClipRotation,
+  snapClipTranslation,
+} from '../core/transformGizmo';
 import type {
   CutbenchProject,
   MaskPoint,
@@ -62,11 +72,19 @@ interface PreviewStageProps {
   mediaTick: number;
   selectedClip: TimelineClip | null;
   isMaskEditing: boolean;
+  onExitMaskEditing?: () => void;
+  onSelectClip?: (clipId: string) => void;
   onPreviewMaskDrag?: (
     clipId: string,
     updater: (clip: TimelineClip) => TimelineClip
   ) => void;
   onCommitMaskDrag?: (clipId: string) => void;
+  onPreviewTransformDrag?: (
+    clipId: string,
+    updater: (clip: TimelineClip) => TimelineClip
+  ) => void;
+  onCommitTransformDrag?: (clipId: string, label?: string) => void;
+  onCancelTransformDrag?: () => void;
   onTogglePlay: () => void;
   onChangePlaybackRate: (rate: number) => void;
   onToggleLoop: () => void;
@@ -88,8 +106,13 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   mediaTick,
   selectedClip,
   isMaskEditing,
+  onExitMaskEditing,
+  onSelectClip,
   onPreviewMaskDrag,
   onCommitMaskDrag,
+  onPreviewTransformDrag,
+  onCommitTransformDrag,
+  onCancelTransformDrag,
   onTogglePlay,
   onChangePlaybackRate,
   onToggleLoop,
@@ -107,6 +130,57 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   const [showScopes, setShowScopes] = React.useState(false);
   const [scopeMode, setScopeMode] = React.useState<ScopeViewMode>('all');
   const [isFullscreen, setIsFullscreen] = React.useState(false);
+  const [showTransformGizmo, setShowTransformGizmo] = React.useState(true);
+  const [gizmoHud, setGizmoHud] = React.useState<{
+    mode: 'move' | 'scale' | 'rotate';
+    text: string;
+    guides: ActiveSnapGuide[];
+  } | null>(null);
+  const [inlineTextEdit, setInlineTextEdit] = React.useState<{
+    clipId: string;
+    origContent: string;
+    draft: string;
+  } | null>(null);
+  const inlineCancelledRef = React.useRef(false);
+
+  const gizmoOverlayRef = React.useRef<SVGSVGElement>(null);
+  const gizmoDragRef = React.useRef<
+    | {
+        mode: 'move';
+        clipId: string;
+        localMs: number;
+        startPx: number;
+        startPy: number;
+        origCx: number;
+        origCy: number;
+        scaledW: number;
+        scaledH: number;
+        rotationDeg: number;
+        dirty: boolean;
+      }
+    | {
+        mode: 'scale';
+        clipId: string;
+        localMs: number;
+        handle: GizmoHandleId;
+        cx: number;
+        cy: number;
+        origScale: number;
+        startDistPx: number;
+        dirty: boolean;
+      }
+    | {
+        mode: 'rotate';
+        clipId: string;
+        localMs: number;
+        cx: number;
+        cy: number;
+        origRotationDeg: number;
+        startPointerAngleDeg: number;
+        dirty: boolean;
+      }
+    | null
+  >(null);
 
   const maskOverlayRef = React.useRef<SVGSVGElement>(null);
   const maskDragRef = React.useRef<
@@ -162,6 +236,49 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       }
     : null;
   const activeMask = selectedClip ? resolveClipMask(selectedClip.transform) : null;
+
+  const measureClipTextWidth = React.useCallback(
+    (clip: TimelineClip): number | undefined => {
+      if (!clip.text) return undefined;
+      const cvs = canvasRef.current;
+      const ctx = cvs?.getContext('2d');
+      if (!ctx) return undefined;
+      const fontPx = Math.max(
+        18,
+        Math.round(clip.text.fontSize * (project.settings.width / 1920))
+      );
+      ctx.save();
+      ctx.font = `${clip.text.fontWeight} ${fontPx}px "${clip.text.fontFamily}", sans-serif`;
+      const width = ctx.measureText(clip.text.content).width;
+      ctx.restore();
+      return width;
+    },
+    [project.settings.width]
+  );
+
+  const selectedGizmoBox = React.useMemo(() => {
+    if (!selectedClip || !isSelectedClipActive) return null;
+    return computeClipGizmoBox(
+      selectedClip,
+      maskLocalMs,
+      project.settings.width,
+      project.settings.height,
+      measureClipTextWidth(selectedClip)
+    );
+  }, [
+    selectedClip,
+    isSelectedClipActive,
+    maskLocalMs,
+    project.settings.width,
+    project.settings.height,
+    measureClipTextWidth,
+  ]);
+
+  React.useEffect(() => {
+    if (isPlaying && inlineTextEdit) {
+      setInlineTextEdit(null);
+    }
+  }, [isPlaying, inlineTextEdit]);
 
   React.useEffect(() => {
     revisionRef.current += 1;
@@ -391,6 +508,29 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
 
           <button
             type="button"
+            data-testid="toggle-gizmo-btn"
+            aria-pressed={showTransformGizmo && !isMaskEditing}
+            onClick={() => {
+              if (isMaskEditing) {
+                onExitMaskEditing?.();
+                setShowTransformGizmo(true);
+              } else {
+                setShowTransformGizmo((v) => !v);
+              }
+            }}
+            title="Toggle on-canvas Transform & Text Gizmos"
+            className={`h-6 px-2 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
+              showTransformGizmo && !isMaskEditing
+                ? 'border-amber-500 text-amber-500 bg-amber-500/10'
+                : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+            }`}
+          >
+            <Move className="w-3 h-3" />
+            <span>Gizmo</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onToggleProxyMode}
             title="Toggle lightweight 540p/720p proxy preview for 4 GB RAM PCs"
             className={`h-6 px-2 rounded border text-[11px] font-medium transition-colors whitespace-nowrap ${
@@ -434,6 +574,488 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
             data-testid="preview-canvas"
             className="w-full h-full object-contain block"
           />
+
+          {/* Interactive On-Canvas Transform & Text Gizmo Overlay */}
+          {!isPlaying && !isMaskEditing && showTransformGizmo && (
+            <svg
+              ref={gizmoOverlayRef}
+              data-testid="transform-gizmo-overlay"
+              viewBox={`0 0 ${project.settings.width} ${project.settings.height}`}
+              className="absolute inset-0 w-full h-full touch-none select-none"
+              onPointerDown={(e) => {
+                if (inlineTextEdit) return;
+                const svg = gizmoOverlayRef.current;
+                if (!svg) return;
+                const rect = svg.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return;
+
+                const W = project.settings.width;
+                const H = project.settings.height;
+                const px = ((e.clientX - rect.left) / rect.width) * W;
+                const py = ((e.clientY - rect.top) / rect.height) * H;
+
+                const hit = hitTestClipAtPoint(
+                  project.clips,
+                  project.tracks,
+                  playheadMs,
+                  px,
+                  py,
+                  W,
+                  H,
+                  measureClipTextWidth
+                );
+                const targetClip =
+                  hit && selectedClip && hit.id === selectedClip.id
+                    ? selectedClip
+                    : hit ?? (isSelectedClipActive ? selectedClip : null);
+                if (!targetClip) return;
+
+                if (targetClip.id !== selectedClip?.id) {
+                  onSelectClip?.(targetClip.id);
+                }
+                const localMs = Math.max(0, playheadMs - targetClip.startMs);
+                const box = computeClipGizmoBox(
+                  targetClip,
+                  localMs,
+                  W,
+                  H,
+                  measureClipTextWidth(targetClip)
+                );
+
+                svg.setPointerCapture(e.pointerId);
+                gizmoDragRef.current = {
+                  mode: 'move',
+                  clipId: targetClip.id,
+                  localMs,
+                  startPx: px,
+                  startPy: py,
+                  origCx: box.cx,
+                  origCy: box.cy,
+                  scaledW: box.scaledW,
+                  scaledH: box.scaledH,
+                  rotationDeg: box.rotationDeg,
+                  dirty: false,
+                };
+              }}
+              onDoubleClick={(e) => {
+                const svg = gizmoOverlayRef.current;
+                if (!svg) return;
+                const rect = svg.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return;
+                const W = project.settings.width;
+                const H = project.settings.height;
+                const px = ((e.clientX - rect.left) / rect.width) * W;
+                const py = ((e.clientY - rect.top) / rect.height) * H;
+                const hit = hitTestClipAtPoint(
+                  project.clips,
+                  project.tracks,
+                  playheadMs,
+                  px,
+                  py,
+                  W,
+                  H,
+                  measureClipTextWidth
+                );
+                const textClip =
+                  hit?.text
+                    ? hit
+                    : selectedClip?.text && isSelectedClipActive
+                    ? selectedClip
+                    : null;
+                if (!textClip || !textClip.text) return;
+                onSelectClip?.(textClip.id);
+                inlineCancelledRef.current = false;
+                setInlineTextEdit({
+                  clipId: textClip.id,
+                  origContent: textClip.text.content,
+                  draft: textClip.text.content,
+                });
+              }}
+              onPointerMove={(e) => {
+                const drag = gizmoDragRef.current;
+                const svg = gizmoOverlayRef.current;
+                if (!drag || !svg || !onPreviewTransformDrag) return;
+                const rect = svg.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return;
+
+                const W = project.settings.width;
+                const H = project.settings.height;
+                const px = ((e.clientX - rect.left) / rect.width) * W;
+                const py = ((e.clientY - rect.top) / rect.height) * H;
+
+                if (drag.mode === 'move') {
+                  const dx = px - drag.startPx;
+                  const dy = py - drag.startPy;
+                  if (Math.hypot(dx, dy) < 3 && !drag.dirty) return;
+                  drag.dirty = true;
+                  const snapped = snapClipTranslation({
+                    candidateCx: drag.origCx + dx,
+                    candidateCy: drag.origCy + dy,
+                    scaledW: drag.scaledW,
+                    scaledH: drag.scaledH,
+                    rotationDeg: drag.rotationDeg,
+                    width: W,
+                    height: H,
+                    safeZone,
+                    snapEnabled: project.settings.snapEnabled && !e.altKey,
+                  });
+                  onPreviewTransformDrag(drag.clipId, (c) =>
+                    applyTransformKeyframedUpdate(c, drag.localMs, {
+                      x: snapped.snappedXNorm,
+                      y: snapped.snappedYNorm,
+                    })
+                  );
+                  const snapText =
+                    snapped.activeGuides.length > 0
+                      ? ` · ${snapped.activeGuides.map((g) => g.label).join(' + ')}`
+                      : '';
+                  setGizmoHud({
+                    mode: 'move',
+                    text: `X ${Math.round(snapped.snappedXNorm * 100)}% · Y ${Math.round(
+                      snapped.snappedYNorm * 100
+                    )}%${snapText}`,
+                    guides: snapped.activeGuides,
+                  });
+                } else if (drag.mode === 'scale') {
+                  const currDist = Math.max(8, Math.hypot(px - drag.cx, py - drag.cy));
+                  let nextScale = Math.max(
+                    0.2,
+                    Math.min(3, drag.origScale * (currDist / Math.max(8, drag.startDistPx)))
+                  );
+                  const snapped100 =
+                    project.settings.snapEnabled &&
+                    !e.altKey &&
+                    Math.abs(nextScale - 1) <= 0.025;
+                  if (snapped100) nextScale = 1;
+                  nextScale = Number(nextScale.toFixed(2));
+                  drag.dirty = true;
+                  onPreviewTransformDrag(drag.clipId, (c) =>
+                    applyTransformKeyframedUpdate(c, drag.localMs, { scale: nextScale })
+                  );
+                  setGizmoHud({
+                    mode: 'scale',
+                    text: `${Math.round(nextScale * 100)}%${snapped100 ? ' · 100% Snap' : ''}`,
+                    guides: [],
+                  });
+                } else if (drag.mode === 'rotate') {
+                  const currAngleDeg =
+                    (Math.atan2(py - drag.cy, px - drag.cx) * 180) / Math.PI;
+                  const rawDeg =
+                    drag.origRotationDeg + (currAngleDeg - drag.startPointerAngleDeg);
+                  const snapped = snapClipRotation(
+                    rawDeg,
+                    e.shiftKey,
+                    project.settings.snapEnabled && !e.altKey
+                  );
+                  drag.dirty = true;
+                  onPreviewTransformDrag(drag.clipId, (c) =>
+                    applyTransformKeyframedUpdate(c, drag.localMs, {
+                      rotationDeg: snapped.angleDeg,
+                    })
+                  );
+                  setGizmoHud({
+                    mode: 'rotate',
+                    text: `${snapped.angleDeg}°${
+                      snapped.snappedLabel ? ' · Snap' : ''
+                    }`,
+                    guides: [],
+                  });
+                }
+              }}
+              onPointerUp={(e) => {
+                const drag = gizmoDragRef.current;
+                gizmoDragRef.current = null;
+                setGizmoHud(null);
+                if (gizmoOverlayRef.current?.hasPointerCapture(e.pointerId)) {
+                  gizmoOverlayRef.current.releasePointerCapture(e.pointerId);
+                }
+                if (drag?.dirty) {
+                  const label =
+                    drag.mode === 'move'
+                      ? 'Move Clip on Canvas'
+                      : drag.mode === 'scale'
+                      ? 'Scale Clip on Canvas'
+                      : 'Rotate Clip on Canvas';
+                  onCommitTransformDrag?.(drag.clipId, label);
+                }
+              }}
+              onPointerCancel={() => {
+                const drag = gizmoDragRef.current;
+                gizmoDragRef.current = null;
+                setGizmoHud(null);
+                if (drag?.dirty) {
+                  onCommitTransformDrag?.(drag.clipId, 'Transform Clip on Canvas');
+                }
+              }}
+            >
+              {/* Center, Edge & Safe-Zone Alignment Snap Guides */}
+              {gizmoHud && gizmoHud.guides.length > 0 && (
+                <g data-testid="transform-snap-guides" className="pointer-events-none">
+                  {gizmoHud.guides.map((g, i) => {
+                    const color = g.kind === 'center' ? '#38bdf8' : '#f59e0b';
+                    const sw = Math.max(2, project.settings.width * 0.002);
+                    const dash = `${Math.max(8, project.settings.width * 0.008)} ${Math.max(
+                      5,
+                      project.settings.width * 0.005
+                    )}`;
+                    return g.axis === 'x' ? (
+                      <line
+                        key={`${g.axis}_${i}`}
+                        x1={g.posPx}
+                        y1={0}
+                        x2={g.posPx}
+                        y2={project.settings.height}
+                        stroke={color}
+                        strokeWidth={sw}
+                        strokeDasharray={dash}
+                      />
+                    ) : (
+                      <line
+                        key={`${g.axis}_${i}`}
+                        x1={0}
+                        y1={g.posPx}
+                        x2={project.settings.width}
+                        y2={g.posPx}
+                        stroke={color}
+                        strokeWidth={sw}
+                        strokeDasharray={dash}
+                      />
+                    );
+                  })}
+                </g>
+              )}
+
+              {/* Selected Clip Bounding Box + 8 Scale Handles + Rotate Handle */}
+              {selectedGizmoBox && selectedClip && !inlineTextEdit && (() => {
+                const W = project.settings.width;
+                const H = project.settings.height;
+                const inset = !selectedGizmoBox.isText && !selectedGizmoBox.isSticker && selectedGizmoBox.scale >= 0.96 ? Math.max(8, W * 0.008) : 0;
+                const bw = Math.max(24, selectedGizmoBox.scaledW - inset * 2);
+                const bh = Math.max(24, selectedGizmoBox.scaledH - inset * 2);
+                const hw = bw * 0.5;
+                const hh = bh * 0.5;
+                const topYWorld = selectedGizmoBox.cy - hh;
+                const stemInside = topYWorld < Math.max(36, H * 0.055);
+                const rotStemY = stemInside
+                  ? -hh + Math.max(28, W * 0.026)
+                  : -hh - Math.max(28, W * 0.026);
+                const handleR = Math.max(6, W * 0.006);
+                const strokeW = Math.max(2, W * 0.002);
+
+                const handles: Array<{
+                  id: GizmoHandleId;
+                  lx: number;
+                  ly: number;
+                  cursor: string;
+                }> = [
+                  { id: 'nw', lx: -hw, ly: -hh, cursor: 'nwse-resize' },
+                  { id: 'n', lx: 0, ly: -hh, cursor: 'ns-resize' },
+                  { id: 'ne', lx: hw, ly: -hh, cursor: 'nesw-resize' },
+                  { id: 'e', lx: hw, ly: 0, cursor: 'ew-resize' },
+                  { id: 'se', lx: hw, ly: hh, cursor: 'nwse-resize' },
+                  { id: 's', lx: 0, ly: hh, cursor: 'ns-resize' },
+                  { id: 'sw', lx: -hw, ly: hh, cursor: 'nesw-resize' },
+                  { id: 'w', lx: -hw, ly: 0, cursor: 'ew-resize' },
+                ];
+
+                const startHandleDrag = (
+                  e: React.PointerEvent,
+                  handleId: GizmoHandleId
+                ) => {
+                  e.stopPropagation();
+                  const svg = gizmoOverlayRef.current;
+                  if (!svg) return;
+                  const rect = svg.getBoundingClientRect();
+                  if (rect.width <= 0 || rect.height <= 0) return;
+                  const px = ((e.clientX - rect.left) / rect.width) * W;
+                  const py = ((e.clientY - rect.top) / rect.height) * H;
+                  svg.setPointerCapture(e.pointerId);
+
+                  if (handleId === 'rotate') {
+                    gizmoDragRef.current = {
+                      mode: 'rotate',
+                      clipId: selectedClip.id,
+                      localMs: maskLocalMs,
+                      cx: selectedGizmoBox.cx,
+                      cy: selectedGizmoBox.cy,
+                      origRotationDeg: selectedGizmoBox.rotationDeg,
+                      startPointerAngleDeg:
+                        (Math.atan2(py - selectedGizmoBox.cy, px - selectedGizmoBox.cx) *
+                          180) /
+                        Math.PI,
+                      dirty: false,
+                    };
+                  } else {
+                    gizmoDragRef.current = {
+                      mode: 'scale',
+                      clipId: selectedClip.id,
+                      localMs: maskLocalMs,
+                      handle: handleId,
+                      cx: selectedGizmoBox.cx,
+                      cy: selectedGizmoBox.cy,
+                      origScale: selectedGizmoBox.scale,
+                      startDistPx: Math.max(
+                        12,
+                        Math.hypot(px - selectedGizmoBox.cx, py - selectedGizmoBox.cy)
+                      ),
+                      dirty: false,
+                    };
+                  }
+                };
+
+                return (
+                  <g
+                    transform={`translate(${selectedGizmoBox.cx} ${selectedGizmoBox.cy}) rotate(${selectedGizmoBox.rotationDeg})`}
+                  >
+                    <rect
+                      data-testid="gizmo-bounding-box"
+                      x={-hw}
+                      y={-hh}
+                      width={bw}
+                      height={bh}
+                      fill="transparent"
+                      stroke="#f59e0b"
+                      strokeWidth={strokeW}
+                      className="cursor-move"
+                    />
+                    <line
+                      x1={0}
+                      y1={-hh}
+                      x2={0}
+                      y2={rotStemY}
+                      stroke="#f59e0b"
+                      strokeWidth={strokeW}
+                      className="pointer-events-none"
+                    />
+                    {handles.map((h) => (
+                      <g
+                        key={h.id}
+                        onPointerDown={(e) => startHandleDrag(e, h.id)}
+                        style={{ cursor: h.cursor }}
+                      >
+                        <rect
+                          x={h.lx - handleR * 2}
+                          y={h.ly - handleR * 2}
+                          width={handleR * 4}
+                          height={handleR * 4}
+                          fill="transparent"
+                        />
+                        <rect
+                          data-testid={`gizmo-handle-${h.id}`}
+                          x={h.lx - handleR}
+                          y={h.ly - handleR}
+                          width={handleR * 2}
+                          height={handleR * 2}
+                          rx={Math.max(2, handleR * 0.25)}
+                          fill="#f59e0b"
+                          stroke="#09090b"
+                          strokeWidth={strokeW}
+                        />
+                      </g>
+                    ))}
+                    <g
+                      onPointerDown={(e) => startHandleDrag(e, 'rotate')}
+                      className="cursor-grab active:cursor-grabbing"
+                    >
+                      <circle cx={0} cy={rotStemY} r={handleR * 2.3} fill="transparent" />
+                      <circle
+                        data-testid="gizmo-handle-rotate"
+                        cx={0}
+                        cy={rotStemY}
+                        r={handleR * 1.15}
+                        fill="#fafafa"
+                        stroke="#f59e0b"
+                        strokeWidth={strokeW * 1.2}
+                      />
+                    </g>
+                  </g>
+                );
+              })()}
+            </svg>
+          )}
+
+          {/* Live Angle / Scale / Position HUD during Gizmo Drag */}
+          {gizmoHud && (
+            <div
+              data-testid="gizmo-live-readout"
+              className="pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded bg-zinc-950/90 border border-amber-500/60 text-[11px] font-mono-tabular text-amber-400 shadow-md whitespace-nowrap"
+            >
+              {gizmoHud.text}
+            </div>
+          )}
+
+          {/* Inline On-Canvas Text Editor on Double-Click */}
+          {inlineTextEdit && selectedGizmoBox && (
+            <div
+              className="absolute z-20"
+              style={{
+                left: `${(selectedGizmoBox.cx / project.settings.width) * 100}%`,
+                top: `${(selectedGizmoBox.cy / project.settings.height) * 100}%`,
+                width: `${Math.min(
+                  88,
+                  Math.max(24, (selectedGizmoBox.scaledW / project.settings.width) * 100 + 6)
+                )}%`,
+                transform: `translate(-50%, -50%) rotate(${selectedGizmoBox.rotationDeg}deg)`,
+                minWidth: '200px',
+                maxWidth: '90%',
+              }}
+            >
+              <input
+                type="text"
+                autoFocus
+                data-testid="inline-text-editor"
+                aria-label="Edit text clip inline"
+                value={inlineTextEdit.draft}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  setInlineTextEdit((prev) =>
+                    prev ? { ...prev, draft: nextVal } : null
+                  );
+                  onPreviewTransformDrag?.(inlineTextEdit.clipId, (c) =>
+                    c.text
+                      ? {
+                          ...c,
+                          label: nextVal.trim().slice(0, 24) || 'Text',
+                          text: { ...c.text, content: nextVal },
+                        }
+                      : c
+                  );
+                }}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    inlineCancelledRef.current = true;
+                    if (inlineTextEdit.draft !== inlineTextEdit.origContent) {
+                      onCommitTransformDrag?.(inlineTextEdit.clipId, 'Edit Text Content');
+                    } else {
+                      onCancelTransformDrag?.();
+                    }
+                    setInlineTextEdit(null);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    inlineCancelledRef.current = true;
+                    onCancelTransformDrag?.();
+                    setInlineTextEdit(null);
+                  }
+                }}
+                onBlur={() => {
+                  if (inlineCancelledRef.current) {
+                    inlineCancelledRef.current = false;
+                    return;
+                  }
+                  if (inlineTextEdit.draft !== inlineTextEdit.origContent) {
+                    onCommitTransformDrag?.(inlineTextEdit.clipId, 'Edit Text Content');
+                  } else {
+                    onCancelTransformDrag?.();
+                  }
+                  setInlineTextEdit(null);
+                }}
+                className="w-full px-3 py-1.5 rounded bg-zinc-950/95 border-2 border-amber-500 text-white text-center text-sm font-semibold outline-none shadow-xl"
+              />
+            </div>
+          )}
+
           {isMaskEditing && selectedClip && isSelectedClipActive && evalMaskTransform && activeMask && (
             <svg
               ref={maskOverlayRef}

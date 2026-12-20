@@ -27,6 +27,7 @@ import {
 } from '../core/mask';
 import { computeKeyframeMotionVector } from '../core/motionBlur';
 import { makeId, parseCubeLut } from '../core/timeline';
+import { applyTransformKeyframedUpdate } from '../core/transformGizmo';
 import type {
   BlendMode,
   ClipMask,
@@ -271,32 +272,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     prop: 'x' | 'y' | 'scale' | 'rotationDeg',
     nextVal: number
   ) => {
-    onUpdateClip(selectedClip.id, (c) => {
-      const existing = c.keyframes[prop] ?? [];
-      if (existing.length === 0) {
-        return {
-          ...c,
-          transform: { ...c.transform, [prop]: nextVal },
-        };
-      }
-      const filtered = existing.filter((k) => Math.abs(k.timeMs - localTimeMs) > 40);
-      return {
-        ...c,
-        transform: { ...c.transform, [prop]: nextVal },
-        keyframes: {
-          ...c.keyframes,
-          [prop]: [
-            ...filtered,
-            {
-              id: makeId('kf'),
-              timeMs: Math.round(localTimeMs),
-              value: nextVal,
-              easing: 'easeInOut' as const,
-            },
-          ].sort((a, b) => a.timeMs - b.timeMs),
-        },
-      };
-    });
+    onUpdateClip(selectedClip.id, (c) =>
+      applyTransformKeyframedUpdate(c, localTimeMs, { [prop]: nextVal })
+    );
   };
 
   const evalScale = evaluateKeyframes(

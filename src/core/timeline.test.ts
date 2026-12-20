@@ -85,6 +85,13 @@ import {
   projectToClipNormalized,
   resolveClipMask,
 } from './mask';
+import {
+  applyTransformKeyframedUpdate,
+  computeClipGizmoBox,
+  hitTestClipAtPoint,
+  snapClipRotation,
+  snapClipTranslation,
+} from './transformGizmo';
 
 test('formatTimecode formats hours, minutes, seconds, and frames accurately', () => {
   assert.equal(formatTimecode(0, 30), '00:00:00:00');
@@ -841,6 +848,96 @@ test('mask path geometry generates rectangular/elliptical path points, Bezier ta
   assert.equal(node.transform.mask?.mode, 'hide');
   assert.equal(node.transform.mask?.points.length, 4);
 });
+
+test('transformGizmo computes clip bounds, center/safe-zone snapping, cardinal/15-deg rotation, foreground hit-test, and keyframed edits', () => {
+  const proj = createInitialProject();
+  const titleClip = proj.clips.find((c) => c.id === 'clip_title_1')!;
+  const videoClip = proj.clips.find((c) => c.id === 'clip_city_1')!;
+
+  // 1. Text clip gizmo box sits at y = 0.25 -> cy = 810 on 1920x1080
+  const titleBox = computeClipGizmoBox(titleClip, 700, 1920, 1080, 620);
+  assert.equal(titleBox.isText, true);
+  assert.equal(titleBox.cx, 960);
+  assert.equal(titleBox.cy, 810);
+  assert.ok(titleBox.scaledW >= 620 && titleBox.scaledW <= 1920 * 0.88);
+
+  // 2. Hit testing at playhead=1000ms prioritizes foreground title over background video
+  const hitTitle = hitTestClipAtPoint(
+    proj.clips,
+    proj.tracks,
+    1000,
+    960,
+    810,
+    1920,
+    1080,
+    () => 620
+  );
+  assert.equal(hitTitle?.id, 'clip_title_1');
+
+  const hitBgVideo = hitTestClipAtPoint(
+    proj.clips,
+    proj.tracks,
+    1000,
+    960,
+    200,
+    1920,
+    1080,
+    () => 620
+  );
+  assert.equal(hitBgVideo?.id, 'clip_city_1');
+
+  // 3. Center X & Center Y snap guides lock within threshold
+  const centerSnap = snapClipTranslation({
+    candidateCx: 960 + 8,
+    candidateCy: 540 - 7,
+    scaledW: 400,
+    scaledH: 90,
+    rotationDeg: 0,
+    width: 1920,
+    height: 1080,
+    safeZone: 'none',
+    snapEnabled: true,
+  });
+  assert.equal(centerSnap.snappedCx, 960);
+  assert.equal(centerSnap.snappedCy, 540);
+  assert.deepEqual(
+    centerSnap.activeGuides.map((g) => g.label),
+    ['Center X', 'Center Y']
+  );
+
+  // 4. TikTok Safe Zone snaps clip top edge to 12% vertical safe margin
+  const safeTopY = 1080 * 0.12;
+  const safeSnap = snapClipTranslation({
+    candidateCx: 600,
+    candidateCy: safeTopY + 50 + 6,
+    scaledW: 300,
+    scaledH: 100,
+    rotationDeg: 0,
+    width: 1920,
+    height: 1080,
+    safeZone: 'tiktok',
+    snapEnabled: true,
+  });
+  assert.equal(safeSnap.snappedCy, safeTopY + 50);
+  assert.ok(safeSnap.activeGuides.some((g) => g.label === 'Safe Top'));
+
+  // 5. Cardinal & 15-deg Shift rotation snapping
+  assert.equal(snapClipRotation(1.8, false, true).angleDeg, 0);
+  assert.equal(snapClipRotation(-88.2, false, true).angleDeg, -90);
+  assert.equal(snapClipRotation(37, true, true).angleDeg, 30);
+  assert.equal(snapClipRotation(41, true, true).angleDeg, 45);
+
+  // 6. Keyframed property update writes a keyframe when keyframes exist, and updates static otherwise
+  const updatedKeyframed = applyTransformKeyframedUpdate(videoClip, 2100, {
+    scale: 1.25,
+    x: 0.12,
+  });
+  assert.equal(updatedKeyframed.transform.scale, 1.25);
+  assert.equal(updatedKeyframed.transform.x, 0.12);
+  assert.ok(updatedKeyframed.keyframes.scale!.some((k) => k.timeMs === 2100 && k.value === 1.25));
+  assert.equal(updatedKeyframed.keyframes.x, undefined);
+});
+
 
 
 

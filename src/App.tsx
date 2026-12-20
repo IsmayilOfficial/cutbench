@@ -159,6 +159,7 @@ export default function App() {
 
   const dragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const maskDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
+  const transformDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
 
   const mediaCacheRef = React.useRef(createMediaCache());
   const audioEngineRef = React.useRef<CutbenchAudioEngine | null>(null);
@@ -1439,6 +1440,8 @@ export default function App() {
           mediaTick={mediaTick}
           selectedClip={selectedClip}
           isMaskEditing={isMaskEditing}
+          onExitMaskEditing={() => setIsMaskEditing(false)}
+          onSelectClip={(clipId) => setSelectedClipIds([clipId])}
           onPreviewMaskDrag={(clipId, updater) => {
             setHistory((h) => {
               const p = h.present;
@@ -1468,6 +1471,52 @@ export default function App() {
                 future: [],
               };
             });
+          }}
+          onPreviewTransformDrag={(clipId, updater) => {
+            setHistory((h) => {
+              const p = h.present;
+              if (!transformDragOrigClipsRef.current) {
+                transformDragOrigClipsRef.current = p.clips;
+              }
+              return {
+                ...h,
+                present: {
+                  ...p,
+                  clips: p.clips.map((c) => (c.id === clipId ? updater(c) : c)),
+                },
+              };
+            });
+          }}
+          onCommitTransformDrag={(_clipId, label) => {
+            const origClips = transformDragOrigClipsRef.current;
+            transformDragOrigClipsRef.current = null;
+            if (!origClips) return;
+            setHistory((h) => {
+              if (origClips === h.present.clips) return h;
+              const prevProj = { ...h.present, clips: origClips };
+              const cmd = createPatchCommand(
+                label ?? 'Transform Clip on Canvas',
+                prevProj,
+                h.present
+              );
+              return {
+                past: [...h.past, cmd],
+                present: h.present,
+                future: [],
+              };
+            });
+          }}
+          onCancelTransformDrag={() => {
+            const origClips = transformDragOrigClipsRef.current;
+            transformDragOrigClipsRef.current = null;
+            if (!origClips) return;
+            setHistory((h) => ({
+              ...h,
+              present: {
+                ...h.present,
+                clips: origClips,
+              },
+            }));
           }}
           onTogglePlay={() => setIsPlaying((p) => !p)}
           onChangePlaybackRate={(rate) => {
