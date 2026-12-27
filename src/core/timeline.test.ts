@@ -16,6 +16,7 @@ import {
   parseSrtToTextClips,
   slideClip,
   slipClip,
+  snapKeyframeTimeMs,
   snapTimeMs,
   splitClipAtTime,
   toggleReverseClip,
@@ -1024,3 +1025,112 @@ test('audio fade envelopes clamp overlap and mixProjectAudioBuffers applies mast
   assert.equal(sanitized.settings.masterVolumeDb, 12);
   assert.equal(sanitized.settings.masterMuted, true);
 });
+
+test('snapKeyframeTimeMs snaps magnetically to playhead, markers, other keyframes, and clip edges', () => {
+  const proj = createInitialProject();
+  const baseClip = proj.clips[0];
+  const otherClip = {
+    ...proj.clips[1],
+    id: 'clip_sync_other',
+    label: 'B-Roll',
+    startMs: 500,
+    durationMs: 3000,
+    keyframes: {
+      opacity: [
+        { id: 'kf_sync_1', timeMs: 1200, value: 1, easing: 'linear' as const },
+      ],
+    },
+  };
+  const clip = {
+    ...baseClip,
+    id: 'clip_kf_drag',
+    startMs: 1000,
+    durationMs: 4000,
+    keyframes: {
+      scale: [
+        { id: 'kf_orig', timeMs: 500, value: 1, easing: 'linear' as const },
+        { id: 'kf_self_other', timeMs: 2500, value: 1.4, easing: 'linear' as const },
+      ],
+    },
+  };
+  const markers = [
+    { id: 'mk_1', timeMs: 2000, label: 'Beat Drop', kind: 'beat' as const, color: '#f59e0b' },
+  ];
+
+  // Snaps to cross-clip keyframe at global 1700ms (local 700ms)
+  const kfSnap = snapKeyframeTimeMs({
+    candidateLocalMs: 760,
+    clipId: clip.id,
+    clipStartMs: clip.startMs,
+    clipDurationMs: clip.durationMs,
+    origKfTimeMs: 500,
+    clips: [clip, otherClip],
+    markers,
+    playheadMs: 4800,
+    thresholdMs: 100,
+  });
+  assert.equal(kfSnap.snappedLocalMs, 700);
+  assert.equal(kfSnap.snappedGlobalMs, 1700);
+  assert.equal(kfSnap.target?.source, 'keyframe');
+
+  // Snaps to marker at global 2000ms (local 1000ms)
+  const markerSnap = snapKeyframeTimeMs({
+    candidateLocalMs: 1050,
+    clipId: clip.id,
+    clipStartMs: clip.startMs,
+    clipDurationMs: clip.durationMs,
+    origKfTimeMs: 500,
+    clips: [clip, otherClip],
+    markers,
+    playheadMs: 4800,
+    thresholdMs: 100,
+  });
+  assert.equal(markerSnap.snappedLocalMs, 1000);
+  assert.equal(markerSnap.target?.source, 'marker');
+  assert.equal(markerSnap.target?.label, 'Beat Drop');
+
+  // Playhead wins priority tie-break against marker at exact same time
+  const tieSnap = snapKeyframeTimeMs({
+    candidateLocalMs: 1020,
+    clipId: clip.id,
+    clipStartMs: clip.startMs,
+    clipDurationMs: clip.durationMs,
+    origKfTimeMs: 500,
+    clips: [clip, otherClip],
+    markers,
+    playheadMs: 2000,
+    thresholdMs: 100,
+  });
+  assert.equal(tieSnap.snappedGlobalMs, 2000);
+  assert.equal(tieSnap.target?.source, 'playhead');
+
+  // Snaps to clip edge at local 0ms (global 1000ms)
+  const edgeSnap = snapKeyframeTimeMs({
+    candidateLocalMs: 60,
+    clipId: clip.id,
+    clipStartMs: clip.startMs,
+    clipDurationMs: clip.durationMs,
+    origKfTimeMs: 500,
+    clips: [clip, otherClip],
+    markers,
+    playheadMs: 4800,
+    thresholdMs: 100,
+  });
+  assert.equal(edgeSnap.snappedLocalMs, 0);
+  assert.equal(edgeSnap.target?.source, 'clip-edge');
+
+  // Does not snap to itself when returning near origKfTimeMs
+  const selfSkip = snapKeyframeTimeMs({
+    candidateLocalMs: 520,
+    clipId: clip.id,
+    clipStartMs: clip.startMs,
+    clipDurationMs: clip.durationMs,
+    origKfTimeMs: 500,
+    clips: [clip, otherClip],
+    markers,
+    playheadMs: 4800,
+    thresholdMs: 100,
+  });
+  assert.equal(selfSkip.target, null);
+});
+

@@ -19,7 +19,12 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { clampClipFades } from '../core/audioMix';
-import { formatTimecode, getProjectDurationMs } from '../core/timeline';
+import {
+  formatTimecode,
+  getProjectDurationMs,
+  type KeyframeSnapSource,
+  snapKeyframeTimeMs,
+} from '../core/timeline';
 import {
   findAdjacentClipPairs,
   findNearestAdjacentPairAtTime,
@@ -213,7 +218,25 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [dragReadout, setDragReadout] = React.useState<{
     clipId: string;
     label: string;
+    snapped?: KeyframeSnapSource;
   } | null>(null);
+  const [kfSnapGuide, setKfSnapGuide] = React.useState<{
+    globalTimeMs: number;
+    source: KeyframeSnapSource;
+    label: string;
+    clipId: string;
+    localTimeMs: number;
+  } | null>(null);
+  const [activeKfDrag, setActiveKfDrag] = React.useState<{
+    clipId: string;
+    localTimeMs: number;
+  } | null>(null);
+
+  const projectRef = React.useRef(project);
+  projectRef.current = project;
+  const playheadRef = React.useRef(playheadMs);
+  playheadRef.current = playheadMs;
+
   const durationMs = Math.max(15000, getProjectDurationMs(project.clips) + 4000);
   const timelineWidthPx = Math.max(820, Math.round((durationMs / 1000) * zoomPxPerSec));
 
@@ -230,6 +253,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     origFadeMs?: number;
     maxFadeMs?: number;
     moved?: boolean;
+    snapClips?: TimelineClip[];
   } | null>(null);
 
   const msToPx = (ms: number) => (ms / 1000) * zoomPxPerSec;
@@ -277,24 +301,73 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       ) {
         if (Math.abs(dx) > 2) st.moved = true;
         if (!st.moved) return;
-        let nextLocalMs = Math.max(0, Math.min(st.clipDurationMs, st.origKfTimeMs + deltaMs));
-        if (project.settings.snapEnabled && !e.shiftKey) {
-          const playheadLocal =
-            st.origStartMs !== undefined ? playheadMs - st.origStartMs : -9999;
-          if (Math.abs(nextLocalMs - playheadLocal) < 90) {
-            nextLocalMs = Math.max(0, Math.min(st.clipDurationMs, playheadLocal));
+
+        const rawLocalMs = Math.max(0, Math.min(st.clipDurationMs, st.origKfTimeMs + deltaMs));
+        const curProject = projectRef.current;
+        const clipStart = st.origStartMs ?? 0;
+        const snapEnabled = curProject.settings.snapEnabled;
+        const bypassSnap = e.shiftKey;
+        let nextLocalMs = Math.round(rawLocalMs);
+        let snapTarget: {
+          source: KeyframeSnapSource;
+          label: string;
+          globalTimeMs: number;
+        } | null = null;
+
+        if (snapEnabled && !bypassSnap) {
+          const thresholdMs = Math.max(40, Math.min(180, (10 / zoomPxPerSec) * 1000));
+          const result = snapKeyframeTimeMs({
+            candidateLocalMs: rawLocalMs,
+            clipId: st.clipId,
+            clipStartMs: clipStart,
+            clipDurationMs: st.clipDurationMs,
+            origKfTimeMs: st.origKfTimeMs,
+            clips: st.snapClips ?? curProject.clips,
+            markers: curProject.markers,
+            playheadMs: playheadRef.current,
+            thresholdMs,
+          });
+          if (result.target) {
+            nextLocalMs = result.snappedLocalMs;
+            snapTarget = {
+              source: result.target.source,
+              label: result.target.label,
+              globalTimeMs: result.snappedGlobalMs,
+            };
           } else {
-            nextLocalMs = Math.round(nextLocalMs / 50) * 50;
+            nextLocalMs = Math.round(rawLocalMs / 50) * 50;
           }
         }
-        nextLocalMs = Math.round(nextLocalMs);
+
+        nextLocalMs = Math.max(0, Math.min(st.clipDurationMs, Math.round(nextLocalMs)));
         const prevTarget = st.currentKfTimeMs ?? st.origKfTimeMs;
         if (nextLocalMs !== prevTarget) {
           onPreviewRetimeKeyframe?.(st.clipId, st.origKfTimeMs, nextLocalMs);
           st.currentKfTimeMs = nextLocalMs;
+        }
+
+        setActiveKfDrag({ clipId: st.clipId, localTimeMs: nextLocalMs });
+        if (snapTarget) {
+          setKfSnapGuide({
+            globalTimeMs: snapTarget.globalTimeMs,
+            source: snapTarget.source,
+            label: snapTarget.label,
+            clipId: st.clipId,
+            localTimeMs: nextLocalMs,
+          });
           setDragReadout({
             clipId: st.clipId,
-            label: `KF ${(nextLocalMs / 1000).toFixed(2)}s`,
+            label: `KF ${(nextLocalMs / 1000).toFixed(2)}s · ${snapTarget.label}`,
+            snapped: snapTarget.source,
+          });
+        } else {
+          setKfSnapGuide(null);
+          setDragReadout({
+            clipId: st.clipId,
+            label:
+              snapEnabled && bypassSnap
+                ? `KF ${(nextLocalMs / 1000).toFixed(2)}s · Free`
+                : `KF ${(nextLocalMs / 1000).toFixed(2)}s`,
           });
         }
       } else if (
@@ -305,7 +378,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       ) {
         const signedDelta = st.kind === 'fade-in' ? deltaMs : -deltaMs;
         let nextFadeMs = Math.max(0, Math.min(st.maxFadeMs, st.origFadeMs + signedDelta));
-        if (project.settings.snapEnabled && !e.shiftKey) {
+        if (projectRef.current.settings.snapEnabled && !e.shiftKey) {
           nextFadeMs = nextFadeMs < 35 ? 0 : Math.round(nextFadeMs / 25) * 25;
         }
         nextFadeMs = Math.round(nextFadeMs);
@@ -335,6 +408,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       }
       dragStateRef.current = null;
       setDragReadout(null);
+      setKfSnapGuide(null);
+      setActiveKfDrag(null);
     };
 
     window.addEventListener('mousemove', onMouseMove);
@@ -345,8 +420,6 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     };
   }, [
     zoomPxPerSec,
-    playheadMs,
-    project.settings.snapEnabled,
     onSeek,
     onMoveClip,
     onCommitClipMove,
@@ -1204,15 +1277,31 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 8,
                                 Math.min(Math.max(8, widthPx - 8), rawLeft)
                               );
-                              const atPlayhead =
-                                Math.abs(playheadMs - (clip.startMs + kf.timeMs)) <= 45;
+                              const globalKfMs = clip.startMs + kf.timeMs;
+                              const atPlayhead = Math.abs(playheadMs - globalKfMs) <= 45;
+                              const isActiveDragged =
+                                activeKfDrag?.clipId === clip.id &&
+                                Math.abs(activeKfDrag.localTimeMs - kf.timeMs) <= 12;
+                              const isSnapAlignedTarget =
+                                Boolean(kfSnapGuide) &&
+                                !isActiveDragged &&
+                                Math.abs((kfSnapGuide?.globalTimeMs ?? -9999) - globalKfMs) <= 2;
+                              const isActiveSnapped = isActiveDragged && Boolean(kfSnapGuide);
+                              const snapRingClass =
+                                kfSnapGuide?.source === 'keyframe'
+                                  ? 'ring-2 ring-sky-300'
+                                  : kfSnapGuide?.source === 'clip-edge'
+                                  ? 'ring-2 ring-emerald-300'
+                                  : kfSnapGuide?.source === 'marker'
+                                  ? 'ring-2 ring-fuchsia-300'
+                                  : 'ring-2 ring-amber-200';
                               return (
                                 <button
                                   key={`${clip.id}-kf-${idx}-${Math.round(kf.timeMs)}`}
                                   type="button"
                                   data-testid={`clip-kf-${clip.id}-${Math.round(kf.timeMs)}`}
                                   aria-label={`Keyframe at ${(kf.timeMs / 1000).toFixed(2)}s (${kf.props.join(', ')})`}
-                                  title={`${(kf.timeMs / 1000).toFixed(2)}s · ${kf.props.join(', ')} (click to jump, drag to retime)`}
+                                  title={`${(kf.timeMs / 1000).toFixed(2)}s · ${kf.props.join(', ')} (click to jump, drag to retime, Shift bypasses snap)`}
                                   style={{ left: `${clampedLeft}px` }}
                                   onMouseDown={(e) => {
                                     e.stopPropagation();
@@ -1227,10 +1316,17 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                       currentKfTimeMs: kf.timeMs,
                                       clipDurationMs: clip.durationMs,
                                       moved: false,
+                                      snapClips: projectRef.current.clips,
                                     };
                                   }}
                                   className={`pointer-events-auto absolute bottom-[2px] -translate-x-1/2 w-2 h-2 rotate-45 border border-zinc-950 transition-transform cursor-ew-resize hover:scale-125 ${
-                                    atPlayhead
+                                    isActiveSnapped
+                                      ? `bg-white ${snapRingClass} scale-125`
+                                      : isSnapAlignedTarget
+                                      ? `bg-sky-200 ${snapRingClass} scale-125`
+                                      : isActiveDragged
+                                      ? 'bg-amber-200 ring-1 ring-white scale-115'
+                                      : atPlayhead
                                       ? 'bg-amber-300 ring-1 ring-white scale-110'
                                       : isSelected
                                       ? 'bg-amber-400'
@@ -1244,8 +1340,32 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
                         {/* Live Drag Readout for Keyframes / Fades */}
                         {activeReadout && (
-                          <div className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-zinc-950 border border-amber-500/70 text-[9px] font-mono-tabular text-amber-300 whitespace-nowrap shadow-md z-30">
-                            {activeReadout}
+                          <div
+                            data-testid={`clip-drag-readout-${clip.id}`}
+                            className={`pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-zinc-950 border text-[9px] font-mono-tabular whitespace-nowrap shadow-md z-30 flex items-center gap-1 ${
+                              dragReadout?.snapped === 'keyframe'
+                                ? 'border-sky-400 text-sky-300'
+                                : dragReadout?.snapped === 'clip-edge'
+                                ? 'border-emerald-400 text-emerald-300'
+                                : dragReadout?.snapped === 'marker'
+                                ? 'border-fuchsia-400 text-fuchsia-300'
+                                : 'border-amber-500/80 text-amber-300'
+                            }`}
+                          >
+                            {dragReadout?.snapped && (
+                              <span
+                                className={`inline-block w-1.5 h-1.5 rotate-45 ${
+                                  dragReadout.snapped === 'keyframe'
+                                    ? 'bg-sky-400'
+                                    : dragReadout.snapped === 'clip-edge'
+                                    ? 'bg-emerald-400'
+                                    : dragReadout.snapped === 'marker'
+                                    ? 'bg-fuchsia-400'
+                                    : 'bg-amber-400'
+                                }`}
+                              />
+                            )}
+                            <span>{activeReadout}</span>
                           </div>
                         )}
 
@@ -1367,12 +1487,54 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               );
             })}
 
+            {/* Magnetic Keyframe Alignment Guideline & Snap Indicator */}
+            {kfSnapGuide && (
+              <div
+                data-testid="kf-snap-guideline"
+                data-snap-source={kfSnapGuide.source}
+                style={{ left: `${msToPx(kfSnapGuide.globalTimeMs)}px` }}
+                className="absolute top-0 bottom-0 w-px -translate-x-1/2 pointer-events-none z-30"
+              >
+                <div
+                  className={`absolute top-0 bottom-0 left-0 w-[1.5px] ${
+                    kfSnapGuide.source === 'keyframe'
+                      ? 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.9)]'
+                      : kfSnapGuide.source === 'clip-edge'
+                      ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
+                      : kfSnapGuide.source === 'marker'
+                      ? 'bg-fuchsia-400 shadow-[0_0_8px_rgba(232,121,249,0.9)]'
+                      : 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.95)]'
+                  }`}
+                />
+                <div
+                  className={`absolute top-0.5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded text-[9px] font-semibold font-mono-tabular whitespace-nowrap shadow-md flex items-center gap-1 border border-zinc-950/60 ${
+                    kfSnapGuide.source === 'keyframe'
+                      ? 'bg-sky-400 text-zinc-950'
+                      : kfSnapGuide.source === 'clip-edge'
+                      ? 'bg-emerald-400 text-zinc-950'
+                      : kfSnapGuide.source === 'marker'
+                      ? 'bg-fuchsia-400 text-zinc-950'
+                      : 'bg-amber-400 text-zinc-950'
+                  }`}
+                >
+                  <span className="inline-block w-1.5 h-1.5 rotate-45 bg-zinc-950/80" />
+                  <span>{kfSnapGuide.label}</span>
+                </div>
+              </div>
+            )}
+
             {/* Playhead Needle */}
             <div
               style={{ left: `${msToPx(playheadMs)}px` }}
               className="absolute top-0 bottom-0 w-[2px] bg-amber-500 pointer-events-none z-20"
             >
-              <div className="w-3 h-3 -ml-[5px] bg-amber-500 rounded-b-sm" />
+              <div
+                className={`w-3 h-3 -ml-[5px] bg-amber-500 rounded-b-sm transition-shadow ${
+                  kfSnapGuide?.source === 'playhead'
+                    ? 'ring-2 ring-white shadow-[0_0_10px_rgba(251,191,36,0.95)]'
+                    : ''
+                }`}
+              />
             </div>
           </div>
         </div>

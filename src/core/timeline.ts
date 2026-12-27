@@ -1031,3 +1031,141 @@ export function validateAndSanitizeProject(raw: unknown): CutbenchProject {
   return safeProject;
 }
 
+export type KeyframeSnapSource = 'playhead' | 'marker' | 'keyframe' | 'clip-edge';
+
+export interface KeyframeSnapTarget {
+  timeMs: number;
+  source: KeyframeSnapSource;
+  label: string;
+}
+
+export interface KeyframeSnapResult {
+  snappedLocalMs: number;
+  snappedGlobalMs: number;
+  target: KeyframeSnapTarget | null;
+}
+
+const KF_SNAP_PRIORITY: Record<KeyframeSnapSource, number> = {
+  playhead: 4,
+  marker: 3,
+  keyframe: 2,
+  'clip-edge': 1,
+};
+
+/**
+ * Magnetically snaps a dragged keyframe's local clip time against global timeline
+ * alignment targets (playhead, markers, other clip/same-clip keyframes, and clip edges).
+ */
+export function snapKeyframeTimeMs(params: {
+  candidateLocalMs: number;
+  clipId: string;
+  clipStartMs: number;
+  clipDurationMs: number;
+  origKfTimeMs: number;
+  clips: TimelineClip[];
+  markers: Marker[];
+  playheadMs: number;
+  thresholdMs: number;
+}): KeyframeSnapResult {
+  const {
+    candidateLocalMs,
+    clipId,
+    clipStartMs,
+    clipDurationMs,
+    origKfTimeMs,
+    clips,
+    markers,
+    playheadMs,
+    thresholdMs,
+  } = params;
+
+  const clampedLocal = Math.max(0, Math.min(clipDurationMs, candidateLocalMs));
+  const candidateGlobal = clipStartMs + clampedLocal;
+  const clipEndMs = clipStartMs + clipDurationMs;
+  const targets: KeyframeSnapTarget[] = [];
+
+  if (playheadMs >= clipStartMs - 1 && playheadMs <= clipEndMs + 1) {
+    targets.push({ timeMs: playheadMs, source: 'playhead', label: 'Playhead' });
+  }
+
+  for (const mk of markers) {
+    if (mk.timeMs >= clipStartMs - 1 && mk.timeMs <= clipEndMs + 1) {
+      targets.push({
+        timeMs: mk.timeMs,
+        source: 'marker',
+        label: mk.label || 'Marker',
+      });
+    }
+  }
+
+  for (const c of clips) {
+    const cStart = c.startMs;
+    const cEnd = c.startMs + c.durationMs;
+    if (cStart >= clipStartMs - 1 && cStart <= clipEndMs + 1) {
+      targets.push({
+        timeMs: cStart,
+        source: 'clip-edge',
+        label: c.id === clipId ? 'Clip Start' : `${c.label} Start`,
+      });
+    }
+    if (cEnd >= clipStartMs - 1 && cEnd <= clipEndMs + 1) {
+      targets.push({
+        timeMs: cEnd,
+        source: 'clip-edge',
+        label: c.id === clipId ? 'Clip End' : `${c.label} End`,
+      });
+    }
+
+    for (const list of Object.values(c.keyframes)) {
+      if (!list || list.length === 0) continue;
+      for (const kf of list) {
+        if (c.id === clipId && Math.abs(kf.timeMs - origKfTimeMs) <= 12) continue;
+        const globalKfMs = c.startMs + kf.timeMs;
+        if (globalKfMs >= clipStartMs - 1 && globalKfMs <= clipEndMs + 1) {
+          targets.push({
+            timeMs: globalKfMs,
+            source: 'keyframe',
+            label: c.id === clipId ? 'Keyframe' : `KF · ${c.label}`,
+          });
+        }
+      }
+    }
+  }
+
+  let bestTarget: KeyframeSnapTarget | null = null;
+  let bestDist = thresholdMs;
+
+  for (const target of targets) {
+    const dist = Math.abs(target.timeMs - candidateGlobal);
+    if (dist > thresholdMs) continue;
+    if (
+      !bestTarget ||
+      dist < bestDist - 1 ||
+      (Math.abs(dist - bestDist) <= 1 &&
+        KF_SNAP_PRIORITY[target.source] > KF_SNAP_PRIORITY[bestTarget.source])
+    ) {
+      bestTarget = target;
+      bestDist = dist;
+    }
+  }
+
+  if (!bestTarget) {
+    return {
+      snappedLocalMs: Math.round(clampedLocal),
+      snappedGlobalMs: Math.round(candidateGlobal),
+      target: null,
+    };
+  }
+
+  const snappedLocalMs = Math.max(
+    0,
+    Math.min(clipDurationMs, Math.round(bestTarget.timeMs - clipStartMs))
+  );
+  return {
+    snappedLocalMs,
+    snappedGlobalMs: Math.round(clipStartMs + snappedLocalMs),
+    target: bestTarget,
+  };
+}
+
+
