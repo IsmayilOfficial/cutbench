@@ -5,6 +5,7 @@ import {
   ClipboardPaste,
   Diamond,
   Palette,
+  PanelRightClose,
   PenTool,
   Plus,
   Sliders,
@@ -90,8 +91,19 @@ interface InspectorPanelProps {
   onOpenAudioMixer?: () => void;
   widthPx?: number;
   onResizeWidth?: (widthPx: number) => void;
+  isOpen?: boolean;
+  onClose?: () => void;
   requestedTab?: { tab: InspectorTab; nonce: number } | null;
 }
+
+const INSPECTOR_TAB_ORDER: InspectorTab[] = [
+  'basic',
+  'keyframes',
+  'color',
+  'mask',
+  'keying',
+  'audio',
+];
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   project,
@@ -117,14 +129,32 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onOpenAudioMixer,
   widthPx = 320,
   onResizeWidth,
+  isOpen = true,
+  onClose,
   requestedTab = null,
 }) => {
-  const [activeTab, setActiveTab] = React.useState<InspectorTab>('basic');
+  const [{ tab: activeTab, dir: tabSlideDir }, setTabState] = React.useState<{
+    tab: InspectorTab;
+    dir: 'forward' | 'backward';
+  }>({ tab: 'basic', dir: 'forward' });
+
+  const switchToTab = React.useCallback((nextTab: InspectorTab) => {
+    setTabState((prev) => {
+      if (prev.tab === nextTab) return prev;
+      const prevIdx = INSPECTOR_TAB_ORDER.indexOf(prev.tab);
+      const nextIdx = INSPECTOR_TAB_ORDER.indexOf(nextTab);
+      return {
+        tab: nextTab,
+        dir: nextIdx >= prevIdx ? 'forward' : 'backward',
+      };
+    });
+  }, []);
+
   React.useEffect(() => {
     if (requestedTab) {
-      setActiveTab(requestedTab.tab);
+      switchToTab(requestedTab.tab);
     }
-  }, [requestedTab]);
+  }, [requestedTab, switchToTab]);
   const [kfProperty, setKfProperty] = React.useState<KeyframeProperty>('scale');
   const [kfEasing, setKfEasing] = React.useState<EasingType>('easeInOut');
   const [bezierCtrl, setBezierCtrl] = React.useState<[number, number, number, number]>([
@@ -132,6 +162,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   ]);
   const cubeInputRef = React.useRef<HTMLInputElement>(null);
   const resizeDragRef = React.useRef<{ startX: number; startWidth: number } | null>(null);
+  const [isResizingWidth, setIsResizingWidth] = React.useState(false);
   const clampedWidth = Math.max(280, Math.min(520, widthPx));
 
   React.useEffect(() => {
@@ -144,7 +175,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       onResizeWidth(next);
     };
     const onMouseUp = () => {
-      resizeDragRef.current = null;
+      if (resizeDragRef.current) {
+        resizeDragRef.current = null;
+        setIsResizingWidth(false);
+      }
     };
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
@@ -154,7 +188,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     };
   }, [onResizeWidth]);
 
-  const resizeHandle = onResizeWidth ? (
+  const resizeHandle = onResizeWidth && isOpen ? (
     <div
       role="separator"
       aria-orientation="vertical"
@@ -167,6 +201,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           startX: e.clientX,
           startWidth: clampedWidth,
         };
+        setIsResizingWidth(true);
       }}
       onDoubleClick={() => onResizeWidth(320)}
       className="absolute -left-1 top-0 bottom-0 w-2 cursor-col-resize z-20 group flex items-center justify-center"
@@ -194,49 +229,89 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     }
   }, [activeTab, isMaskEditing, onToggleMaskEditing]);
 
+  const activeTabIndex = Math.max(
+    0,
+    visibleTabs.findIndex((t) => t.id === activeTab)
+  );
+
+  const drawerTransitionClasses = isResizingWidth
+    ? 'transition-none'
+    : 'transition-[width,opacity,transform] duration-220 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none';
+
+  const drawerStyle: React.CSSProperties = {
+    width: isOpen ? `${clampedWidth}px` : '0px',
+    opacity: isOpen ? 1 : 0,
+    transform: isOpen ? 'translate3d(0, 0, 0)' : 'translate3d(16px, 0, 0)',
+    pointerEvents: isOpen ? 'auto' : 'none',
+  };
+
   if (!selectedClip) {
     return (
       <aside
-        style={{ width: `${clampedWidth}px` }}
-        className="relative shrink-0 border-l border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-4 flex flex-col justify-between hc-surface hc-border"
+        aria-label="Clip properties inspector"
+        aria-hidden={!isOpen}
+        data-testid="inspector-panel"
+        data-open={isOpen ? 'true' : 'false'}
+        style={drawerStyle}
+        className={`relative shrink-0 bg-zinc-50 dark:bg-zinc-900/70 flex flex-col min-h-0 hc-surface hc-border ${drawerTransitionClasses} ${
+          isOpen
+            ? 'border-l border-zinc-200 dark:border-zinc-800'
+            : 'border-l-0 overflow-hidden'
+        }`}
       >
         {resizeHandle}
-        <div className="space-y-3">
-          <h2 className="font-display text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-            Inspector
-          </h2>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-            Select any video, audio, or text clip on the timeline to adjust transform, speed, color grading, chroma key, or keyframes.
-          </p>
-          <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2 text-xs">
-            <div className="flex justify-between">
-              <span className="text-zinc-500">Canvas</span>
-              <span className="font-mono-tabular">
-                {project.settings.width} x {project.settings.height}
-              </span>
+        <div className="cb-panel-fade-in h-full p-4 flex flex-col justify-between min-w-[260px]">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                Inspector
+              </h2>
+              {onClose && (
+                <button
+                  type="button"
+                  data-testid="inspector-collapse-btn"
+                  title="Hide Inspector"
+                  aria-label="Hide Inspector"
+                  onClick={onClose}
+                  className="p-1 rounded text-zinc-500 hover:text-amber-500 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors"
+                >
+                  <PanelRightClose className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
-            <div className="flex justify-between">
-              <span className="text-zinc-500">Magnetic Timeline</span>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateProjectSettings((p) => ({
-                    ...p,
-                    settings: {
-                      ...p.settings,
-                      magneticTimeline: !p.settings.magneticTimeline,
-                    },
-                  }))
-                }
-                className="text-amber-500 font-medium"
-              >
-                {project.settings.magneticTimeline ? 'On' : 'Off'}
-              </button>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+              Select any video, audio, or text clip on the timeline to adjust transform, speed, color grading, chroma key, or keyframes.
+            </p>
+            <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2 text-xs">
+              <div className="flex justify-between">
+                <span className="text-zinc-500">Canvas</span>
+                <span className="font-mono-tabular">
+                  {project.settings.width} x {project.settings.height}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-zinc-500">Magnetic Timeline</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateProjectSettings((p) => ({
+                      ...p,
+                      settings: {
+                        ...p.settings,
+                        magneticTimeline: !p.settings.magneticTimeline,
+                      },
+                    }))
+                  }
+                  className="text-amber-500 font-medium"
+                >
+                  {project.settings.magneticTimeline ? 'On' : 'Off'}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-        <div className="text-[11px] text-zinc-500 border-t border-zinc-200 dark:border-zinc-800 pt-3">
-          Tip: Switch to <strong className="text-zinc-300">Advanced</strong> in the top bar for the Bezier Graph Editor, Scopes, and Mixer.
+          <div className="text-[11px] text-zinc-500 border-t border-zinc-200 dark:border-zinc-800 pt-3">
+            Tip: Switch to <strong className="text-zinc-300">Advanced</strong> in the top bar for the Bezier Graph Editor, Scopes, and Mixer.
+          </div>
         </div>
       </aside>
     );
@@ -369,8 +444,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   return (
     <aside
       aria-label="Clip properties inspector"
-      style={{ width: `${clampedWidth}px` }}
-      className="relative shrink-0 border-l border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 flex flex-col min-h-0 hc-surface hc-border"
+      aria-hidden={!isOpen}
+      data-testid="inspector-panel"
+      data-open={isOpen ? 'true' : 'false'}
+      style={drawerStyle}
+      className={`relative shrink-0 bg-zinc-50 dark:bg-zinc-900/70 flex flex-col min-h-0 hc-surface hc-border ${drawerTransitionClasses} ${
+        isOpen
+          ? 'border-l border-zinc-200 dark:border-zinc-800'
+          : 'border-l-0 overflow-hidden'
+      }`}
     >
       {resizeHandle}
       {/* Inspector Header + Copy/Paste */}
@@ -382,7 +464,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             title="Copy clip attributes"
             aria-label="Copy clip attributes"
             onClick={() => onCopyAttributes(selectedClip)}
-            className="p-1 rounded text-zinc-500 hover:text-amber-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            className="p-1 rounded text-zinc-500 hover:text-amber-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
           >
             <ClipboardCopy className="w-3.5 h-3.5" />
           </button>
@@ -392,40 +474,69 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             title="Paste clip attributes"
             aria-label="Paste clip attributes"
             onClick={() => onPasteAttributes(selectedClip.id)}
-            className="p-1 rounded text-zinc-500 hover:text-amber-500 disabled:opacity-35 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            className="p-1 rounded text-zinc-500 hover:text-amber-500 disabled:opacity-35 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
           >
             <ClipboardPaste className="w-3.5 h-3.5" />
           </button>
+          {onClose && (
+            <button
+              type="button"
+              data-testid="inspector-collapse-btn"
+              title="Hide Inspector"
+              aria-label="Hide Inspector"
+              onClick={onClose}
+              className="p-1 rounded text-zinc-500 hover:text-amber-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+            >
+              <PanelRightClose className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Inspector Tabs */}
-      <div className="flex border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shrink-0">
+      {/* Inspector Tabs with Sliding Underline Indicator */}
+      <div className="relative flex border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shrink-0">
         {visibleTabs.map((t) => (
           <button
             key={t.id}
             type="button"
             data-testid={`inspector-tab-${t.id}`}
             onClick={() => {
-              setActiveTab(t.id);
+              switchToTab(t.id);
               if (t.id === 'mask') {
                 onToggleMaskEditing(true);
               }
             }}
-            className={`flex-1 py-2 px-1 text-[10.5px] font-medium flex items-center justify-center gap-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+            className={`flex-1 py-2 px-1 text-[10.5px] font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === t.id
-                ? 'border-amber-500 text-amber-600 dark:text-amber-400'
-                : 'border-transparent text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
             }`}
           >
             {t.icon}
             <span>{t.label}</span>
           </button>
         ))}
+        <div
+          aria-hidden="true"
+          data-testid="inspector-tab-indicator"
+          style={{
+            width: `${100 / Math.max(1, visibleTabs.length)}%`,
+            transform: `translate3d(${activeTabIndex * 100}%, 0, 0)`,
+          }}
+          className="pointer-events-none absolute bottom-0 left-0 h-[2px] bg-amber-500 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none"
+        />
       </div>
 
-      {/* Inspector Body */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
+      {/* Inspector Body with Directional Slide + Fade Tab Transitions */}
+      <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 text-xs">
+        <div
+          key={activeTab}
+          data-testid={`inspector-tab-body-${activeTab}`}
+          data-transition-dir={tabSlideDir}
+          className={`space-y-4 ${
+            tabSlideDir === 'backward' ? 'cb-tab-enter-backward' : 'cb-tab-enter-forward'
+          }`}
+        >
         {activeTab === 'basic' && (
           <>
             {selectedClip.text && (() => {
@@ -503,6 +614,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                                         karaokeMode: t.karaokeMode,
                                         highlightColor: t.highlightColor,
                                         highlightTextColor: t.highlightTextColor,
+                                        pillBgColor: t.pillBgColor,
+                                        pillBgGradientColor: t.pillBgGradientColor,
+                                        pillGradientEnabled: t.pillGradientEnabled,
+                                        pillRadiusPx: t.pillRadiusPx,
+                                        gradientEnabled: t.gradientEnabled,
+                                        gradientColor: t.gradientColor,
+                                        gradientAngleDeg: t.gradientAngleDeg,
+                                        glowEnabled: t.glowEnabled,
+                                        glowColor: t.glowColor,
+                                        glowBlurPx: t.glowBlurPx,
+                                        glowActiveOnly: t.glowActiveOnly,
                                         letterSpacingPx: t.letterSpacingPx,
                                         uppercase: t.uppercase,
                                         boxRadiusPx: t.boxRadiusPx,
@@ -674,7 +796,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     </label>
                   </div>
 
-                  {/* Fill, Stroke & Backdrop */}
+                  {/* Fill, Gradient, Stroke & Outline Glow */}
                   <div className="grid grid-cols-3 gap-2 items-end">
                     <label className="space-y-1">
                       <span className="text-[10px] text-zinc-500">Fill</span>
@@ -685,7 +807,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onChange={(e) =>
                           onUpdateClip(selectedClip.id, (c) => ({
                             ...c,
-                            text: c.text ? { ...c.text, fill: e.target.value } : undefined,
+                            text: c.text
+                              ? { ...c.text, fill: e.target.value, presetId: undefined }
+                              : undefined,
                           }))
                         }
                         className="w-full h-7 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
@@ -700,7 +824,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onChange={(e) =>
                           onUpdateClip(selectedClip.id, (c) => ({
                             ...c,
-                            text: c.text ? { ...c.text, strokeColor: e.target.value } : undefined,
+                            text: c.text
+                              ? { ...c.text, strokeColor: e.target.value, presetId: undefined }
+                              : undefined,
                           }))
                         }
                         className="w-full h-7 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
@@ -721,13 +847,242 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         onChange={(e) =>
                           onUpdateClip(selectedClip.id, (c) => ({
                             ...c,
-                            text: c.text ? { ...c.text, strokeWidth: Number(e.target.value) } : undefined,
+                            text: c.text
+                              ? { ...c.text, strokeWidth: Number(e.target.value), presetId: undefined }
+                              : undefined,
                           }))
                         }
                         className="w-full accent-amber-500"
                       />
                     </label>
                   </div>
+
+                  {/* Gradient Fill & Outline Glow Toggles */}
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      data-testid="toggle-text-gradient"
+                      aria-pressed={Boolean(t.gradientEnabled)}
+                      onClick={() =>
+                        onUpdateClip(selectedClip.id, (c) => ({
+                          ...c,
+                          text: c.text
+                            ? {
+                                ...c.text,
+                                gradientEnabled: !c.text.gradientEnabled,
+                                gradientColor: c.text.gradientColor ?? '#fde047',
+                                gradientAngleDeg: c.text.gradientAngleDeg ?? 90,
+                                presetId: undefined,
+                              }
+                            : undefined,
+                        }))
+                      }
+                      className={`px-2 py-1 rounded border flex items-center justify-between transition-colors ${
+                        t.gradientEnabled
+                          ? 'border-amber-500 bg-amber-500/15 text-amber-600 dark:text-amber-300 font-medium'
+                          : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                      }`}
+                    >
+                      <span>Gradient Fill</span>
+                      <span
+                        className="w-3.5 h-3.5 rounded-sm border border-black/25 shrink-0"
+                        style={{
+                          background: `linear-gradient(${t.gradientAngleDeg ?? 90}deg, ${t.fill}, ${t.gradientColor ?? '#fde047'})`,
+                        }}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="toggle-outline-glow"
+                      aria-pressed={Boolean(t.glowEnabled)}
+                      onClick={() =>
+                        onUpdateClip(selectedClip.id, (c) => ({
+                          ...c,
+                          text: c.text
+                            ? {
+                                ...c.text,
+                                glowEnabled: !c.text.glowEnabled,
+                                glowColor: c.text.glowColor ?? c.text.highlightColor ?? '#f59e0b',
+                                glowBlurPx: c.text.glowBlurPx ?? 14,
+                                presetId: undefined,
+                              }
+                            : undefined,
+                        }))
+                      }
+                      className={`px-2 py-1 rounded border flex items-center justify-between transition-colors ${
+                        t.glowEnabled
+                          ? 'border-amber-500 bg-amber-500/15 text-amber-600 dark:text-amber-300 font-medium'
+                          : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                      }`}
+                    >
+                      <span>Outline Glow</span>
+                      <span
+                        className="w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{
+                          backgroundColor: t.glowColor ?? t.highlightColor ?? '#f59e0b',
+                          boxShadow: t.glowEnabled
+                            ? `0 0 6px ${t.glowColor ?? t.highlightColor ?? '#f59e0b'}`
+                            : undefined,
+                        }}
+                      />
+                    </button>
+                  </div>
+
+                  {t.gradientEnabled && (
+                    <div
+                      data-testid="text-gradient-controls"
+                      className="p-2 rounded border border-zinc-200/80 dark:border-zinc-800/80 bg-white/60 dark:bg-zinc-950/60 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5">
+                          <span className="text-[10px] text-zinc-500">End Stop</span>
+                          <input
+                            type="color"
+                            aria-label="Gradient end color"
+                            data-testid="text-gradient-color"
+                            value={t.gradientColor ?? '#fde047'}
+                            onChange={(e) =>
+                              onUpdateClip(selectedClip.id, (c) => ({
+                                ...c,
+                                text: c.text
+                                  ? { ...c.text, gradientColor: e.target.value, presetId: undefined }
+                                  : undefined,
+                              }))
+                            }
+                            className="w-7 h-5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                          />
+                        </label>
+                        <div className="flex items-center gap-1">
+                          {[0, 45, 90, 135].map((deg) => (
+                            <button
+                              key={deg}
+                              type="button"
+                              onClick={() =>
+                                onUpdateClip(selectedClip.id, (c) => ({
+                                  ...c,
+                                  text: c.text
+                                    ? { ...c.text, gradientAngleDeg: deg, presetId: undefined }
+                                    : undefined,
+                                }))
+                              }
+                              className={`px-1.5 py-0.5 rounded border text-[9px] font-mono-tabular ${
+                                (t.gradientAngleDeg ?? 90) === deg
+                                  ? 'border-amber-500 bg-amber-500/15 text-amber-500 font-semibold'
+                                  : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                              }`}
+                            >
+                              {deg}°
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {t.glowEnabled && (
+                    <div
+                      data-testid="text-glow-controls"
+                      className="p-2 rounded border border-zinc-200/80 dark:border-zinc-800/80 bg-white/60 dark:bg-zinc-950/60 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5">
+                          <span className="text-[10px] text-zinc-500">Glow</span>
+                          <input
+                            type="color"
+                            aria-label="Outline glow color"
+                            data-testid="text-glow-color"
+                            value={t.glowColor ?? t.highlightColor ?? '#f59e0b'}
+                            onChange={(e) =>
+                              onUpdateClip(selectedClip.id, (c) => ({
+                                ...c,
+                                text: c.text
+                                  ? { ...c.text, glowColor: e.target.value, presetId: undefined }
+                                  : undefined,
+                              }))
+                            }
+                            className="w-7 h-5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                          />
+                        </label>
+                        <div className="flex items-center gap-1">
+                          {['#f59e0b', '#38bdf8', '#ec4899', '#10b981', '#ffffff'].map(
+                            (hex) => (
+                              <button
+                                key={hex}
+                                type="button"
+                                aria-label={`Glow preset ${hex}`}
+                                onClick={() =>
+                                  onUpdateClip(selectedClip.id, (c) => ({
+                                    ...c,
+                                    text: c.text
+                                      ? { ...c.text, glowColor: hex, presetId: undefined }
+                                      : undefined,
+                                  }))
+                                }
+                                style={{ backgroundColor: hex }}
+                                className={`w-3.5 h-3.5 rounded-sm border ${
+                                  (t.glowColor ?? '').toLowerCase() === hex
+                                    ? 'border-white ring-1 ring-amber-400'
+                                    : 'border-black/30'
+                                }`}
+                              />
+                            )
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <label className="flex-1 space-y-0.5">
+                          <div className="flex justify-between text-[10px] text-zinc-500">
+                            <span>Glow Radius</span>
+                            <span className="font-mono-tabular">{t.glowBlurPx ?? 14}px</span>
+                          </div>
+                          <input
+                            type="range"
+                            aria-label="Outline glow blur radius"
+                            data-testid="text-glow-blur"
+                            min={2}
+                            max={36}
+                            step={1}
+                            value={t.glowBlurPx ?? 14}
+                            onChange={(e) =>
+                              onUpdateClip(selectedClip.id, (c) => ({
+                                ...c,
+                                text: c.text
+                                  ? { ...c.text, glowBlurPx: Number(e.target.value), presetId: undefined }
+                                  : undefined,
+                              }))
+                            }
+                            className="w-full accent-amber-500"
+                          />
+                        </label>
+                        {karaokeMode !== 'none' && (
+                          <button
+                            type="button"
+                            data-testid="toggle-glow-active-only"
+                            aria-pressed={Boolean(t.glowActiveOnly)}
+                            onClick={() =>
+                              onUpdateClip(selectedClip.id, (c) => ({
+                                ...c,
+                                text: c.text
+                                  ? {
+                                      ...c.text,
+                                      glowActiveOnly: !c.text.glowActiveOnly,
+                                      presetId: undefined,
+                                    }
+                                  : undefined,
+                              }))
+                            }
+                            className={`px-1.5 py-1 rounded border text-[9px] font-medium shrink-0 ${
+                              t.glowActiveOnly
+                                ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                                : 'border-zinc-200 dark:border-zinc-800 text-zinc-500'
+                            }`}
+                          >
+                            {t.glowActiveOnly ? 'Active Word' : 'All Words'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <label className="flex items-center gap-1.5 text-zinc-600 dark:text-zinc-300">
@@ -918,44 +1273,207 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
                     {karaokeMode !== 'none' && (
                       <div className="space-y-2">
-                        <div className="grid grid-cols-2 gap-2">
-                          <label className="space-y-1">
-                            <span className="text-[10px] text-zinc-500">Accent Color</span>
-                            <input
-                              type="color"
-                              aria-label="Karaoke highlight accent color"
-                              value={t.highlightColor ?? '#f59e0b'}
-                              onChange={(e) =>
-                                onUpdateClip(selectedClip.id, (c) => ({
-                                  ...c,
-                                  text: c.text
-                                    ? { ...c.text, highlightColor: e.target.value }
-                                    : undefined,
-                                }))
-                              }
-                              className="w-full h-6 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
-                            />
-                          </label>
-                          {karaokeMode === 'pill' && (
-                            <label className="space-y-1">
-                              <span className="text-[10px] text-zinc-500">Pill Text</span>
+                        {karaokeMode === 'pill' ? (
+                          <div
+                            data-testid="karaoke-pill-controls"
+                            className="p-2 rounded border border-zinc-200/80 dark:border-zinc-800/80 bg-white/60 dark:bg-zinc-950/60 space-y-2"
+                          >
+                            <div className="grid grid-cols-2 gap-2">
+                              <label className="space-y-1">
+                                <span className="text-[10px] text-zinc-500">Pill Bg Color</span>
+                                <input
+                                  type="color"
+                                  aria-label="Karaoke active pill background color"
+                                  data-testid="karaoke-pill-bg-color"
+                                  value={t.pillBgColor ?? t.highlightColor ?? '#f59e0b'}
+                                  onChange={(e) =>
+                                    onUpdateClip(selectedClip.id, (c) => ({
+                                      ...c,
+                                      text: c.text
+                                        ? {
+                                            ...c.text,
+                                            pillBgColor: e.target.value,
+                                            highlightColor: e.target.value,
+                                            presetId: undefined,
+                                          }
+                                        : undefined,
+                                    }))
+                                  }
+                                  className="w-full h-6 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="text-[10px] text-zinc-500">Pill Text</span>
+                                <input
+                                  type="color"
+                                  aria-label="Karaoke active pill text color"
+                                  data-testid="karaoke-pill-text-color"
+                                  value={t.highlightTextColor ?? '#09090b'}
+                                  onChange={(e) =>
+                                    onUpdateClip(selectedClip.id, (c) => ({
+                                      ...c,
+                                      text: c.text
+                                        ? {
+                                            ...c.text,
+                                            highlightTextColor: e.target.value,
+                                            presetId: undefined,
+                                          }
+                                        : undefined,
+                                    }))
+                                  }
+                                  className="w-full h-6 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                                />
+                              </label>
+                            </div>
+
+                            {/* Quick Pill Background Swatches */}
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-[9.5px] text-zinc-500">Swatches</span>
+                              <div className="flex items-center gap-1">
+                                {[
+                                  '#f59e0b',
+                                  '#10b981',
+                                  '#3b82f6',
+                                  '#ec4899',
+                                  '#8b5cf6',
+                                  '#ef4444',
+                                  '#18181b',
+                                ].map((hex) => (
+                                  <button
+                                    key={hex}
+                                    type="button"
+                                    aria-label={`Pill color swatch ${hex}`}
+                                    onClick={() =>
+                                      onUpdateClip(selectedClip.id, (c) => ({
+                                        ...c,
+                                        text: c.text
+                                          ? {
+                                              ...c.text,
+                                              pillBgColor: hex,
+                                              highlightColor: hex,
+                                              highlightTextColor:
+                                                hex === '#18181b' || hex === '#8b5cf6' || hex === '#3b82f6'
+                                                  ? '#ffffff'
+                                                  : '#09090b',
+                                              presetId: undefined,
+                                            }
+                                          : undefined,
+                                      }))
+                                    }
+                                    style={{ backgroundColor: hex }}
+                                    className={`w-4 h-4 rounded-sm border ${
+                                      (t.pillBgColor ?? t.highlightColor ?? '#f59e0b').toLowerCase() ===
+                                      hex
+                                        ? 'border-white ring-1 ring-amber-400'
+                                        : 'border-black/30'
+                                    }`}
+                                  />
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* Pill Gradient + Corner Radius */}
+                            <div className="flex items-center justify-between gap-2 pt-1 border-t border-zinc-200/70 dark:border-zinc-800/70">
+                              <label className="flex items-center gap-1.5 text-[10px] text-zinc-600 dark:text-zinc-300">
+                                <input
+                                  type="checkbox"
+                                  data-testid="karaoke-pill-gradient-toggle"
+                                  checked={Boolean(t.pillGradientEnabled)}
+                                  onChange={(e) =>
+                                    onUpdateClip(selectedClip.id, (c) => ({
+                                      ...c,
+                                      text: c.text
+                                        ? {
+                                            ...c.text,
+                                            pillGradientEnabled: e.target.checked,
+                                            pillBgGradientColor:
+                                              c.text.pillBgGradientColor ?? '#fb923c',
+                                            presetId: undefined,
+                                          }
+                                        : undefined,
+                                    }))
+                                  }
+                                  className="accent-amber-500"
+                                />
+                                <span>Pill Gradient</span>
+                              </label>
+                              {t.pillGradientEnabled ? (
+                                <input
+                                  type="color"
+                                  aria-label="Pill gradient secondary color"
+                                  data-testid="karaoke-pill-gradient-color"
+                                  value={t.pillBgGradientColor ?? '#fb923c'}
+                                  onChange={(e) =>
+                                    onUpdateClip(selectedClip.id, (c) => ({
+                                      ...c,
+                                      text: c.text
+                                        ? {
+                                            ...c.text,
+                                            pillBgGradientColor: e.target.value,
+                                            presetId: undefined,
+                                          }
+                                        : undefined,
+                                    }))
+                                  }
+                                  className="w-7 h-5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                                />
+                              ) : (
+                                <span className="text-[9.5px] font-mono-tabular text-zinc-400">
+                                  Radius {t.pillRadiusPx ?? 10}px
+                                </span>
+                              )}
+                            </div>
+
+                            <label className="block space-y-0.5">
+                              <div className="flex justify-between text-[9.5px] text-zinc-500">
+                                <span>Pill Corner Radius</span>
+                                <span className="font-mono-tabular">{t.pillRadiusPx ?? 10}px</span>
+                              </div>
                               <input
-                                type="color"
-                                aria-label="Karaoke active pill text color"
-                                value={t.highlightTextColor ?? '#09090b'}
+                                type="range"
+                                aria-label="Karaoke pill corner radius"
+                                data-testid="karaoke-pill-radius"
+                                min={0}
+                                max={22}
+                                step={1}
+                                value={t.pillRadiusPx ?? 10}
                                 onChange={(e) =>
                                   onUpdateClip(selectedClip.id, (c) => ({
                                     ...c,
                                     text: c.text
-                                      ? { ...c.text, highlightTextColor: e.target.value }
+                                      ? {
+                                          ...c.text,
+                                          pillRadiusPx: Number(e.target.value),
+                                          presetId: undefined,
+                                        }
+                                      : undefined,
+                                  }))
+                                }
+                                className="w-full accent-amber-500"
+                              />
+                            </label>
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="flex-1 space-y-1">
+                              <span className="text-[10px] text-zinc-500">Highlight Accent</span>
+                              <input
+                                type="color"
+                                aria-label="Karaoke highlight accent color"
+                                value={t.highlightColor ?? '#f59e0b'}
+                                onChange={(e) =>
+                                  onUpdateClip(selectedClip.id, (c) => ({
+                                    ...c,
+                                    text: c.text
+                                      ? { ...c.text, highlightColor: e.target.value }
                                       : undefined,
                                   }))
                                 }
                                 className="w-full h-6 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
                               />
                             </label>
-                          )}
-                        </div>
+                          </div>
+                        )}
 
                         {wordTimings.length > 0 && (
                           <div className="flex flex-wrap gap-1 pt-0.5">
@@ -1960,7 +2478,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setActiveTab('mask');
+                    switchToTab('mask');
                     onToggleMaskEditing(true);
                   }}
                   className="text-[10px] text-amber-500 hover:underline font-medium"
@@ -2443,6 +2961,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             />
           </div>
         )}
+        </div>
       </div>
     </aside>
   );

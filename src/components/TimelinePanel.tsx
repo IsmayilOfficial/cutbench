@@ -2271,15 +2271,21 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                       playheadInClip &&
                                       clipLocalMs >= wt.startOffsetMs &&
                                       clipLocalMs <= wt.endOffsetMs;
+                                    const activeChipBg =
+                                      clip.text?.karaokeMode === 'pill'
+                                        ? clip.text.pillBgColor ?? clip.text.highlightColor ?? '#f59e0b'
+                                        : clip.text?.highlightColor ?? '#f59e0b';
                                     return (
                                       <div
                                         key={`${idx}-${wt.text}`}
                                         style={{
                                           left: `${leftPct}%`,
                                           width: `${widthPct}%`,
-                                          backgroundColor: isWordActive
-                                            ? clip.text?.highlightColor ?? '#f59e0b'
-                                            : undefined,
+                                          backgroundColor: isWordActive ? activeChipBg : undefined,
+                                          color:
+                                            isWordActive && clip.text?.karaokeMode === 'pill'
+                                              ? clip.text.highlightTextColor ?? '#09090b'
+                                              : undefined,
                                         }}
                                         className={`absolute top-0 bottom-0 border-r border-black/35 px-1 flex items-center text-[8px] font-mono-tabular truncate ${
                                           isWordActive

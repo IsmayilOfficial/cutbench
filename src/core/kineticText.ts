@@ -43,6 +43,17 @@ export const KINETIC_TEXT_PRESETS: ReadonlyArray<KineticTextPreset> = [
       karaokeMode: 'pill',
       highlightColor: '#f59e0b',
       highlightTextColor: '#09090b',
+      pillBgColor: '#f59e0b',
+      pillBgGradientColor: '#fb923c',
+      pillGradientEnabled: false,
+      pillRadiusPx: 10,
+      gradientEnabled: false,
+      gradientColor: '#fde047',
+      gradientAngleDeg: 90,
+      glowEnabled: false,
+      glowColor: '#f59e0b',
+      glowBlurPx: 14,
+      glowActiveOnly: true,
       uppercase: true,
       letterSpacingPx: 1,
       boxRadiusPx: 10,
@@ -69,6 +80,17 @@ export const KINETIC_TEXT_PRESETS: ReadonlyArray<KineticTextPreset> = [
       karaokeMode: 'none',
       highlightColor: '#f59e0b',
       highlightTextColor: '#09090b',
+      pillBgColor: '#f59e0b',
+      pillBgGradientColor: '#fb923c',
+      pillGradientEnabled: false,
+      pillRadiusPx: 10,
+      gradientEnabled: false,
+      gradientColor: '#fde047',
+      gradientAngleDeg: 90,
+      glowEnabled: false,
+      glowColor: '#f59e0b',
+      glowBlurPx: 14,
+      glowActiveOnly: false,
       uppercase: true,
       letterSpacingPx: 2,
       boxRadiusPx: 10,
@@ -77,8 +99,8 @@ export const KINETIC_TEXT_PRESETS: ReadonlyArray<KineticTextPreset> = [
   },
   {
     id: 'creator-highlight',
-    name: 'Sky Bounce',
-    subtitle: 'Bounce entrance + active sky word',
+    name: 'Sky Neon',
+    subtitle: 'Bounce entrance + active sky glow',
     patch: {
       fontFamily: 'Plus Jakarta Sans',
       fontSize: 50,
@@ -95,6 +117,17 @@ export const KINETIC_TEXT_PRESETS: ReadonlyArray<KineticTextPreset> = [
       karaokeMode: 'highlight',
       highlightColor: '#38bdf8',
       highlightTextColor: '#38bdf8',
+      pillBgColor: '#38bdf8',
+      pillBgGradientColor: '#818cf8',
+      pillGradientEnabled: false,
+      pillRadiusPx: 10,
+      gradientEnabled: false,
+      gradientColor: '#38bdf8',
+      gradientAngleDeg: 90,
+      glowEnabled: true,
+      glowColor: '#38bdf8',
+      glowBlurPx: 16,
+      glowActiveOnly: true,
       uppercase: false,
       letterSpacingPx: 0,
       boxRadiusPx: 12,
@@ -121,6 +154,17 @@ export const KINETIC_TEXT_PRESETS: ReadonlyArray<KineticTextPreset> = [
       karaokeMode: 'underline',
       highlightColor: '#10b981',
       highlightTextColor: '#10b981',
+      pillBgColor: '#10b981',
+      pillBgGradientColor: '#06b6d4',
+      pillGradientEnabled: false,
+      pillRadiusPx: 8,
+      gradientEnabled: false,
+      gradientColor: '#10b981',
+      gradientAngleDeg: 90,
+      glowEnabled: false,
+      glowColor: '#10b981',
+      glowBlurPx: 12,
+      glowActiveOnly: true,
       uppercase: false,
       letterSpacingPx: 1,
       boxRadiusPx: 8,
@@ -147,6 +191,17 @@ export const KINETIC_TEXT_PRESETS: ReadonlyArray<KineticTextPreset> = [
       karaokeMode: 'none',
       highlightColor: '#f59e0b',
       highlightTextColor: '#09090b',
+      pillBgColor: '#f59e0b',
+      pillBgGradientColor: '#fb923c',
+      pillGradientEnabled: false,
+      pillRadiusPx: 8,
+      gradientEnabled: false,
+      gradientColor: '#f59e0b',
+      gradientAngleDeg: 90,
+      glowEnabled: false,
+      glowColor: '#ffffff',
+      glowBlurPx: 12,
+      glowActiveOnly: false,
       uppercase: false,
       letterSpacingPx: 0,
       boxRadiusPx: 8,
@@ -155,13 +210,13 @@ export const KINETIC_TEXT_PRESETS: ReadonlyArray<KineticTextPreset> = [
   },
   {
     id: 'clean-caption',
-    name: 'Lyric Fill',
-    subtitle: 'Progressive spoken color fill',
+    name: 'Lyric Gradient',
+    subtitle: 'Progressive gradient lyric fill',
     patch: {
       fontFamily: 'Inter',
       fontSize: 44,
       fontWeight: '700',
-      fill: '#e4e4e7',
+      fill: '#ffffff',
       strokeColor: '#09090b',
       strokeWidth: 4,
       shadow: true,
@@ -173,6 +228,17 @@ export const KINETIC_TEXT_PRESETS: ReadonlyArray<KineticTextPreset> = [
       karaokeMode: 'fill',
       highlightColor: '#f59e0b',
       highlightTextColor: '#f59e0b',
+      pillBgColor: '#f59e0b',
+      pillBgGradientColor: '#f43f5e',
+      pillGradientEnabled: false,
+      pillRadiusPx: 10,
+      gradientEnabled: true,
+      gradientColor: '#fde047',
+      gradientAngleDeg: 90,
+      glowEnabled: false,
+      glowColor: '#f59e0b',
+      glowBlurPx: 14,
+      glowActiveOnly: true,
       uppercase: false,
       letterSpacingPx: 0,
       boxRadiusPx: 12,
@@ -550,6 +616,118 @@ function layoutTextLines(
   return lines;
 }
 
+export interface PillBackdropSpec {
+  primaryColor: string;
+  secondaryColor: string;
+  useGradient: boolean;
+  radiusPx: number;
+}
+
+export interface WordFillSpec {
+  isGradient: boolean;
+  startColor: string;
+  endColor: string;
+  angleDeg: number;
+}
+
+export interface WordGlowSpec {
+  enabled: boolean;
+  color: string;
+  blurPx: number;
+}
+
+export function computeLinearGradientVector(
+  width: number,
+  height: number,
+  angleDeg: number
+): { x0: number; y0: number; x1: number; y1: number } {
+  const rad = ((angleDeg % 360) * Math.PI) / 180;
+  const dx = Math.cos(rad) * (Math.max(4, width) / 2);
+  const dy = Math.sin(rad) * (Math.max(4, height) / 2);
+  return {
+    x0: -dx,
+    y0: -dy,
+    x1: dx,
+    y1: dy,
+  };
+}
+
+export function resolvePillBackdropSpec(
+  text: ClipTextSettings,
+  scaleFactor = 1
+): PillBackdropSpec {
+  const primaryColor = text.pillBgColor ?? text.highlightColor ?? '#f59e0b';
+  const secondaryColor = text.pillBgGradientColor ?? '#fb923c';
+  const baseRadius = Math.max(0, Math.min(24, text.pillRadiusPx ?? 10));
+  return {
+    primaryColor,
+    secondaryColor,
+    useGradient: Boolean(text.pillGradientEnabled),
+    radiusPx: Math.round(baseRadius * scaleFactor),
+  };
+}
+
+export function resolveWordFillSpec(
+  text: ClipTextSettings,
+  word: Pick<KineticWordEvaluation, 'isActive' | 'isSpoken'>
+): WordFillSpec {
+  const karaokeMode = text.karaokeMode ?? 'none';
+  const highlightColor = text.highlightColor ?? '#f59e0b';
+  const highlightTextColor =
+    text.highlightTextColor ?? (karaokeMode === 'pill' ? '#09090b' : highlightColor);
+  const gradientColor = text.gradientColor ?? '#fde047';
+  const angleDeg = text.gradientAngleDeg ?? 90;
+
+  if (karaokeMode === 'pill' && word.isActive) {
+    return {
+      isGradient: false,
+      startColor: highlightTextColor,
+      endColor: highlightTextColor,
+      angleDeg,
+    };
+  }
+
+  if (karaokeMode === 'highlight' && word.isActive) {
+    return {
+      isGradient: Boolean(text.gradientEnabled),
+      startColor: highlightColor,
+      endColor: gradientColor,
+      angleDeg,
+    };
+  }
+
+  if (karaokeMode === 'fill' && (word.isActive || word.isSpoken)) {
+    return {
+      isGradient: Boolean(text.gradientEnabled),
+      startColor: highlightColor,
+      endColor: gradientColor,
+      angleDeg,
+    };
+  }
+
+  return {
+    isGradient: Boolean(text.gradientEnabled),
+    startColor: text.fill,
+    endColor: gradientColor,
+    angleDeg,
+  };
+}
+
+export function resolveWordGlowSpec(
+  text: ClipTextSettings,
+  word: Pick<KineticWordEvaluation, 'isActive'>,
+  scaleFactor = 1
+): WordGlowSpec {
+  const enabled = Boolean(text.glowEnabled) && (!text.glowActiveOnly || word.isActive);
+  const color = text.glowColor ?? text.highlightColor ?? '#f59e0b';
+  const baseBlur = Math.max(2, Math.min(40, text.glowBlurPx ?? 14));
+  return {
+    enabled,
+    color,
+    blurPx: Math.max(2, Math.round(baseBlur * scaleFactor)),
+  };
+}
+
 /**
  * Shared Canvas 2D renderer for kinetic titles & animated karaoke captions.
  * Safe to invoke from both main-thread CanvasRenderingContext2D and Web Worker OffscreenCanvasRenderingContext2D.
@@ -611,8 +789,7 @@ export function renderKineticTextToCanvas(
 
   const karaokeMode = text.karaokeMode ?? 'none';
   const highlightColor = text.highlightColor ?? '#f59e0b';
-  const highlightTextColor =
-    text.highlightTextColor ?? (karaokeMode === 'pill' ? '#09090b' : highlightColor);
+  const pillSpec = resolvePillBackdropSpec(text, scaleFactor);
   const scaledStroke = Math.max(0, text.strokeWidth * scaleFactor);
 
   const totalTextHeight = (lines.length - 1) * lineHeightPx;
@@ -640,31 +817,52 @@ export function renderKineticTextToCanvas(
         ctx.scale(w.wordScale, w.wordScale);
       }
 
+      const glowSpec = resolveWordGlowSpec(text, w, scaleFactor);
+
       // Active Karaoke Pill Backdrop
       if (karaokeMode === 'pill' && w.isActive) {
         const pillPadX = Math.max(6, Math.round(fontPx * 0.2));
         const pillPadY = Math.max(3, Math.round(fontPx * 0.12));
         const pillW = w.widthPx + pillPadX * 2;
         const pillH = fontPx * 1.18 + pillPadY;
-        ctx.fillStyle = highlightColor;
+
+        ctx.save();
+        if (glowSpec.enabled) {
+          ctx.shadowColor = glowSpec.color;
+          ctx.shadowBlur = glowSpec.blurPx;
+          ctx.shadowOffsetX = 0;
+          ctx.shadowOffsetY = 0;
+        }
+        if (pillSpec.useGradient) {
+          const g = ctx.createLinearGradient(-pillW / 2, -pillH / 2, pillW / 2, pillH / 2);
+          g.addColorStop(0, pillSpec.primaryColor);
+          g.addColorStop(1, pillSpec.secondaryColor);
+          ctx.fillStyle = g;
+        } else {
+          ctx.fillStyle = pillSpec.primaryColor;
+        }
         ctx.beginPath();
-        ctx.roundRect(-pillW / 2, -pillH / 2, pillW, pillH, Math.max(4, Math.round(fontPx * 0.18)));
+        ctx.roundRect(
+          -pillW / 2,
+          -pillH / 2,
+          pillW,
+          pillH,
+          Math.max(2, pillSpec.radiusPx)
+        );
         ctx.fill();
+        ctx.restore();
       }
 
-      if (text.shadow && !(karaokeMode === 'pill' && w.isActive)) {
+      if (glowSpec.enabled && !(karaokeMode === 'pill' && w.isActive)) {
+        ctx.shadowColor = glowSpec.color;
+        ctx.shadowBlur = glowSpec.blurPx;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+      } else if (text.shadow && !(karaokeMode === 'pill' && w.isActive)) {
         ctx.shadowColor = 'rgba(0,0,0,0.68)';
         ctx.shadowBlur = Math.max(3, Math.round(12 * scaleFactor));
+        ctx.shadowOffsetX = 0;
         ctx.shadowOffsetY = Math.max(1, Math.round(3 * scaleFactor));
-      }
-
-      let wordFill = text.fill;
-      if (karaokeMode === 'pill' && w.isActive) {
-        wordFill = highlightTextColor;
-      } else if (karaokeMode === 'highlight' && w.isActive) {
-        wordFill = highlightColor;
-      } else if (karaokeMode === 'fill' && (w.isActive || w.isSpoken)) {
-        wordFill = highlightColor;
       }
 
       if (scaledStroke > 0 && !(karaokeMode === 'pill' && w.isActive)) {
@@ -674,13 +872,26 @@ export function renderKineticTextToCanvas(
         ctx.strokeText(drawText, 0, 0);
       }
 
-      ctx.fillStyle = wordFill;
+      const fillSpec = resolveWordFillSpec(text, w);
+      if (fillSpec.isGradient) {
+        const gVec = computeLinearGradientVector(
+          Math.max(12, w.widthPx),
+          fontPx,
+          fillSpec.angleDeg
+        );
+        const grad = ctx.createLinearGradient(gVec.x0, gVec.y0, gVec.x1, gVec.y1);
+        grad.addColorStop(0, fillSpec.startColor);
+        grad.addColorStop(1, fillSpec.endColor);
+        ctx.fillStyle = grad;
+      } else {
+        ctx.fillStyle = fillSpec.startColor;
+      }
       ctx.fillText(drawText, 0, 0);
 
       // Active Karaoke Underline Bar
       if (karaokeMode === 'underline' && w.isActive) {
-        ctx.shadowColor = 'transparent';
-        ctx.shadowBlur = 0;
+        ctx.shadowColor = glowSpec.enabled ? glowSpec.color : 'transparent';
+        ctx.shadowBlur = glowSpec.enabled ? Math.round(glowSpec.blurPx * 0.7) : 0;
         ctx.fillStyle = highlightColor;
         const barH = Math.max(2, Math.round(fontPx * 0.09));
         ctx.beginPath();

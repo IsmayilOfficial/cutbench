@@ -125,8 +125,12 @@ import {
 } from './transformGizmo';
 import {
   applyKineticPresetToText,
+  computeLinearGradientVector,
   evaluateKineticText,
   KINETIC_TEXT_PRESETS,
+  resolvePillBackdropSpec,
+  resolveWordFillSpec,
+  resolveWordGlowSpec,
   resolveWordTimings,
 } from './kineticText';
 
@@ -1850,6 +1854,74 @@ test('kineticText presets, word timing resolution, entrance/exit envelopes, kara
     assert.ok((cc.text?.wordTimings?.length ?? 0) > 0);
     assert.ok(!/\b(um|uh)\b/i.test(cc.text?.content ?? ''));
   }
+
+  // 5. Custom active-word pill backdrop, linear gradient fills, and outline glow resolvers
+  const styledCaption = {
+    ...explicitText,
+    karaokeMode: 'pill' as const,
+    fill: '#ffffff',
+    highlightColor: '#3b82f6',
+    highlightTextColor: '#fafafa',
+    pillBgColor: '#ec4899',
+    pillBgGradientColor: '#8b5cf6',
+    pillGradientEnabled: true,
+    pillRadiusPx: 14,
+    gradientEnabled: true,
+    gradientColor: '#fde047',
+    gradientAngleDeg: 0,
+    glowEnabled: true,
+    glowColor: '#38bdf8',
+    glowBlurPx: 20,
+    glowActiveOnly: true,
+  };
+
+  const pillSpec = resolvePillBackdropSpec(styledCaption, 0.5);
+  assert.equal(pillSpec.primaryColor, '#ec4899');
+  assert.equal(pillSpec.secondaryColor, '#8b5cf6');
+  assert.equal(pillSpec.useGradient, true);
+  assert.equal(pillSpec.radiusPx, 7);
+
+  // Active pill word keeps sharp custom pillTextColor; inactive words receive gradient fill
+  const activePillFill = resolveWordFillSpec(styledCaption, { isActive: true, isSpoken: false });
+  assert.equal(activePillFill.isGradient, false);
+  assert.equal(activePillFill.startColor, '#fafafa');
+
+  const inactiveWordFill = resolveWordFillSpec(styledCaption, { isActive: false, isSpoken: false });
+  assert.equal(inactiveWordFill.isGradient, true);
+  assert.equal(inactiveWordFill.startColor, '#ffffff');
+  assert.equal(inactiveWordFill.endColor, '#fde047');
+
+  // Highlight/fill modes apply gradient from highlightColor -> gradientColor on active/spoken words
+  const highlightModeCaption = { ...styledCaption, karaokeMode: 'highlight' as const };
+  const activeHighlightFill = resolveWordFillSpec(highlightModeCaption, {
+    isActive: true,
+    isSpoken: false,
+  });
+  assert.equal(activeHighlightFill.isGradient, true);
+  assert.equal(activeHighlightFill.startColor, '#3b82f6');
+  assert.equal(activeHighlightFill.endColor, '#fde047');
+
+  // Horizontal 0-deg gradient spans (-width/2, 0) to (+width/2, 0)
+  const horizVec = computeLinearGradientVector(200, 60, 0);
+  assert.ok(horizVec.x0 < 0 && horizVec.x1 > 0);
+  assert.ok(Math.abs(horizVec.y0) < 1e-6 && Math.abs(horizVec.y1) < 1e-6);
+
+  // Outline glow activates only for active word when glowActiveOnly is true
+  const activeGlow = resolveWordGlowSpec(styledCaption, { isActive: true }, 1);
+  const inactiveGlow = resolveWordGlowSpec(styledCaption, { isActive: false }, 1);
+  assert.equal(activeGlow.enabled, true);
+  assert.equal(activeGlow.color, '#38bdf8');
+  assert.equal(activeGlow.blurPx, 20);
+  assert.equal(inactiveGlow.enabled, false);
+
+  // Disabling glowActiveOnly lights up all words
+  const allWordsGlow = resolveWordGlowSpec(
+    { ...styledCaption, glowActiveOnly: false },
+    { isActive: false },
+    0.5
+  );
+  assert.equal(allWordsGlow.enabled, true);
+  assert.equal(allWordsGlow.blurPx, 10);
 });
 
 

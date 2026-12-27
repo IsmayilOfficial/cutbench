@@ -6,6 +6,7 @@ import {
   FilePlus2,
   Keyboard,
   Loader2,
+  PanelRight,
   Redo2,
   SlidersHorizontal,
   Sparkles,
@@ -54,6 +55,8 @@ interface TopBarProps {
   onCancelProxyJob: (jobId: string) => void;
   onRetryProxyJob: (mediaId: string) => void;
   onClearFinishedProxyJobs: () => void;
+  showInspector?: boolean;
+  onToggleInspector?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -86,6 +89,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   onCancelProxyJob,
   onRetryProxyJob,
   onClearFinishedProxyJobs,
+  showInspector = true,
+  onToggleInspector,
 }) => {
   const [proxyPopoverOpen, setProxyPopoverOpen] = React.useState(false);
   const activeProxyJob = proxyJobs.find((j) => j.status === 'generating');
@@ -282,6 +287,24 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <Keyboard className="w-3.5 h-3.5" />
         </button>
+
+        {onToggleInspector && (
+          <button
+            type="button"
+            data-testid="toggle-inspector-btn"
+            aria-label="Toggle inspector panel"
+            aria-pressed={showInspector}
+            title={showInspector ? 'Hide Inspector Panel' : 'Show Inspector Panel'}
+            onClick={onToggleInspector}
+            className={`p-1.5 rounded-md border transition-colors ${
+              showInspector
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+                : 'border-transparent text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100'
+            }`}
+          >
+            <PanelRight className="w-3.5 h-3.5" />
+          </button>
+        )}
 
         <div className="relative">
           <button

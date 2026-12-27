@@ -172,8 +172,28 @@ export default function App() {
   const [isMaskEditing, setIsMaskEditing] = React.useState(false);
   const [stageCompareEnabled, setStageCompareEnabled] = React.useState(false);
   const [showAudioMixer, setShowAudioMixer] = React.useState(false);
+  const [shouldRenderMixer, setShouldRenderMixer] = React.useState(false);
+  const [isMixerDrawerOpen, setIsMixerDrawerOpen] = React.useState(false);
+  const [showInspector, setShowInspector] = React.useState(true);
   const [inspectorWidthPx, setInspectorWidthPx] = React.useState(320);
   const [mixerHeightPx, setMixerHeightPx] = React.useState(240);
+
+  React.useEffect(() => {
+    if (showAudioMixer) {
+      setShouldRenderMixer(true);
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => setIsMixerDrawerOpen(true));
+      });
+      return () => {
+        cancelAnimationFrame(raf1);
+        cancelAnimationFrame(raf2);
+      };
+    }
+    setIsMixerDrawerOpen(false);
+    const timer = window.setTimeout(() => setShouldRenderMixer(false), 230);
+    return () => window.clearTimeout(timer);
+  }, [showAudioMixer]);
   const [previewFrameTick, setPreviewFrameTick] = React.useState(0);
   const [requestedInspectorTab, setRequestedInspectorTab] = React.useState<{
     tab: InspectorTab;
@@ -1241,6 +1261,8 @@ export default function App() {
             prev.filter((j) => j.status === 'queued' || j.status === 'generating')
           )
         }
+        showInspector={showInspector}
+        onToggleInspector={() => setShowInspector((v) => !v)}
       />
 
       {/* Crash Recovery Banner or Brief Action Notice */}
@@ -1801,6 +1823,8 @@ export default function App() {
           onOpenAudioMixer={() => setShowAudioMixer(true)}
           widthPx={inspectorWidthPx}
           onResizeWidth={setInspectorWidthPx}
+          isOpen={showInspector}
+          onClose={() => setShowInspector(false)}
           requestedTab={requestedInspectorTab}
           onUpdateClip={(clipId, updater) =>
             commitProject((p) => ({
@@ -1846,13 +1870,14 @@ export default function App() {
       </div>
 
       {/* Optional Docked Multi-Track Audio Mixer Console */}
-      {showAudioMixer && (
+      {shouldRenderMixer && (
         <AudioMixerPanel
           project={project}
           playheadMs={playheadMs}
           isPlaying={isPlaying}
           audioEngine={audioEngineRef.current}
           variant="console"
+          isOpen={isMixerDrawerOpen}
           heightPx={mixerHeightPx}
           onResizeHeight={setMixerHeightPx}
           masterVolumeDb={project.settings.masterVolumeDb ?? 0}
@@ -2457,6 +2482,7 @@ export default function App() {
         }}
         onEditClipSpeedRamp={(clipId) => {
           setSelectedClipIds([clipId]);
+          setShowInspector(true);
           setRequestedInspectorTab((prev) => ({
             tab: 'basic',
             nonce: (prev?.nonce ?? 0) + 1,
@@ -2464,6 +2490,7 @@ export default function App() {
         }}
         onEditClipText={(clipId) => {
           setSelectedClipIds([clipId]);
+          setShowInspector(true);
           setRequestedInspectorTab((prev) => ({
             tab: 'basic',
             nonce: (prev?.nonce ?? 0) + 1,

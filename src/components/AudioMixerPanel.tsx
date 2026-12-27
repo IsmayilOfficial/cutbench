@@ -25,6 +25,7 @@ interface AudioMixerPanelProps {
   onToggleAutoDucking?: () => void;
   onOpenConsole?: () => void;
   onClose?: () => void;
+  isOpen?: boolean;
 }
 
 interface MeterDisplayState {
@@ -207,6 +208,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   onToggleAutoDucking,
   onOpenConsole,
   onClose,
+  isOpen = true,
 }) => {
   const mixerTracks = React.useMemo(
     () =>
@@ -226,6 +228,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   const masterVolumeDb = masterVolumeDbProp ?? project.settings.masterVolumeDb ?? localMasterVolumeDb;
   const masterMuted = masterMutedProp ?? project.settings.masterMuted ?? localMasterMuted;
   const resizeDragRef = React.useRef<{ startY: number; startHeight: number } | null>(null);
+  const [isResizingHeight, setIsResizingHeight] = React.useState(false);
 
   React.useEffect(() => {
     if (!onResizeHeight) return;
@@ -237,7 +240,10 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
       onResizeHeight(next);
     };
     const onMouseUp = () => {
-      resizeDragRef.current = null;
+      if (resizeDragRef.current) {
+        resizeDragRef.current = null;
+        setIsResizingHeight(false);
+      }
     };
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
@@ -408,7 +414,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   if (variant === 'compact') {
     return (
       <div
-        className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2.5"
+        className="cb-panel-fade-in pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2.5"
         data-testid="inspector-audio-mixer"
       >
         <div className="flex items-center justify-between gap-2">
@@ -643,15 +649,29 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
 
   // Full Bottom-Docked Console View
   const clampedHeight = Math.max(168, Math.min(420, heightPx));
+  const mixerTransitionClasses = isResizingHeight
+    ? 'transition-none'
+    : 'transition-[height,opacity] duration-220 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none';
+
   return (
     <section
       aria-label="Multi-track audio mixer console"
+      aria-hidden={!isOpen}
       data-testid="audio-mixer-console"
-      style={{ height: `${clampedHeight}px` }}
-      className="relative shrink-0 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 flex flex-col select-none hc-surface hc-border"
+      data-open={isOpen ? 'true' : 'false'}
+      style={{
+        height: isOpen ? `${clampedHeight}px` : '0px',
+        opacity: isOpen ? 1 : 0,
+        pointerEvents: isOpen ? 'auto' : 'none',
+      }}
+      className={`relative shrink-0 bg-zinc-50 dark:bg-zinc-950 flex flex-col select-none hc-surface hc-border ${mixerTransitionClasses} ${
+        isOpen
+          ? 'border-t border-zinc-200 dark:border-zinc-800'
+          : 'border-t-0 overflow-hidden'
+      }`}
     >
       {/* Draggable Top Resize Handle */}
-      {onResizeHeight && (
+      {onResizeHeight && isOpen && (
         <div
           role="separator"
           aria-orientation="horizontal"
@@ -664,6 +684,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
               startY: e.clientY,
               startHeight: clampedHeight,
             };
+            setIsResizingHeight(true);
           }}
           onDoubleClick={() => onResizeHeight(240)}
           className="absolute -top-1 left-0 right-0 h-2 cursor-row-resize z-20 group flex items-center justify-center"
@@ -671,6 +692,17 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
           <span className="h-[2px] w-16 rounded-full bg-transparent group-hover:bg-amber-500/80 transition-colors" />
         </div>
       )}
+
+      <div
+        style={{
+          transform: isOpen ? 'translate3d(0, 0, 0)' : 'translate3d(0, 14px, 0)',
+        }}
+        className={`flex-1 min-h-0 flex flex-col overflow-hidden ${
+          isResizingHeight
+            ? 'transition-none'
+            : 'transition-transform duration-220 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none'
+        }`}
+      >
 
       {/* Console Header */}
       <div className="h-9 px-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-3 shrink-0 bg-white dark:bg-zinc-900/70 hc-border">
@@ -996,6 +1028,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
             </span>
           </div>
         </div>
+      </div>
       </div>
     </section>
   );

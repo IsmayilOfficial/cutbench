@@ -187,6 +187,17 @@ export interface ClipTextSettings {
   karaokeMode?: KaraokeHighlightMode;
   highlightColor?: string;
   highlightTextColor?: string;
+  pillBgColor?: string;
+  pillBgGradientColor?: string;
+  pillGradientEnabled?: boolean;
+  pillRadiusPx?: number;
+  gradientEnabled?: boolean;
+  gradientColor?: string;
+  gradientAngleDeg?: number;
+  glowEnabled?: boolean;
+  glowColor?: string;
+  glowBlurPx?: number;
+  glowActiveOnly?: boolean;
   letterSpacingPx?: number;
   uppercase?: boolean;
   boxRadiusPx?: number;
