@@ -24,7 +24,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { clampClipFades, sampleClipWaveformBars } from '../core/audioMix';
-import { findAdjacentMarker } from '../core/markers';
+import { findAdjacentMarker, formatYouTubeTimestamp } from '../core/markers';
 import { MarkersManagerPopover } from './MarkersManagerPopover';
 import {
   computeClampedBatchDeltaMs,
@@ -294,6 +294,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const contextMenuRef = React.useRef<HTMLDivElement>(null);
   const [showMarkersManager, setShowMarkersManager] = React.useState(false);
   const [focusedMarkerId, setFocusedMarkerId] = React.useState<string | null>(null);
+  const [hoveredMarker, setHoveredMarker] = React.useState<{
+    markerId: string;
+    anchorX: number;
+    anchorY: number;
+  } | null>(null);
   const [clipContextMenu, setClipContextMenu] = React.useState<{
     clipId: string;
     x: number;
@@ -1441,7 +1446,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         </div>
 
         {/* Right Scrollable Ruler & Lanes */}
-        <div ref={scrollRef} className="flex-1 overflow-auto relative bg-zinc-950/95">
+        <div
+          ref={scrollRef}
+          onScroll={() => {
+            if (hoveredMarker) setHoveredMarker(null);
+          }}
+          className="flex-1 overflow-auto relative bg-zinc-950/95"
+        >
           <div style={{ width: `${timelineWidthPx}px` }} className="relative min-h-full">
             {/* Timecode Ruler + Markers */}
             <div
@@ -1531,14 +1542,32 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               {project.markers.map((mk) => {
                 const isChapter = mk.kind === 'chapter';
                 const isBeat = mk.kind === 'beat';
+                const showTooltip = (el: HTMLElement) => {
+                  if (dragStateRef.current) return;
+                  const rect = el.getBoundingClientRect();
+                  setHoveredMarker({
+                    markerId: mk.id,
+                    anchorX: rect.left + rect.width / 2,
+                    anchorY: rect.top,
+                  });
+                };
                 return (
                   <React.Fragment key={mk.id}>
                     <button
                       type="button"
                       data-testid={`ruler-marker-${mk.id}`}
-                      title={`${isChapter ? '[Chapter] ' : isBeat ? '[Beat] ' : ''}${mk.label} (${formatTimecode(mk.timeMs, project.settings.fps)}) — drag to move, double-click to edit`}
+                      aria-label={`${isChapter ? 'Chapter' : isBeat ? 'Beat' : 'Marker'}: ${mk.label} at ${formatTimecode(mk.timeMs, project.settings.fps)}`}
+                      onMouseEnter={(e) => showTooltip(e.currentTarget)}
+                      onMouseLeave={() =>
+                        setHoveredMarker((curr) => (curr?.markerId === mk.id ? null : curr))
+                      }
+                      onFocus={(e) => showTooltip(e.currentTarget)}
+                      onBlur={() =>
+                        setHoveredMarker((curr) => (curr?.markerId === mk.id ? null : curr))
+                      }
                       onMouseDown={(e) => {
                         e.stopPropagation();
+                        setHoveredMarker(null);
                         dragStateRef.current = {
                           kind: 'marker',
                           markerId: mk.id,
@@ -1549,6 +1578,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       }}
                       onDoubleClick={(e) => {
                         e.stopPropagation();
+                        setHoveredMarker(null);
                         setFocusedMarkerId(mk.id);
                         setShowMarkersManager(true);
                       }}
@@ -2939,6 +2969,61 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         }
         onNotify={onNotify}
       />
+
+      {/* Rich Hover Tooltip Preview over Ruler Markers */}
+      {hoveredMarker && (() => {
+        const mk = project.markers.find((m) => m.id === hoveredMarker.markerId);
+        if (!mk) return null;
+        const clampedX =
+          typeof window !== 'undefined'
+            ? Math.max(116, Math.min(window.innerWidth - 116, hoveredMarker.anchorX))
+            : hoveredMarker.anchorX;
+        const isChapter = mk.kind === 'chapter';
+        const isBeat = mk.kind === 'beat';
+        const tc = formatTimecode(mk.timeMs, project.settings.fps);
+        const ytTs = formatYouTubeTimestamp(mk.timeMs);
+
+        return (
+          <div
+            role="tooltip"
+            data-testid="ruler-marker-tooltip"
+            style={{
+              left: `${clampedX}px`,
+              top: `${hoveredMarker.anchorY - 10}px`,
+            }}
+            className="fixed -translate-x-1/2 -translate-y-full z-50 w-56 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm text-zinc-900 dark:text-zinc-100 shadow-2xl pointer-events-none hc-surface hc-border overflow-hidden"
+          >
+            <div style={{ backgroundColor: mk.color }} className="h-0.5 w-full" />
+            <div className="px-2.5 py-2 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 text-[9px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                  {isChapter ? (
+                    <Flag className="w-2.5 h-2.5" style={{ color: mk.color }} />
+                  ) : (
+                    <span
+                      className="w-2 h-2 rotate-45 rounded-[1px] inline-block"
+                      style={{ backgroundColor: mk.color }}
+                    />
+                  )}
+                  <span>{isChapter ? 'Chapter' : isBeat ? 'Beat' : 'Marker'}</span>
+                </span>
+                <span className="text-[10px] font-mono-tabular text-amber-600 dark:text-amber-400 font-semibold">
+                  {tc}
+                </span>
+              </div>
+
+              <p className="text-xs font-semibold leading-snug break-words text-zinc-900 dark:text-zinc-50">
+                {mk.label}
+              </p>
+
+              <div className="pt-1 border-t border-zinc-200/80 dark:border-zinc-800/80 flex items-center justify-between text-[9px] text-zinc-500 dark:text-zinc-400">
+                <span className="font-mono-tabular">YT {ytTs}</span>
+                <span>Drag · Double-click to edit</span>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </section>
   );
 };
