@@ -586,29 +586,55 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
       )}
 
-      {/* Inspector Tabs with Sliding Underline Indicator */}
-      <div className="relative flex border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shrink-0">
-        {visibleTabs.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            data-testid={`inspector-tab-${t.id}`}
-            onClick={() => {
-              switchToTab(t.id);
-              if (t.id === 'mask') {
-                onToggleMaskEditing(true);
-              }
-            }}
-            className={`flex-1 py-2 px-1 text-[10.5px] font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === t.id
-                ? 'text-amber-600 dark:text-amber-400'
-                : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
-            }`}
-          >
-            {t.icon}
-            <span>{t.label}</span>
-          </button>
-        ))}
+      {/* Inspector Tabs with Spring Active Pill & Sliding Underline Indicator */}
+      <div
+        role="tablist"
+        aria-label="Inspector property tabs"
+        className="relative flex border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shrink-0"
+      >
+        <div
+          aria-hidden="true"
+          data-testid="inspector-tab-active-pill"
+          style={{
+            width: `${100 / Math.max(1, visibleTabs.length)}%`,
+            transform: `translate3d(${activeTabIndex * 100}%, 0, 0)`,
+          }}
+          className="pointer-events-none absolute inset-y-1 left-0 px-0.5 transition-transform duration-[280ms] ease-[cubic-bezier(0.34,1.56,0.64,1)] motion-reduce:transition-none"
+        >
+          <div className="w-full h-full rounded bg-amber-500/10 dark:bg-amber-400/10" />
+        </div>
+        {visibleTabs.map((t) => {
+          const isTabActive = activeTab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={isTabActive}
+              data-testid={`inspector-tab-${t.id}`}
+              onClick={() => {
+                switchToTab(t.id);
+                if (t.id === 'mask') {
+                  onToggleMaskEditing(true);
+                }
+              }}
+              className={`relative z-10 flex-1 py-2 px-1 text-[10.5px] font-medium flex items-center justify-center gap-1 transition-all duration-150 active:scale-95 whitespace-nowrap shrink-0 motion-reduce:transition-none motion-reduce:active:scale-100 ${
+                isTabActive
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+              }`}
+            >
+              <span
+                className={`inline-flex transition-transform duration-200 ease-[cubic-bezier(0.34,1.56,0.64,1)] motion-reduce:transition-none ${
+                  isTabActive ? 'scale-110 -translate-y-[0.5px]' : 'scale-100'
+                }`}
+              >
+                {t.icon}
+              </span>
+              <span>{t.label}</span>
+            </button>
+          );
+        })}
         <div
           aria-hidden="true"
           data-testid="inspector-tab-indicator"
@@ -616,17 +642,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             width: `${100 / Math.max(1, visibleTabs.length)}%`,
             transform: `translate3d(${activeTabIndex * 100}%, 0, 0)`,
           }}
-          className="pointer-events-none absolute bottom-0 left-0 h-[2px] bg-amber-500 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none"
+          className="pointer-events-none absolute bottom-0 left-0 h-[2px] bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.45)] transition-transform duration-[280ms] ease-[cubic-bezier(0.34,1.56,0.64,1)] motion-reduce:transition-none"
         />
       </div>
 
-      {/* Inspector Body with Directional Slide + Fade Tab Transitions */}
+      {/* Inspector Body with Directional Spring + Fade Tab Transitions */}
       <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 text-xs">
         <div
           key={activeTab}
+          role="tabpanel"
+          aria-label={`${activeTab} properties`}
           data-testid={`inspector-tab-body-${activeTab}`}
           data-transition-dir={tabSlideDir}
-          className={`space-y-4 ${
+          className={`space-y-4 cb-tab-stagger ${
             tabSlideDir === 'backward' ? 'cb-tab-enter-backward' : 'cb-tab-enter-forward'
           }`}
         >
@@ -1963,7 +1991,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {activeTab === 'color' && (
-          <div className="space-y-3">
+          <div className="space-y-3 cb-tab-stagger">
             <VectorscopeInspector
               previewCanvasRef={previewCanvasRef}
               previewFrameTick={previewFrameTick}
@@ -2092,7 +2120,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           };
 
           return (
-            <div className="space-y-3" data-testid="inspector-mask-panel">
+            <div className="space-y-3 cb-tab-stagger" data-testid="inspector-mask-panel">
               <div className="flex items-center justify-between">
                 <h3 className="font-semibold text-zinc-800 dark:text-zinc-200">
                   Path Mask
@@ -2395,7 +2423,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         })()}
 
         {activeTab === 'keying' && (
-          <div className="space-y-3" data-testid="inspector-keying-panel">
+          <div className="space-y-3 cb-tab-stagger" data-testid="inspector-keying-panel">
             <div className="flex items-center justify-between">
               <h3 className="font-semibold">Chroma Key &amp; AI Cutout</h3>
               {selectedClip.keying.mode === 'chroma' && (
@@ -2712,7 +2740,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {activeTab === 'audio' && (
-          <div className="space-y-3">
+          <div className="space-y-3 cb-tab-stagger">
             <h3 className="font-semibold">Audio & Loudness</h3>
             <label className="block space-y-1">
               <div className="flex justify-between">

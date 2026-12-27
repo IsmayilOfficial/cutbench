@@ -59,24 +59,55 @@ html.high-contrast .hc-surface {
 
 /* Studio panel & tab transitions */
 @keyframes cbTabSlideForward {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(10px, 0, 0);
+    transform: translate3d(16px, 2px, 0) scale(0.985);
   }
-  to {
+  58% {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: translate3d(-2.5px, 0, 0) scale(1.004);
+  }
+  82% {
+    opacity: 1;
+    transform: translate3d(0.75px, 0, 0) scale(0.999);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes cbTabSlideBackward {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(-10px, 0, 0);
+    transform: translate3d(-16px, 2px, 0) scale(0.985);
   }
-  to {
+  58% {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: translate3d(2.5px, 0, 0) scale(1.004);
+  }
+  82% {
+    opacity: 1;
+    transform: translate3d(-0.75px, 0, 0) scale(0.999);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes cbSectionSpringFade {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.99);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -1px, 0) scale(1.002);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
@@ -92,11 +123,31 @@ html.high-contrast .hc-surface {
 }
 
 .cb-tab-enter-forward {
-  animation: cbTabSlideForward 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  transform-origin: top center;
+  will-change: transform, opacity;
+  animation: cbTabSlideForward 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .cb-tab-enter-backward {
-  animation: cbTabSlideBackward 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  transform-origin: top center;
+  will-change: transform, opacity;
+  animation: cbTabSlideBackward 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.cb-tab-stagger > * {
+  animation: cbSectionSpringFade 250ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.cb-tab-stagger > *:nth-child(2) {
+  animation-delay: 28ms;
+}
+
+.cb-tab-stagger > *:nth-child(3) {
+  animation-delay: 56ms;
+}
+
+.cb-tab-stagger > *:nth-child(n+4) {
+  animation-delay: 80ms;
 }
 
 .cb-panel-fade-in {
@@ -106,8 +157,8 @@ html.high-contrast .hc-surface {
 @media (prefers-reduced-motion: reduce) {
   .cb-tab-enter-forward,
   .cb-tab-enter-backward,
+  .cb-tab-stagger > *,
   .cb-panel-fade-in {
     animation: none !important;
   }
 }
-
