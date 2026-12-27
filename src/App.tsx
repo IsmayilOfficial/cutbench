@@ -156,10 +156,17 @@ export default function App() {
   const [voLevel, setVoLevel] = React.useState(0);
   const [isTranscribingWhisper, setIsTranscribingWhisper] = React.useState(false);
   const [isMaskEditing, setIsMaskEditing] = React.useState(false);
+  const [stageCompareEnabled, setStageCompareEnabled] = React.useState(false);
+  const [previewFrameTick, setPreviewFrameTick] = React.useState(0);
 
   const dragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const maskDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const transformDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
+  const previewCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const rawThumbCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const handlePreviewFrameRendered = React.useCallback(() => {
+    setPreviewFrameTick((t) => t + 1);
+  }, []);
 
   const mediaCacheRef = React.useRef(createMediaCache());
   const audioEngineRef = React.useRef<CutbenchAudioEngine | null>(null);
@@ -1535,6 +1542,11 @@ export default function App() {
               },
             }))
           }
+          stageCompareEnabled={stageCompareEnabled}
+          onToggleStageCompare={() => setStageCompareEnabled((v) => !v)}
+          externalPreviewCanvasRef={previewCanvasRef}
+          externalRawCanvasRef={rawThumbCanvasRef}
+          onPreviewFrameRendered={handlePreviewFrameRendered}
         />
 
         <InspectorPanel
@@ -1547,6 +1559,11 @@ export default function App() {
           onToggleMaskEditing={setIsMaskEditing}
           onJumpToTime={handleSeek}
           onShowNotice={showNotice}
+          previewCanvasRef={previewCanvasRef}
+          rawThumbCanvasRef={rawThumbCanvasRef}
+          previewFrameTick={previewFrameTick}
+          stageCompareEnabled={stageCompareEnabled}
+          onToggleStageCompare={() => setStageCompareEnabled((v) => !v)}
           onUpdateClip={(clipId, updater) =>
             commitProject((p) => ({
               ...p,

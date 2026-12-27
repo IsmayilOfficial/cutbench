@@ -113,8 +113,14 @@ export function createDefaultColor(): ClipColorGrade {
     tint: 0,
     highlights: 0,
     shadows: 0,
+    lift: { r: 0, g: 0, b: 0, luma: 0 },
+    gamma: { r: 0, g: 0, b: 0, luma: 0 },
+    gain: { r: 0, g: 0, b: 0, luma: 0 },
     lutId: null,
     lutIntensity: 0.85,
+    customLutName: null,
+    customLutTint: null,
+    customLutTable: null,
   };
 }
 

@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Activity,
+  Columns2,
   Maximize2,
   Minimize2,
   Move,
@@ -91,6 +92,11 @@ interface PreviewStageProps {
   onSeek: (ms: number) => void;
   onChangeSafeZone: (preset: SafeZonePreset) => void;
   onToggleProxyMode: () => void;
+  stageCompareEnabled?: boolean;
+  onToggleStageCompare?: () => void;
+  externalPreviewCanvasRef?: React.MutableRefObject<HTMLCanvasElement | null>;
+  externalRawCanvasRef?: React.MutableRefObject<HTMLCanvasElement | null>;
+  onPreviewFrameRendered?: () => void;
 }
 
 export const PreviewStage: React.FC<PreviewStageProps> = ({
@@ -119,16 +125,26 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   onSeek,
   onChangeSafeZone,
   onToggleProxyMode,
+  stageCompareEnabled = false,
+  onToggleStageCompare,
+  externalPreviewCanvasRef,
+  externalRawCanvasRef,
+  onPreviewFrameRendered,
 }) => {
   const stageRef = React.useRef<HTMLDivElement>(null);
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
+  const rawOverlayCanvasRef = React.useRef<HTMLCanvasElement>(null);
+  const rawThumbCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const scopeCanvasRef = React.useRef<HTMLCanvasElement>(null);
   const workerRef = React.useRef<Worker | null>(null);
   const uploadedBitmapsRef = React.useRef<Map<string, string>>(new Map());
   const revisionRef = React.useRef(0);
+  const lastFrameNotifyRef = React.useRef(0);
+  const stageSplitDragRef = React.useRef(false);
 
   const [showScopes, setShowScopes] = React.useState(false);
   const [scopeMode, setScopeMode] = React.useState<ScopeViewMode>('all');
+  const [stageSplitPct, setStageSplitPct] = React.useState(50);
   const [isFullscreen, setIsFullscreen] = React.useState(false);
   const [showTransformGizmo, setShowTransformGizmo] = React.useState(true);
   const [gizmoHud, setGizmoHud] = React.useState<{
@@ -136,6 +152,30 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     text: string;
     guides: ActiveSnapGuide[];
   } | null>(null);
+
+  // Expose live canvas refs to Inspector color tools
+  React.useEffect(() => {
+    if (externalPreviewCanvasRef) {
+      externalPreviewCanvasRef.current = canvasRef.current;
+    }
+    if (!rawThumbCanvasRef.current && typeof document !== 'undefined') {
+      rawThumbCanvasRef.current = document.createElement('canvas');
+    }
+    if (externalRawCanvasRef) {
+      externalRawCanvasRef.current = rawThumbCanvasRef.current;
+    }
+  }, [externalPreviewCanvasRef, externalRawCanvasRef]);
+
+  const notifyFrameRendered = React.useCallback(
+    (force = false) => {
+      if (!onPreviewFrameRendered) return;
+      const now = performance.now();
+      if (!force && isPlaying && now - lastFrameNotifyRef.current < 100) return;
+      lastFrameNotifyRef.current = now;
+      onPreviewFrameRendered();
+    },
+    [onPreviewFrameRendered, isPlaying]
+  );
   const [inlineTextEdit, setInlineTextEdit] = React.useState<{
     clipId: string;
     origContent: string;
@@ -208,6 +248,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
 
   const scopeConfigRef = React.useRef({ showScopes, scopeMode });
   scopeConfigRef.current = { showScopes, scopeMode };
+  const notifyFrameRenderedRef = React.useRef(notifyFrameRendered);
+  notifyFrameRenderedRef.current = notifyFrameRendered;
 
   const proxyScale = project.settings.proxyMode === 'always' ? 0.5 : 1;
 
@@ -315,6 +357,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         const data = computeScopesFromCanvas(canvas);
         if (data) drawScopeCanvas(scopeCanvasRef.current, data, cfg.scopeMode);
       }
+      notifyFrameRenderedRef.current(false);
     };
 
     return () => {
@@ -417,6 +460,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
           const data = computeScopesFromCanvas(canvas);
           if (data) drawScopeCanvas(scopeCanvasRef.current, data, scopeMode);
         }
+        notifyFrameRenderedRef.current(false);
       }
 
       if (pendingUploads.length > 0) {
@@ -455,7 +499,59 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         drawScopeCanvas(scopeCanvasRef.current, data, scopeMode);
       }
     }
+    notifyFrameRenderedRef.current(false);
   }, [project, playheadMs, safeZone, mediaCache, mediaTick, workspaceMode, showScopes, scopeMode, proxyScale]);
+
+  // Keep raw ungraded snapshot updated for live LUT grid previews & main-stage Before/After wipe
+  React.useEffect(() => {
+    const thumb = rawThumbCanvasRef.current ?? document.createElement('canvas');
+    rawThumbCanvasRef.current = thumb;
+    if (externalRawCanvasRef) externalRawCanvasRef.current = thumb;
+
+    const aspect = project.settings.width / Math.max(1, project.settings.height);
+    const thumbW = aspect >= 1 ? 240 : Math.round(240 * aspect);
+    const thumbH = aspect >= 1 ? Math.round(240 / aspect) : 240;
+    if (thumb.width !== thumbW || thumb.height !== thumbH) {
+      thumb.width = thumbW;
+      thumb.height = thumbH;
+    }
+    const tCtx = thumb.getContext('2d');
+    if (tCtx) {
+      renderProjectFrame(tCtx, project, playheadMs, mediaCache, {
+        safeZone: 'none',
+        proxyScale: 0.5,
+        bypassColorGrade: true,
+      });
+    }
+
+    if (stageCompareEnabled && rawOverlayCanvasRef.current) {
+      const overlay = rawOverlayCanvasRef.current;
+      const maxDim = project.settings.proxyMode === 'always' ? 640 : 1280;
+      const rw = aspect >= 1 ? maxDim : Math.round(maxDim * aspect);
+      const rh = aspect >= 1 ? Math.round(maxDim / aspect) : maxDim;
+      if (overlay.width !== rw || overlay.height !== rh) {
+        overlay.width = rw;
+        overlay.height = rh;
+      }
+      const oCtx = overlay.getContext('2d');
+      if (oCtx) {
+        renderProjectFrame(oCtx, project, playheadMs, mediaCache, {
+          safeZone: 'none',
+          proxyScale,
+          bypassColorGrade: true,
+        });
+      }
+    }
+    notifyFrameRenderedRef.current(false);
+  }, [
+    project,
+    playheadMs,
+    mediaCache,
+    mediaTick,
+    stageCompareEnabled,
+    proxyScale,
+    externalRawCanvasRef,
+  ]);
 
   const handleToggleFullscreen = () => {
     if (!stageRef.current) return;
@@ -542,6 +638,24 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
             Proxy: {project.settings.proxyMode === 'always' ? 'On' : 'Auto'}
           </button>
 
+          {onToggleStageCompare && (
+            <button
+              type="button"
+              data-testid="toggle-stage-compare-btn"
+              onClick={onToggleStageCompare}
+              aria-pressed={stageCompareEnabled}
+              title="Toggle Before / After color grade wipe on preview canvas"
+              className={`h-6 px-2 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
+                stageCompareEnabled
+                  ? 'border-amber-500 text-amber-500 bg-amber-500/10'
+                  : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+              }`}
+            >
+              <Columns2 className="w-3 h-3" />
+              <span>Compare</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowScopes((s) => !s)}
@@ -575,8 +689,68 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
             className="w-full h-full object-contain block"
           />
 
+          {/* Main Stage Before / After Split Wipe Overlay */}
+          {stageCompareEnabled && (
+            <div
+              data-testid="stage-compare-overlay"
+              className="absolute inset-0 select-none touch-none cursor-ew-resize"
+              onPointerDown={(e) => {
+                stageSplitDragRef.current = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                const rect = e.currentTarget.getBoundingClientRect();
+                if (rect.width > 0) {
+                  setStageSplitPct(
+                    Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100))
+                  );
+                }
+              }}
+              onPointerMove={(e) => {
+                if (!stageSplitDragRef.current) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                if (rect.width > 0) {
+                  setStageSplitPct(
+                    Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100))
+                  );
+                }
+              }}
+              onPointerUp={(e) => {
+                if (stageSplitDragRef.current) {
+                  stageSplitDragRef.current = false;
+                  try {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }}
+              onPointerCancel={() => {
+                stageSplitDragRef.current = false;
+              }}
+            >
+              <canvas
+                ref={rawOverlayCanvasRef}
+                className="w-full h-full object-contain block pointer-events-none"
+                style={{ clipPath: `inset(0 ${100 - stageSplitPct}% 0 0)` }}
+              />
+              <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-black/75 border border-white/10 text-[10px] font-mono-tabular text-zinc-200 pointer-events-none">
+                Before (Raw)
+              </span>
+              <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded bg-black/75 border border-amber-500/40 text-[10px] font-mono-tabular text-amber-400 pointer-events-none">
+                After (Graded)
+              </span>
+              <div
+                className="absolute top-0 bottom-0 w-0.5 bg-amber-400 shadow pointer-events-none"
+                style={{ left: `${stageSplitPct}%` }}
+              >
+                <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-6 h-6 rounded-sm bg-amber-500 border border-zinc-950 flex items-center justify-center text-[11px] font-bold text-zinc-950 shadow-md">
+                  ↔
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Interactive On-Canvas Transform & Text Gizmo Overlay */}
-          {!isPlaying && !isMaskEditing && showTransformGizmo && (
+          {!isPlaying && !isMaskEditing && !stageCompareEnabled && showTransformGizmo && (
             <svg
               ref={gizmoOverlayRef}
               data-testid="transform-gizmo-overlay"

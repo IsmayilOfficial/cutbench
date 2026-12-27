@@ -11,6 +11,14 @@ export interface ScopeFrameData {
   paradeB: Uint8Array;      // 48 cols x 64 bins
   vectorPoints: Uint8Array; // Packed [cbNormByte, crNormByte, r, g, b] x N
   vectorCount: number;
+  avgLumaPct: number;       // 0..100 measured mean luma
+  peakSatPct: number;       // 0..100 measured 95th-percentile chroma saturation
+  skinToneRatioPct: number; // 0..100 % of chromatic pixels within +/-14° of 123° skin line
+}
+
+export interface VectorscopeOptions {
+  showSkinLine?: boolean;
+  zoom?: number; // 1 = standard, 2 = 2x zoomed center
 }
 
 /**
@@ -46,6 +54,13 @@ export function computeScopesFromCanvas(sourceCanvas: HTMLCanvasElement): ScopeF
   const totalPixels = sampleW * sampleH;
   const vectorPoints = new Uint8Array(Math.ceil(totalPixels / 2) * 5);
   let vectorCount = 0;
+  let lumaSum = 0;
+  let maxSat = 0;
+  let chromaticCount = 0;
+  let skinAlignedCount = 0;
+  // Skin-tone I-line direction vector in (x=Cb, y=-Cr) unit screen space (~123° upper-left)
+  const skinUx = -0.48 / Math.hypot(-0.48, -0.84);
+  const skinUy = -0.84 / Math.hypot(-0.48, -0.84);
 
   for (let y = 0; y < sampleH; y++) {
     for (let x = 0; x < sampleW; x++) {
@@ -54,6 +69,7 @@ export function computeScopesFromCanvas(sourceCanvas: HTMLCanvasElement): ScopeF
       const g = img[idx + 1];
       const b = img[idx + 2];
       const luma = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b);
+      lumaSum += luma;
 
       histogramR[r >> 2]++;
       histogramG[g >> 2]++;
@@ -77,6 +93,16 @@ export function computeScopesFromCanvas(sourceCanvas: HTMLCanvasElement): ScopeF
         // Rec.709 Cb / Cr projection (-0.5..+0.5 mapped to 0..255)
         const cb = (-0.114572 * r - 0.385428 * g + 0.5 * b) / 255;
         const cr = (0.5 * r - 0.454153 * g - 0.045847 * b) / 255;
+        const mag = Math.hypot(cb, cr) * 2; // normalized 0..1 radius
+        if (mag > maxSat) maxSat = mag;
+        if (mag > 0.06) {
+          chromaticCount++;
+          const vx = cb / Math.hypot(cb, cr);
+          const vy = -cr / Math.hypot(cb, cr);
+          const dot = vx * skinUx + vy * skinUy;
+          // cos(14°) ≈ 0.970
+          if (dot >= 0.97) skinAlignedCount++;
+        }
         const base = vectorCount * 5;
         vectorPoints[base] = Math.max(0, Math.min(255, Math.round((cb + 0.5) * 255)));
         vectorPoints[base + 1] = Math.max(0, Math.min(255, Math.round((-cr + 0.5) * 255)));
@@ -99,6 +125,9 @@ export function computeScopesFromCanvas(sourceCanvas: HTMLCanvasElement): ScopeF
     paradeB,
     vectorPoints,
     vectorCount,
+    avgLumaPct: Math.round((lumaSum / Math.max(1, totalPixels * 255)) * 100),
+    peakSatPct: Math.min(100, Math.round(maxSat * 100)),
+    skinToneRatioPct: chromaticCount > 0 ? Math.round((skinAlignedCount / chromaticCount) * 100) : 0,
   };
 }
 
@@ -256,8 +285,12 @@ function drawVectorscopeRegion(
   rx: number,
   ry: number,
   rw: number,
-  rh: number
+  rh: number,
+  options?: VectorscopeOptions
 ): void {
+  const showSkinLine = options?.showSkinLine ?? true;
+  const zoom = Math.max(1, options?.zoom ?? 1);
+
   const img = ctx.createImageData(rw, rh);
   const buf = img.data;
   for (let i = 0; i < buf.length; i += 4) {
@@ -269,14 +302,19 @@ function drawVectorscopeRegion(
 
   const cx = rw / 2;
   const cy = rh / 2;
-  const radius = Math.min(rw, rh) * 0.43;
+  const outerRadius = Math.min(rw, rh) * 0.44;
+  const radius = outerRadius * zoom;
+  const outerR2 = outerRadius * outerRadius;
 
   for (let i = 0; i < data.vectorCount; i++) {
     const base = i * 5;
     const xNorm = (data.vectorPoints[base] / 255 - 0.5) * 2;
     const yNorm = (data.vectorPoints[base + 1] / 255 - 0.5) * 2;
-    const px = Math.round(cx + xNorm * radius);
-    const py = Math.round(cy + yNorm * radius);
+    const dx = xNorm * radius;
+    const dy = yNorm * radius;
+    if (dx * dx + dy * dy > outerR2) continue;
+    const px = Math.round(cx + dx);
+    const py = Math.round(cy + dy);
     if (px >= 0 && px < rw && py >= 0 && py < rh) {
       const off = (py * rw + px) * 4;
       buf[off] = Math.min(255, Math.max(buf[off], data.vectorPoints[base + 2]));
@@ -290,27 +328,31 @@ function drawVectorscopeRegion(
   const gcx = rx + cx;
   const gcy = ry + cy;
   ctx.save();
-  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.arc(gcx, gcy, radius, 0, Math.PI * 2);
-  ctx.stroke();
+  ctx.arc(gcx, gcy, outerRadius, 0, Math.PI * 2);
+  ctx.clip();
 
   ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.arc(gcx, gcy, radius * 0.75, 0, Math.PI * 2);
-  ctx.moveTo(gcx - radius, gcy);
-  ctx.lineTo(gcx + radius, gcy);
-  ctx.moveTo(gcx, gcy - radius);
-  ctx.lineTo(gcx, gcy + radius);
+  ctx.arc(gcx, gcy, radius * 0.5, 0, Math.PI * 2);
+  ctx.arc(gcx, gcy, radius * 0.25, 0, Math.PI * 2);
+  ctx.moveTo(gcx - outerRadius, gcy);
+  ctx.lineTo(gcx + outerRadius, gcy);
+  ctx.moveTo(gcx, gcy - outerRadius);
+  ctx.lineTo(gcx, gcy + outerRadius);
   ctx.stroke();
 
-  // Skin-tone I-line (~123 deg in Cb/Cr space -> upper-left quadrant)
-  ctx.strokeStyle = 'rgba(245, 158, 11, 0.45)';
-  ctx.beginPath();
-  ctx.moveTo(gcx, gcy);
-  ctx.lineTo(gcx - radius * 0.48, gcy - radius * 0.84);
-  ctx.stroke();
+  if (showSkinLine) {
+    // Skin-tone I-line (~123 deg in Cb/Cr space -> upper-left quadrant)
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(gcx, gcy);
+    ctx.lineTo(gcx - radius * 0.48, gcy - radius * 0.84);
+    ctx.stroke();
+  }
 
   const targets: Array<[string, number, number]> = [
     ['R', -0.23, -0.82],
@@ -321,21 +363,31 @@ function drawVectorscopeRegion(
     ['Mg', 0.58, -0.66],
   ];
   ctx.font = '9px monospace';
-  ctx.fillStyle = 'rgba(228,228,231,0.55)';
+  ctx.fillStyle = 'rgba(228,228,231,0.65)';
   for (const [label, tx, ty] of targets) {
     const px = gcx + tx * radius * 0.75;
     const py = gcy + ty * radius * 0.75;
-    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
     ctx.strokeRect(px - 3, py - 3, 6, 6);
     ctx.fillText(label, px + 5, py + 3);
   }
+  ctx.restore();
+
+  // Outer bezel ring
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(gcx, gcy, outerRadius, 0, Math.PI * 2);
+  ctx.stroke();
   ctx.restore();
 }
 
 export function drawScopeCanvas(
   target: HTMLCanvasElement,
   data: ScopeFrameData,
-  mode: ScopeViewMode
+  mode: ScopeViewMode,
+  options?: VectorscopeOptions
 ): void {
   const ctx = target.getContext('2d');
   if (!ctx) return;
@@ -359,7 +411,7 @@ export function drawScopeCanvas(
 
     const y3 = y2 + bandH + 10;
     ctx.fillText('VECTORSCOPE (REC.709)', 6, y3 - 2);
-    drawVectorscopeRegion(ctx, data, 0, y3, w, Math.max(40, h - y3));
+    drawVectorscopeRegion(ctx, data, 0, y3, w, Math.max(40, h - y3), options);
     return;
   }
 
@@ -370,6 +422,6 @@ export function drawScopeCanvas(
   } else if (mode === 'waveform') {
     drawWaveformRegion(ctx, data, 0, 0, w, h);
   } else {
-    drawVectorscopeRegion(ctx, data, 0, 0, w, h);
+    drawVectorscopeRegion(ctx, data, 0, 0, w, h, options);
   }
 }

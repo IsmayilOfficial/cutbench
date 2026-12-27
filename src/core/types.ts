@@ -82,6 +82,23 @@ export interface ClipTransform {
   mask?: ClipMask;
 }
 
+export interface ColorWheelBalance {
+  r: number;    // -1..1 chromatic offset
+  g: number;    // -1..1 chromatic offset
+  b: number;    // -1..1 chromatic offset
+  luma: number; // -1..1 luminance shift
+}
+
+export interface CubeLutTable {
+  title: string;
+  size: number;
+  originalSize?: number;
+  domainMin: [number, number, number];
+  domainMax: [number, number, number];
+  /** Flattened RGB triplets of length size^3 * 3 in .cube order (R varies fastest, B slowest). */
+  data: number[];
+}
+
 export interface ClipColorGrade {
   exposure: number;    // -100..100
   contrast: number;    // -100..100
@@ -90,10 +107,14 @@ export interface ClipColorGrade {
   tint: number;        // -100..100
   highlights: number;  // -100..100
   shadows: number;     // -100..100
+  lift?: ColorWheelBalance;
+  gamma?: ColorWheelBalance;
+  gain?: ColorWheelBalance;
   lutId: string | null;
   lutIntensity: number; // 0..1
   customLutName?: string | null;
   customLutTint?: [number, number, number] | null;
+  customLutTable?: CubeLutTable | null;
 }
 
 export interface ClipKeying {

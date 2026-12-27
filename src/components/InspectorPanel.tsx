@@ -28,6 +28,7 @@ import {
 import { computeKeyframeMotionVector } from '../core/motionBlur';
 import { makeId, parseCubeLut } from '../core/timeline';
 import { applyTransformKeyframedUpdate } from '../core/transformGizmo';
+import { ColorWheelsInspector } from './ColorWheelsInspector';
 import { LutGridInspector } from './LutGridInspector';
 import { VectorscopeInspector } from './VectorscopeInspector';
 import type {
@@ -57,6 +58,11 @@ interface InspectorPanelProps {
   onCopyAttributes: (clip: TimelineClip) => void;
   onPasteAttributes: (clipId: string) => void;
   onShowNotice?: (msg: string) => void;
+  previewCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
+  rawThumbCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
+  previewFrameTick?: number;
+  stageCompareEnabled?: boolean;
+  onToggleStageCompare?: () => void;
 }
 
 const SPEED_CURVE_PRESETS = [
@@ -103,6 +109,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onCopyAttributes,
   onPasteAttributes,
   onShowNotice,
+  previewCanvasRef,
+  rawThumbCanvasRef,
+  previewFrameTick,
+  stageCompareEnabled,
+  onToggleStageCompare,
 }) => {
   const [activeTab, setActiveTab] = React.useState<InspectorTab>('basic');
   const [kfProperty, setKfProperty] = React.useState<KeyframeProperty>('scale');
@@ -910,7 +921,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
         {activeTab === 'color' && (
           <div className="space-y-3">
-            <VectorscopeInspector />
+            <VectorscopeInspector
+              previewCanvasRef={previewCanvasRef}
+              previewFrameTick={previewFrameTick}
+            />
             <div className="flex items-center justify-between pt-1">
               <h3 className="font-semibold">Color Grading</h3>
               <button
@@ -926,10 +940,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       tint: 0,
                       highlights: 0,
                       shadows: 0,
+                      lift: { r: 0, g: 0, b: 0, luma: 0 },
+                      gamma: { r: 0, g: 0, b: 0, luma: 0 },
+                      gain: { r: 0, g: 0, b: 0, luma: 0 },
                       lutId: null,
                       lutIntensity: 0.85,
                       customLutName: null,
                       customLutTint: null,
+                      customLutTable: null,
                     },
                   }))
                 }
@@ -971,10 +989,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </label>
             ))}
 
+            <ColorWheelsInspector
+              selectedClip={selectedClip}
+              onUpdateClip={onUpdateClip}
+            />
+
             <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
               <LutGridInspector
                 project={project}
                 selectedClip={selectedClip}
+                rawCanvasRef={rawThumbCanvasRef}
+                previewCanvasRef={previewCanvasRef}
+                previewFrameTick={previewFrameTick}
+                stageCompareEnabled={stageCompareEnabled}
+                onToggleStageCompare={onToggleStageCompare}
                 onUpdateClip={onUpdateClip}
                 onShowNotice={onShowNotice ?? (() => {})}
               />

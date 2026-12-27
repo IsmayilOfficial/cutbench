@@ -1,4 +1,4 @@
-import { BUILTIN_LUTS } from '../core/defaults';
+import { applyPixelColorGrade, hasPixelColorGrade } from '../core/colorGrade';
 import { resolveClipMask, traceMaskSubpath } from '../core/mask';
 import type { RenderClipNode, RenderFrameGraph } from '../core/renderGraph';
 import { computeTransitionCompositing } from '../core/transitions';
@@ -33,6 +33,7 @@ let motionSrcCanvas: OffscreenCanvas | null = null;
 let motionAccumCanvas: OffscreenCanvas | null = null;
 let maskContentCanvas: OffscreenCanvas | null = null;
 let maskAlphaCanvas: OffscreenCanvas | null = null;
+let gradeScratchCanvas: OffscreenCanvas | null = null;
 
 function ensureWorkerCanvas(
   existing: OffscreenCanvas | null,
@@ -60,12 +61,10 @@ function putFrameCache(key: string, bmp: ImageBitmap): void {
 }
 
 function buildFilter(node: RenderClipNode): string {
-  const { exposure, contrast, saturation, temperature, tint, highlights, shadows, lutId, lutIntensity } =
-    node.color;
-  const lut = lutId ? BUILTIN_LUTS.find((l) => l.id === lutId) : null;
+  const { exposure, contrast, saturation, temperature, tint, highlights, shadows } = node.color;
   const brightness = 1 + exposure / 100 + (highlights - shadows) / 400;
-  const contrastVal = 1 + (contrast + (lut?.contrastBoost ?? 0) * lutIntensity) / 100;
-  const satVal = Math.max(0, 1 + (saturation + (lut?.saturationBoost ?? 0) * lutIntensity) / 100);
+  const contrastVal = 1 + contrast / 100;
+  const satVal = Math.max(0, 1 + saturation / 100);
   const hueShift = tint * 0.4 + temperature * 0.15;
   const blurFx = node.effects.find((f) => f.kind === 'blur');
   const glowFx = node.effects.find((f) => f.kind === 'glow');
@@ -356,7 +355,8 @@ function drawNode(
     return;
   }
 
-  ctx.filter = buildFilter(node);
+  const filterStr = buildFilter(node);
+  const needsPixelGrade = hasPixelColorGrade(node.color);
   const bmp = bitmaps.get(node.mediaId);
   if (bmp) {
     const drift =
@@ -368,7 +368,29 @@ function drawNode(
     const drawScale = Math.max(w / bmp.width, h / bmp.height) * (1 + drift);
     const dw = bmp.width * drawScale;
     const dh = bmp.height * drawScale;
-    ctx.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
+    if (needsPixelGrade) {
+      const scaleFactor = Math.min(1, 640 / Math.max(1, w, h));
+      const sw = Math.max(16, Math.round(dw * scaleFactor));
+      const sh = Math.max(16, Math.round(dh * scaleFactor));
+      gradeScratchCanvas = ensureWorkerCanvas(gradeScratchCanvas, sw, sh);
+      const gCtx = gradeScratchCanvas.getContext('2d', { willReadFrequently: true });
+      if (gCtx) {
+        gCtx.clearRect(0, 0, sw, sh);
+        gCtx.filter = filterStr;
+        gCtx.drawImage(bmp, 0, 0, sw, sh);
+        gCtx.filter = 'none';
+        const imgData = gCtx.getImageData(0, 0, sw, sh);
+        applyPixelColorGrade(imgData.data, node.color);
+        gCtx.putImageData(imgData, 0, 0);
+        ctx.drawImage(gradeScratchCanvas, -dw / 2, -dh / 2, dw, dh);
+      } else {
+        ctx.filter = filterStr;
+        ctx.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
+      }
+    } else {
+      ctx.filter = filterStr;
+      ctx.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
+    }
   } else {
     const grad = ctx.createLinearGradient(-w / 2, -h / 2, w / 2, h / 2);
     grad.addColorStop(0, '#18181b');
@@ -378,19 +400,6 @@ function drawNode(
   }
 
   ctx.filter = 'none';
-
-  const lut = node.color.lutId ? BUILTIN_LUTS.find((l) => l.id === node.color.lutId) : null;
-  const activeTint = node.color.customLutTint ?? (lut ? lut.tint : null);
-  if (activeTint) {
-    const [tr, tg, tb] = activeTint;
-    ctx.fillStyle = `rgba(${Math.max(0, 128 + tr * 3)}, ${Math.max(
-      0,
-      128 + tg * 3
-    )}, ${Math.max(0, 128 + tb * 3)}, ${(0.14 * node.color.lutIntensity).toFixed(2)})`;
-    ctx.globalCompositeOperation = 'soft-light';
-    ctx.fillRect(-w / 2, -h / 2, w, h);
-    ctx.globalCompositeOperation = 'source-over';
-  }
 
   const glitchFx = node.effects.find((f) => f.kind === 'glitch');
   if (glitchFx) {

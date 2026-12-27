@@ -1,6 +1,8 @@
+import { resampleCubeLut3D } from './colorGrade';
 import { cloneClipMask, createDefaultMask } from './mask';
 import type {
   AspectPreset,
+  CubeLutTable,
   CutbenchProject,
   Keyframe,
   KeyframeProperty,
@@ -743,15 +745,21 @@ export function parseSrtToTextClips(
 }
 
 /**
- * Parses a standard .cube 3D/1D LUT file and computes an average midtone color bias [r, g, b].
+ * Parses a standard Adobe .cube 3D/1D LUT file, extracting both a real 3D lookup
+ * table (resampled to <=17^3 for fast persistence/worker rendering) and a midtone color bias.
  */
 export function parseCubeLut(cubeText: string): {
   title: string;
   size: number;
   tint: [number, number, number];
+  table: CubeLutTable | null;
 } {
   let title = 'Custom LUT';
   let size = 0;
+  let is3D = false;
+  let domainMin: [number, number, number] = [0, 0, 0];
+  let domainMax: [number, number, number] = [1, 1, 1];
+  const entries: number[] = [];
   let rSum = 0;
   let gSum = 0;
   let bSum = 0;
@@ -765,8 +773,28 @@ export function parseCubeLut(cubeText: string): {
       title = line.replace(/^TITLE\s+/, '').replace(/^"|"$/g, '') || title;
       continue;
     }
-    if (line.startsWith('LUT_3D_SIZE') || line.startsWith('LUT_1D_SIZE')) {
+    if (line.startsWith('LUT_3D_SIZE')) {
       size = Number(line.split(/\s+/)[1]) || 0;
+      is3D = true;
+      continue;
+    }
+    if (line.startsWith('LUT_1D_SIZE')) {
+      size = Number(line.split(/\s+/)[1]) || 0;
+      is3D = false;
+      continue;
+    }
+    if (line.startsWith('DOMAIN_MIN')) {
+      const p = line.split(/\s+/);
+      if (p.length >= 4) {
+        domainMin = [Number(p[1]) || 0, Number(p[2]) || 0, Number(p[3]) || 0];
+      }
+      continue;
+    }
+    if (line.startsWith('DOMAIN_MAX')) {
+      const p = line.split(/\s+/);
+      if (p.length >= 4) {
+        domainMax = [Number(p[1]) || 1, Number(p[2]) || 1, Number(p[3]) || 1];
+      }
       continue;
     }
     const parts = line.split(/\s+/);
@@ -775,6 +803,7 @@ export function parseCubeLut(cubeText: string): {
       const g = Number(parts[1]);
       const b = Number(parts[2]);
       if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        entries.push(r, g, b);
         rSum += r;
         gSum += g;
         bSum += b;
@@ -784,11 +813,58 @@ export function parseCubeLut(cubeText: string): {
   }
 
   if (count === 0) {
-    return { title, size, tint: [0, 0, 0] };
+    return { title, size, tint: [0, 0, 0], table: null };
   }
+
   const avgR = rSum / count - 0.5;
   const avgG = gSum / count - 0.5;
   const avgB = bSum / count - 0.5;
+
+  let table: CubeLutTable | null = null;
+  if (is3D && size >= 2 && entries.length >= size * size * size * 3) {
+    const rawTable: CubeLutTable = {
+      title,
+      size,
+      originalSize: size,
+      domainMin,
+      domainMax,
+      data: entries.slice(0, size * size * size * 3),
+    };
+    table = size > 17 ? resampleCubeLut3D(rawTable, 17) : rawTable;
+  } else if (!is3D && size >= 2 && entries.length >= size * 3) {
+    // Convert 1D curve into a compact 9^3 3D LUT so it renders uniformly everywhere
+    const grid = 9;
+    const data: number[] = [];
+    const sample1D = (v: number, ch: number) => {
+      const t = Math.max(0, Math.min(1, (v - domainMin[ch]) / Math.max(1e-6, domainMax[ch] - domainMin[ch])));
+      const x = t * (size - 1);
+      const i0 = Math.floor(x);
+      const i1 = Math.min(size - 1, i0 + 1);
+      const f = x - i0;
+      const v0 = entries[i0 * 3 + ch];
+      const v1 = entries[i1 * 3 + ch];
+      return Math.max(0, Math.min(1, v0 + (v1 - v0) * f));
+    };
+    for (let bi = 0; bi < grid; bi++) {
+      const bv = bi / (grid - 1);
+      for (let gi = 0; gi < grid; gi++) {
+        const gv = gi / (grid - 1);
+        for (let ri = 0; ri < grid; ri++) {
+          const rv = ri / (grid - 1);
+          data.push(sample1D(rv, 0), sample1D(gv, 1), sample1D(bv, 2));
+        }
+      }
+    }
+    table = {
+      title,
+      size: grid,
+      originalSize: size,
+      domainMin: [0, 0, 0],
+      domainMax: [1, 1, 1],
+      data,
+    };
+  }
+
   return {
     title,
     size,
@@ -797,6 +873,7 @@ export function parseCubeLut(cubeText: string): {
       Math.round(avgG * 120),
       Math.round(avgB * 120),
     ],
+    table,
   };
 }
 

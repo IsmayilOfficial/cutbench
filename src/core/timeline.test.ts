@@ -227,6 +227,30 @@ test('SRT, VTT, and .cube LUT parsers work round-trip', () => {
   const lut = parseCubeLut(sampleCube);
   assert.equal(lut.title, 'Warm Film');
   assert.equal(lut.size, 2);
+
+  // Full 2x2x2 3D LUT with domain bounds and trilinear lookup
+  const fullCube = [
+    'TITLE "Invert Warm 2"',
+    'LUT_3D_SIZE 2',
+    'DOMAIN_MIN 0.0 0.0 0.0',
+    'DOMAIN_MAX 1.0 1.0 1.0',
+    // b=0, g=0, r=0..1
+    '0.0 0.0 0.0',
+    '1.0 0.2 0.0',
+    // b=0, g=1, r=0..1
+    '0.0 1.0 0.0',
+    '1.0 1.0 0.0',
+    // b=1, g=0, r=0..1
+    '0.0 0.0 1.0',
+    '1.0 0.2 1.0',
+    // b=1, g=1, r=0..1
+    '0.0 1.0 1.0',
+    '1.0 1.0 1.0',
+  ].join('\n');
+  const fullLut = parseCubeLut(fullCube);
+  assert.ok(fullLut.table);
+  assert.equal(fullLut.table.size, 2);
+  assert.equal(fullLut.table.data.length, 24);
 });
 
 test('unlimited undo/redo history preserves states accurately', () => {

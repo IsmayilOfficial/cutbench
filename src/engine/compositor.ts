@@ -1,5 +1,5 @@
 import { applyChromaKeyToRgba } from '../core/chromaKey';
-import { BUILTIN_LUTS } from '../core/defaults';
+import { applyPixelColorGrade, hasPixelColorGrade } from '../core/colorGrade';
 import { evaluateKeyframes, mapTimelineToSourceMs } from '../core/keyframes';
 import { resolveClipMask, traceMaskSubpath } from '../core/mask';
 import { computeKeyframeMotionVector } from '../core/motionBlur';
@@ -27,6 +27,7 @@ export interface MediaElementCache {
   motionAccumCanvas?: HTMLCanvasElement;
   maskContentCanvas?: HTMLCanvasElement;
   maskAlphaCanvas?: HTMLCanvasElement;
+  gradeScratchCanvas?: HTMLCanvasElement;
 }
 
 export function createMediaCache(): MediaElementCache {
@@ -119,18 +120,8 @@ function applyChromaOrMatte(
   return srcCanvas;
 }
 
-function buildFilterString(clip: TimelineClip): string {
-  const { exposure, contrast, saturation, temperature, tint, highlights, shadows, lutId } =
-    clip.color;
-  const lut = lutId ? BUILTIN_LUTS.find((l) => l.id === lutId) : null;
-
-  const brightness = 1 + exposure / 100 + (highlights - shadows) / 400;
-  const contrastVal = 1 + (contrast + (lut?.contrastBoost ?? 0) * clip.color.lutIntensity) / 100;
-  const satVal = Math.max(
-    0,
-    1 + (saturation + (lut?.saturationBoost ?? 0) * clip.color.lutIntensity) / 100
-  );
-  const hueShift = tint * 0.4 + temperature * 0.15;
+function buildFilterString(clip: TimelineClip, bypassColorGrade = false): string {
+  const { exposure, contrast, saturation, temperature, tint, highlights, shadows } = clip.color;
 
   const blurFx = clip.effects.find((f) => f.kind === 'blur' && f.enabled);
   const blurVal = evaluateKeyframes(
@@ -142,21 +133,30 @@ function buildFilterString(clip: TimelineClip): string {
   const glowFx = clip.effects.find((f) => f.kind === 'glow' && f.enabled);
   const glowBoost = glowFx ? 1 + glowFx.intensity * 0.25 : 1;
 
-  const parts = [
-    `brightness(${Math.max(0.2, brightness * glowBoost).toFixed(2)})`,
-    `contrast(${Math.max(0.2, contrastVal).toFixed(2)})`,
-    `saturate(${satVal.toFixed(2)})`,
-  ];
-  if (Math.abs(hueShift) > 0.5) {
-    parts.push(`hue-rotate(${hueShift.toFixed(1)}deg)`);
+  const parts: string[] = [];
+  if (!bypassColorGrade) {
+    const brightness = 1 + exposure / 100 + (highlights - shadows) / 400;
+    const contrastVal = 1 + contrast / 100;
+    const satVal = Math.max(0, 1 + saturation / 100);
+    const hueShift = tint * 0.4 + temperature * 0.15;
+
+    parts.push(`brightness(${Math.max(0.2, brightness * glowBoost).toFixed(2)})`);
+    parts.push(`contrast(${Math.max(0.2, contrastVal).toFixed(2)})`);
+    parts.push(`saturate(${satVal.toFixed(2)})`);
+    if (Math.abs(hueShift) > 0.5) {
+      parts.push(`hue-rotate(${hueShift.toFixed(1)}deg)`);
+    }
+    if (temperature > 8) {
+      parts.push(`sepia(${Math.min(0.45, temperature / 220).toFixed(2)})`);
+    }
+  } else if (glowFx) {
+    parts.push(`brightness(${glowBoost.toFixed(2)})`);
   }
-  if (temperature > 8) {
-    parts.push(`sepia(${Math.min(0.45, temperature / 220).toFixed(2)})`);
-  }
+
   if (blurVal > 0.1) {
     parts.push(`blur(${blurVal.toFixed(1)}px)`);
   }
-  return parts.join(' ');
+  return parts.length > 0 ? parts.join(' ') : 'none';
 }
 
 interface TransitionRenderOverride {
@@ -178,7 +178,9 @@ function renderClipVisual(
   useProxy = false,
   fps = 30,
   skipMotionBlur = false,
-  projectWidth = width
+  projectWidth = width,
+  bypassColorGrade = false,
+  fullResColorGrade = false
 ): void {
   const localTimeMs = Math.max(0, timeMs - clip.startMs);
   const sourceTimeMs = mapTimelineToSourceMs(clip, localTimeMs);
@@ -276,7 +278,9 @@ function renderClipVisual(
             useProxy,
             fps,
             true,
-            projectWidth
+            projectWidth,
+            bypassColorGrade,
+            fullResColorGrade
           );
 
           accumCtx.clearRect(0, 0, width, height);
@@ -394,7 +398,9 @@ function renderClipVisual(
           useProxy,
           fps,
           true,
-          projectWidth
+          projectWidth,
+          bypassColorGrade,
+          fullResColorGrade
         );
 
         aCtx.clearRect(0, 0, width, height);
@@ -522,7 +528,8 @@ function renderClipVisual(
   }
 
   // Video / Image source draw
-  ctx.filter = buildFilterString(clip);
+  const filterStr = buildFilterString(clip, bypassColorGrade);
+  const needsPixelGrade = !bypassColorGrade && hasPixelColorGrade(clip.color);
 
   const proxyVideoEl = useProxy && asset ? cache.proxyVideos.get(asset.id) : undefined;
   const origVideoEl = asset ? cache.videos.get(asset.id) : undefined;
@@ -544,6 +551,39 @@ function renderClipVisual(
       ? (sourceTimeMs / Math.max(1, asset.durationMs)) * 0.05
       : 0;
 
+  const drawGradedSource = (
+    source: CanvasImageSource,
+    dw: number,
+    dh: number
+  ) => {
+    if (!needsPixelGrade) {
+      ctx.filter = filterStr;
+      ctx.drawImage(source, -dw / 2, -dh / 2, dw, dh);
+      ctx.filter = 'none';
+      return;
+    }
+    const maxDim = fullResColorGrade ? Math.max(width, height) : 640;
+    const scaleFactor = Math.min(1, maxDim / Math.max(1, width, height));
+    const sw = Math.max(16, Math.round(dw * scaleFactor));
+    const sh = Math.max(16, Math.round(dh * scaleFactor));
+    cache.gradeScratchCanvas = ensureScratchCanvas(cache.gradeScratchCanvas, sw, sh);
+    const gCtx = cache.gradeScratchCanvas.getContext('2d', { willReadFrequently: true });
+    if (!gCtx) {
+      ctx.filter = filterStr;
+      ctx.drawImage(source, -dw / 2, -dh / 2, dw, dh);
+      ctx.filter = 'none';
+      return;
+    }
+    gCtx.clearRect(0, 0, sw, sh);
+    gCtx.filter = filterStr;
+    gCtx.drawImage(source, 0, 0, sw, sh);
+    gCtx.filter = 'none';
+    const imgData = gCtx.getImageData(0, 0, sw, sh);
+    applyPixelColorGrade(imgData.data, clip.color);
+    gCtx.putImageData(imgData, 0, 0);
+    ctx.drawImage(cache.gradeScratchCanvas, -dw / 2, -dh / 2, dw, dh);
+  };
+
   if (videoEl && videoEl.readyState >= 2) {
     const targetSec = sourceTimeMs / 1000;
     if (Math.abs(videoEl.currentTime - targetSec) > 0.08) {
@@ -560,10 +600,10 @@ function renderClipVisual(
       if (octx) {
         octx.drawImage(videoEl, 0, 0, off.width, off.height);
         applyChromaOrMatte(off, clip);
-        ctx.drawImage(off, -dw / 2, -dh / 2, dw, dh);
+        drawGradedSource(off, dw, dh);
       }
     } else {
-      ctx.drawImage(videoEl, -dw / 2, -dh / 2, dw, dh);
+      drawGradedSource(videoEl, dw, dh);
     }
   } else if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
     const drawScale =
@@ -579,10 +619,10 @@ function renderClipVisual(
       if (octx) {
         octx.drawImage(imgEl, 0, 0, off.width, off.height);
         applyChromaOrMatte(off, clip);
-        ctx.drawImage(off, -dw / 2, -dh / 2, dw, dh);
+        drawGradedSource(off, dw, dh);
       }
     } else {
-      ctx.drawImage(imgEl, -dw / 2, -dh / 2, dw, dh);
+      drawGradedSource(imgEl, dw, dh);
     }
   } else {
     // Clean placeholder frame while asset decodes
@@ -598,21 +638,6 @@ function renderClipVisual(
   }
 
   ctx.filter = 'none';
-
-  // Color LUT & Temperature tint overlay
-  const lut = clip.color.lutId ? BUILTIN_LUTS.find((l) => l.id === clip.color.lutId) : null;
-  const customTint = clip.color.customLutTint;
-  const activeTint = customTint ?? (lut ? lut.tint : null);
-  if (activeTint) {
-    const [tr, tg, tb] = activeTint;
-    ctx.fillStyle = `rgba(${Math.max(0, 128 + tr * 3)}, ${Math.max(
-      0,
-      128 + tg * 3
-    )}, ${Math.max(0, 128 + tb * 3)}, ${(0.14 * clip.color.lutIntensity).toFixed(2)})`;
-    ctx.globalCompositeOperation = 'soft-light';
-    ctx.fillRect(-width / 2, -height / 2, width, height);
-    ctx.globalCompositeOperation = 'source-over';
-  }
 
   // Glitch scanlines FX
   const glitchFx = clip.effects.find((f) => f.kind === 'glitch' && f.enabled);
@@ -705,7 +730,12 @@ export function renderProjectFrame(
   project: CutbenchProject,
   timeMs: number,
   cache: MediaElementCache,
-  options: { safeZone: SafeZonePreset; proxyScale?: number; preferOriginalSource?: boolean }
+  options: {
+    safeZone: SafeZonePreset;
+    proxyScale?: number;
+    preferOriginalSource?: boolean;
+    bypassColorGrade?: boolean;
+  }
 ): void {
   const { width, height } = ctx.canvas;
   ctx.clearRect(0, 0, width, height);
@@ -805,7 +835,9 @@ export function renderProjectFrame(
           outUseProxy,
           project.settings.fps,
           false,
-          project.settings.width
+          project.settings.width,
+          Boolean(options.bypassColorGrade),
+          Boolean(options.preferOriginalSource)
         );
       }
 
@@ -838,7 +870,9 @@ export function renderProjectFrame(
               subUseProxy,
               project.settings.fps,
               false,
-              project.settings.width
+              project.settings.width,
+              Boolean(options.bypassColorGrade),
+              Boolean(options.preferOriginalSource)
             );
           }
         }
@@ -862,7 +896,9 @@ export function renderProjectFrame(
           useProxy,
           project.settings.fps,
           false,
-          project.settings.width
+          project.settings.width,
+          Boolean(options.bypassColorGrade),
+          Boolean(options.preferOriginalSource)
         );
       }
     }
