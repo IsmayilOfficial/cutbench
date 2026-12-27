@@ -5,10 +5,60 @@ import {
   mixProjectAudioBuffers,
 } from '../core/audioMix';
 import { isSafeMediaUrl } from '../core/timeline';
-import type { CutbenchProject, MediaAsset } from '../core/types';
+import type { CutbenchProject, MediaAsset, Track } from '../core/types';
 
 function dbToGain(db: number): number {
+  if (db <= -47.5) return 0;
   return Math.pow(10, db / 20);
+}
+
+export function gainToDb(gain: number): number {
+  if (gain <= 0.0001) return -60;
+  return Math.max(-60, Math.min(12, 20 * Math.log10(gain)));
+}
+
+export interface StereoMeterReading {
+  leftPeak: number;  // linear 0..1+ (1 = 0 dBFS)
+  rightPeak: number; // linear 0..1+
+  leftRms: number;   // linear 0..1
+  rightRms: number;  // linear 0..1
+  peakDb: number;    // dBFS (-60..+12)
+  clipped: boolean;
+}
+
+export interface MixerMeterSnapshot {
+  tracks: Record<string, StereoMeterReading>;
+  master: StereoMeterReading;
+  isLiveAudio: boolean;
+}
+
+interface TrackAudioBus {
+  gain: GainNode;
+  panner: StereoPannerNode | null;
+  splitter: ChannelSplitterNode | null;
+  analyserL: AnalyserNode;
+  analyserR: AnalyserNode | null;
+}
+
+const SILENT_READING: StereoMeterReading = {
+  leftPeak: 0,
+  rightPeak: 0,
+  leftRms: 0,
+  rightRms: 0,
+  peakDb: -60,
+  clipped: false,
+};
+
+function readAnalyserStats(analyser: AnalyserNode, scratch: Float32Array<ArrayBuffer>): { peak: number; rms: number } {
+  analyser.getFloatTimeDomainData(scratch);
+  let peak = 0;
+  let sumSq = 0;
+  for (let i = 0; i < scratch.length; i++) {
+    const abs = Math.abs(scratch[i]);
+    if (abs > peak) peak = abs;
+    sumSq += scratch[i] * scratch[i];
+  }
+  return { peak, rms: Math.sqrt(sumSq / Math.max(1, scratch.length)) };
 }
 
 function synthesizeChannels(
@@ -65,11 +115,20 @@ function synthesizeChannels(
 
 /**
  * Generates original CC0 procedural audio buffers for built-in synth beds / SFX
- * and provides real-time Web Audio playback, mic voiceover recording, and WAV encoding.
+ * and provides real-time Web Audio playback with live per-track gain/pan buses,
+ * stereo peak metering, mic voiceover recording, and WAV encoding.
  */
 export class CutbenchAudioEngine {
   private ctx: AudioContext | null = null;
-  private activeNodes: AudioNode[] = [];
+  private activeSources: AudioNode[] = [];
+  private trackBuses = new Map<string, TrackAudioBus>();
+  private masterGain: GainNode | null = null;
+  private masterAnalyserL: AnalyserNode | null = null;
+  private masterAnalyserR: AnalyserNode | null = null;
+  private masterVolumeDb = 0;
+  private masterMuted = false;
+  private isPlayingAudio = false;
+  private meterScratch = new Float32Array(new ArrayBuffer(256 * 4));
   private bufferCache = new Map<string, AudioBuffer>();
   private mediaRecorder: MediaRecorder | null = null;
   private micStream: MediaStream | null = null;
@@ -78,18 +137,252 @@ export class CutbenchAudioEngine {
   private ensureContext(sampleRate = 48000): AudioContext | null {
     if (typeof window === 'undefined') return null;
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return null;
       this.ctx = new AudioCtx({ sampleRate });
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
+    this.ensureMasterBus(this.ctx);
     return this.ctx;
   }
 
+  private ensureMasterBus(ctx: AudioContext): GainNode {
+    if (this.masterGain && this.masterAnalyserL) return this.masterGain;
+    const gain = ctx.createGain();
+    gain.gain.value = this.masterMuted ? 0 : Math.min(4, dbToGain(this.masterVolumeDb));
+
+    const analyserL = ctx.createAnalyser();
+    analyserL.fftSize = 256;
+    let analyserR: AnalyserNode | null = null;
+
+    if (typeof ctx.createChannelSplitter === 'function') {
+      const splitter = ctx.createChannelSplitter(2);
+      analyserR = ctx.createAnalyser();
+      analyserR.fftSize = 256;
+      gain.connect(splitter);
+      splitter.connect(analyserL, 0);
+      splitter.connect(analyserR, 1);
+    } else {
+      gain.connect(analyserL);
+    }
+
+    gain.connect(ctx.destination);
+    this.masterGain = gain;
+    this.masterAnalyserL = analyserL;
+    this.masterAnalyserR = analyserR;
+    return gain;
+  }
+
+  private ensureTrackBus(ctx: AudioContext, track: Track): TrackAudioBus {
+    const existing = this.trackBuses.get(track.id);
+    if (existing) return existing;
+
+    const master = this.ensureMasterBus(ctx);
+    const gain = ctx.createGain();
+    const panner = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+    const analyserL = ctx.createAnalyser();
+    analyserL.fftSize = 256;
+    let splitter: ChannelSplitterNode | null = null;
+    let analyserR: AnalyserNode | null = null;
+
+    if (panner) {
+      panner.pan.value = Math.max(-1, Math.min(1, track.pan));
+      gain.connect(panner);
+      panner.connect(master);
+      if (typeof ctx.createChannelSplitter === 'function') {
+        splitter = ctx.createChannelSplitter(2);
+        analyserR = ctx.createAnalyser();
+        analyserR.fftSize = 256;
+        panner.connect(splitter);
+        splitter.connect(analyserL, 0);
+        splitter.connect(analyserR, 1);
+      } else {
+        panner.connect(analyserL);
+      }
+    } else {
+      gain.connect(master);
+      gain.connect(analyserL);
+    }
+
+    const bus: TrackAudioBus = { gain, panner, splitter, analyserL, analyserR };
+    this.trackBuses.set(track.id, bus);
+    return bus;
+  }
+
+  public setMasterVolumeDb(db: number): void {
+    this.masterVolumeDb = Math.max(-48, Math.min(12, db));
+    if (this.ctx && this.masterGain) {
+      const target = this.masterMuted ? 0 : Math.min(4, dbToGain(this.masterVolumeDb));
+      this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.015);
+    }
+  }
+
+  public setMasterMuted(muted: boolean): void {
+    this.masterMuted = muted;
+    if (this.ctx && this.masterGain) {
+      const target = this.masterMuted ? 0 : Math.min(4, dbToGain(this.masterVolumeDb));
+      this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.015);
+    }
+  }
+
+  public getMasterState(): { volumeDb: number; muted: boolean } {
+    return { volumeDb: this.masterVolumeDb, muted: this.masterMuted };
+  }
+
+  /**
+   * Smoothly updates live Web Audio gain, mute/solo, and stereo panner nodes
+   * without restarting playback or interrupting audio clips.
+   */
+  public syncTrackMix(tracks: Track[]): void {
+    if (!this.ctx) return;
+    const hasSolo = tracks.some((t) => t.solo);
+    const now = this.ctx.currentTime;
+
+    for (const track of tracks) {
+      const bus = this.trackBuses.get(track.id);
+      if (!bus) continue;
+      const audible = !track.muted && (!hasSolo || track.solo);
+      const targetGain = audible ? Math.min(4, dbToGain(track.volumeDb)) : 0;
+      bus.gain.gain.setTargetAtTime(targetGain, now, 0.015);
+      if (bus.panner) {
+        bus.panner.pan.setTargetAtTime(Math.max(-1, Math.min(1, track.pan)), now, 0.015);
+      }
+    }
+  }
+
+  /**
+   * Reads real stereo peak/RMS levels from active Web Audio analyser nodes.
+   * When paused or before AudioContext starts, derives truthful preview levels
+   * from each clip's actual waveformPeaks at the current playhead position.
+   */
+  public getMixerLevels(
+    project: CutbenchProject,
+    playheadMs: number
+  ): MixerMeterSnapshot {
+    const tracks: Record<string, StereoMeterReading> = {};
+    const audioTracks = project.tracks.filter((t) => t.kind === 'audio' || t.kind === 'video');
+
+    if (this.isPlayingAudio && this.ctx && this.ctx.state === 'running' && this.masterAnalyserL) {
+      for (const tr of audioTracks) {
+        const bus = this.trackBuses.get(tr.id);
+        if (!bus) {
+          tracks[tr.id] = SILENT_READING;
+          continue;
+        }
+        const l = readAnalyserStats(bus.analyserL, this.meterScratch);
+        const r = bus.analyserR
+          ? readAnalyserStats(bus.analyserR, this.meterScratch)
+          : l;
+        const maxPeak = Math.max(l.peak, r.peak);
+        tracks[tr.id] = {
+          leftPeak: l.peak,
+          rightPeak: r.peak,
+          leftRms: l.rms,
+          rightRms: r.rms,
+          peakDb: gainToDb(maxPeak),
+          clipped: maxPeak >= 0.99,
+        };
+      }
+      const ml = readAnalyserStats(this.masterAnalyserL, this.meterScratch);
+      const mr = this.masterAnalyserR
+        ? readAnalyserStats(this.masterAnalyserR, this.meterScratch)
+        : ml;
+      const mMax = Math.max(ml.peak, mr.peak);
+      return {
+        tracks,
+        master: {
+          leftPeak: ml.peak,
+          rightPeak: mr.peak,
+          leftRms: ml.rms,
+          rightRms: mr.rms,
+          peakDb: gainToDb(mMax),
+          clipped: mMax >= 0.99,
+        },
+        isLiveAudio: true,
+      };
+    }
+
+    // Truthful paused/scrub preview levels from actual clip waveformPeaks + track gain/pan
+    const hasSolo = audioTracks.some((t) => t.solo);
+    let masterSumSqL = 0;
+    let masterSumSqR = 0;
+
+    for (const tr of audioTracks) {
+      const audible = !tr.muted && (!hasSolo || tr.solo);
+      if (!audible) {
+        tracks[tr.id] = SILENT_READING;
+        continue;
+      }
+
+      const activeClips = project.clips.filter(
+        (c) =>
+          c.trackId === tr.id &&
+          playheadMs >= c.startMs &&
+          playheadMs <= c.startMs + c.durationMs
+      );
+
+      let trPeak = 0;
+      for (const clip of activeClips) {
+        const asset = project.mediaBin.find((m) => m.id === clip.mediaId);
+        if (!asset || !asset.hasAudio || asset.waveformPeaks.length === 0) continue;
+        const localFrac = Math.max(
+          0,
+          Math.min(1, (playheadMs - clip.startMs) / Math.max(1, clip.durationMs))
+        );
+        const peakIdx = Math.min(
+          asset.waveformPeaks.length - 1,
+          Math.floor(localFrac * asset.waveformPeaks.length)
+        );
+        const raw = Math.max(0, asset.waveformPeaks[peakIdx] ?? 0);
+        const duckScale = project.settings.autoDucking && clip.audio.duckTarget ? 0.45 : 1;
+        const clipLin = raw * dbToGain(clip.audio.volumeDb + tr.volumeDb) * duckScale;
+        if (clipLin > trPeak) trPeak = clipLin;
+      }
+
+      const panAngle = ((Math.max(-1, Math.min(1, tr.pan)) + 1) * Math.PI) / 4;
+      const l = trPeak * Math.cos(panAngle);
+      const r = trPeak * Math.sin(panAngle);
+      const maxP = Math.max(l, r);
+
+      masterSumSqL += l * l;
+      masterSumSqR += r * r;
+
+      tracks[tr.id] = {
+        leftPeak: l,
+        rightPeak: r,
+        leftRms: l * 0.707,
+        rightRms: r * 0.707,
+        peakDb: gainToDb(maxP),
+        clipped: maxP >= 0.99,
+      };
+    }
+
+    const masterGainLin = this.masterMuted ? 0 : dbToGain(this.masterVolumeDb);
+    const mL = Math.sqrt(masterSumSqL) * masterGainLin;
+    const mR = Math.sqrt(masterSumSqR) * masterGainLin;
+    const mMax = Math.max(mL, mR);
+
+    return {
+      tracks,
+      master: {
+        leftPeak: mL,
+        rightPeak: mR,
+        leftRms: mL * 0.707,
+        rightRms: mR * 0.707,
+        peakDb: gainToDb(mMax),
+        clipped: mMax >= 0.99,
+      },
+      isLiveAudio: false,
+    };
+  }
+
   public stopPlayback(): void {
-    for (const node of this.activeNodes) {
+    this.isPlayingAudio = false;
+    for (const node of this.activeSources) {
       try {
         if ('stop' in node && typeof (node as AudioBufferSourceNode).stop === 'function') {
           (node as AudioBufferSourceNode).stop();
@@ -99,7 +392,7 @@ export class CutbenchAudioEngine {
         // Ignore already stopped nodes
       }
     }
-    this.activeNodes = [];
+    this.activeSources = [];
   }
 
   public async getOrCreateAssetBuffer(asset: MediaAsset): Promise<AudioBuffer | null> {
@@ -179,13 +472,19 @@ export class CutbenchAudioEngine {
     const ctx = this.ensureContext(project.settings.sampleRate);
     if (!ctx) return;
 
-    const soloTracks = project.tracks.filter((t) => t.solo);
-    const hasSolo = soloTracks.length > 0;
+    this.isPlayingAudio = true;
+
+    // Ensure buses exist for all audio/video tracks and sync live mute/solo/gain/pan
+    for (const tr of project.tracks) {
+      if (tr.kind === 'audio' || tr.kind === 'video') {
+        this.ensureTrackBus(ctx, tr);
+      }
+    }
+    this.syncTrackMix(project.tracks);
 
     for (const clip of project.clips) {
       const track = project.tracks.find((t) => t.id === clip.trackId);
-      if (!track || track.muted) continue;
-      if (hasSolo && !track.solo) continue;
+      if (!track || (track.kind !== 'audio' && track.kind !== 'video')) continue;
 
       const asset = project.mediaBin.find((m) => m.id === clip.mediaId);
       if (!asset || !asset.hasAudio) continue;
@@ -194,28 +493,19 @@ export class CutbenchAudioEngine {
       if (clipEnd <= startTimeMs) continue;
 
       const buffer = await this.getOrCreateAssetBuffer(asset);
-      if (!buffer) continue;
+      if (!buffer || !this.isPlayingAudio) continue;
 
+      const trackBus = this.ensureTrackBus(ctx, track);
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       source.playbackRate.value = Math.max(0.25, Math.min(4, clip.speed.rate));
 
-      const gainNode = ctx.createGain();
-      const baseGain = dbToGain(track.volumeDb + clip.audio.volumeDb);
+      const clipGain = ctx.createGain();
       const duckScale = project.settings.autoDucking && clip.audio.duckTarget ? 0.45 : 1;
-      gainNode.gain.value = Math.max(0, Math.min(2, baseGain * duckScale));
+      clipGain.gain.value = Math.max(0, Math.min(4, dbToGain(clip.audio.volumeDb) * duckScale));
 
-      const panner = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
-      if (panner) {
-        panner.pan.value = track.pan;
-        source.connect(gainNode);
-        gainNode.connect(panner);
-        panner.connect(ctx.destination);
-        this.activeNodes.push(panner);
-      } else {
-        source.connect(gainNode);
-        gainNode.connect(ctx.destination);
-      }
+      source.connect(clipGain);
+      clipGain.connect(trackBus.gain);
 
       const whenOffsetSec = Math.max(0, (clip.startMs - startTimeMs) / 1000);
       const offsetIntoClipSec = Math.max(0, (startTimeMs - clip.startMs) / 1000);
@@ -223,10 +513,13 @@ export class CutbenchAudioEngine {
         Math.max(0, buffer.duration - 0.05),
         clip.sourceInMs / 1000 + offsetIntoClipSec
       );
-      const playDurationSec = Math.max(0.05, (clipEnd - Math.max(startTimeMs, clip.startMs)) / 1000);
+      const playDurationSec = Math.max(
+        0.05,
+        (clipEnd - Math.max(startTimeMs, clip.startMs)) / 1000
+      );
 
       source.start(ctx.currentTime + whenOffsetSec, sourceOffsetSec, playDurationSec);
-      this.activeNodes.push(source, gainNode);
+      this.activeSources.push(source, clipGain);
     }
   }
 

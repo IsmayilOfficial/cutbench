@@ -9,6 +9,7 @@ import {
   Magnet,
   MousePointer,
   Scissors,
+  SlidersHorizontal,
   Snowflake,
   Trash2,
   Unlock,
@@ -55,6 +56,8 @@ interface TimelinePanelProps {
   onUnnestSelected: () => void;
   onAddMarker: () => void;
   onToggleSnap: () => void;
+  showAudioMixer?: boolean;
+  onToggleAudioMixer?: () => void;
   onToggleTrackFlag: (trackId: string, flag: 'muted' | 'solo' | 'locked') => void;
   onCycleTrackHeight: (trackId: string) => void;
   onAddTrack: (kind: TrackKind) => void;
@@ -128,6 +131,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onUnnestSelected,
   onAddMarker,
   onToggleSnap,
+  showAudioMixer = false,
+  onToggleAudioMixer,
   onToggleTrackFlag,
   onCycleTrackHeight,
   onAddTrack,
@@ -402,6 +407,24 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             <Magnet className="w-3 h-3" />
             <span>Snap</span>
           </button>
+
+          {onToggleAudioMixer && (
+            <button
+              type="button"
+              data-testid="toggle-audio-mixer-btn"
+              aria-label="Toggle audio mixer panel"
+              aria-pressed={showAudioMixer}
+              onClick={onToggleAudioMixer}
+              className={`px-2 py-1 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
+                showAudioMixer
+                  ? 'border-amber-500 text-amber-500 bg-amber-500/10'
+                  : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+              }`}
+            >
+              <SlidersHorizontal className="w-3 h-3" />
+              <span>Mixer</span>
+            </button>
+          )}
 
           <div className="flex items-center gap-1 ml-1">
             <button

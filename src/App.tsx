@@ -91,6 +91,7 @@ import type {
   WhisperTranscribeRequest,
   WhisperTranscribeResponse,
 } from './workers/whisper.worker';
+import { AudioMixerPanel } from './components/AudioMixerPanel';
 import { ExportModal } from './components/ExportModal';
 import { InspectorPanel } from './components/InspectorPanel';
 import { LeftDock, type LeftDockTab } from './components/LeftDock';
@@ -157,6 +158,7 @@ export default function App() {
   const [isTranscribingWhisper, setIsTranscribingWhisper] = React.useState(false);
   const [isMaskEditing, setIsMaskEditing] = React.useState(false);
   const [stageCompareEnabled, setStageCompareEnabled] = React.useState(false);
+  const [showAudioMixer, setShowAudioMixer] = React.useState(false);
   const [previewFrameTick, setPreviewFrameTick] = React.useState(0);
 
   const dragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
@@ -177,6 +179,11 @@ export default function App() {
   if (!audioEngineRef.current) {
     audioEngineRef.current = new CutbenchAudioEngine();
   }
+
+  // Smoothly push track fader, stereo pan, mute & solo changes directly into active Web Audio buses
+  React.useEffect(() => {
+    audioEngineRef.current?.syncTrackMix(project.tracks);
+  }, [project.tracks]);
 
   const showNotice = React.useCallback((msg: string) => {
     setStatusNotice(msg);
@@ -1564,6 +1571,9 @@ export default function App() {
           previewFrameTick={previewFrameTick}
           stageCompareEnabled={stageCompareEnabled}
           onToggleStageCompare={() => setStageCompareEnabled((v) => !v)}
+          isPlaying={isPlaying}
+          audioEngine={audioEngineRef.current}
+          onOpenAudioMixer={() => setShowAudioMixer(true)}
           onUpdateClip={(clipId, updater) =>
             commitProject((p) => ({
               ...p,
@@ -1607,6 +1617,41 @@ export default function App() {
         />
       </div>
 
+      {/* Optional Docked Multi-Track Audio Mixer Console */}
+      {showAudioMixer && (
+        <AudioMixerPanel
+          project={project}
+          playheadMs={playheadMs}
+          isPlaying={isPlaying}
+          audioEngine={audioEngineRef.current}
+          variant="console"
+          onUpdateTrack={(trackId, updater) =>
+            commitProject((p) => ({
+              ...p,
+              tracks: p.tracks.map((t) => (t.id === trackId ? updater(t) : t)),
+            }))
+          }
+          onResetAllTracks={() => {
+            commitProject((p) => ({
+              ...p,
+              tracks: p.tracks.map((t) =>
+                t.kind === 'audio' || t.kind === 'video'
+                  ? { ...t, volumeDb: 0, pan: 0, muted: false, solo: false }
+                  : t
+              ),
+            }));
+            showNotice('Reset all track volume faders, pan, mute, and solo');
+          }}
+          onToggleAutoDucking={() =>
+            commitProject((p) => ({
+              ...p,
+              settings: { ...p.settings, autoDucking: !p.settings.autoDucking },
+            }))
+          }
+          onClose={() => setShowAudioMixer(false)}
+        />
+      )}
+
       {/* Bottom Multi-Track Timeline */}
       <TimelinePanel
         project={project}
@@ -1616,6 +1661,8 @@ export default function App() {
         zoomPxPerSec={zoomPxPerSec}
         workspaceMode={workspaceMode}
         hasCopiedClip={copiedClip !== null}
+        showAudioMixer={showAudioMixer}
+        onToggleAudioMixer={() => setShowAudioMixer((v) => !v)}
         onSelectTool={setEditTool}
         onChangeZoom={setZoomPxPerSec}
         onSeek={handleSeek}

@@ -28,6 +28,8 @@ import {
 import { computeKeyframeMotionVector } from '../core/motionBlur';
 import { makeId, parseCubeLut } from '../core/timeline';
 import { applyTransformKeyframedUpdate } from '../core/transformGizmo';
+import type { CutbenchAudioEngine } from '../engine/audioEngine';
+import { AudioMixerPanel } from './AudioMixerPanel';
 import { ColorWheelsInspector } from './ColorWheelsInspector';
 import { LutGridInspector } from './LutGridInspector';
 import { VectorscopeInspector } from './VectorscopeInspector';
@@ -63,6 +65,9 @@ interface InspectorPanelProps {
   previewFrameTick?: number;
   stageCompareEnabled?: boolean;
   onToggleStageCompare?: () => void;
+  isPlaying?: boolean;
+  audioEngine?: CutbenchAudioEngine | null;
+  onOpenAudioMixer?: () => void;
 }
 
 const SPEED_CURVE_PRESETS = [
@@ -114,6 +119,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   previewFrameTick,
   stageCompareEnabled,
   onToggleStageCompare,
+  isPlaying = false,
+  audioEngine = null,
+  onOpenAudioMixer,
 }) => {
   const [activeTab, setActiveTab] = React.useState<InspectorTab>('basic');
   const [kfProperty, setKfProperty] = React.useState<KeyframeProperty>('scale');
@@ -1762,36 +1770,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               />
             </label>
 
-            {workspaceMode === 'advanced' && (
-              <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
-                <h4 className="font-semibold">Track Audio Mixer</h4>
-                {project.tracks
-                  .filter((t) => t.kind === 'audio' || t.kind === 'video')
-                  .map((tr) => (
-                    <div key={tr.id} className="space-y-0.5">
-                      <div className="flex justify-between text-[11px]">
-                        <span className="truncate">{tr.name}</span>
-                        <span className="font-mono-tabular">{tr.volumeDb} dB</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={-36}
-                        max={6}
-                        value={tr.volumeDb}
-                        onChange={(e) =>
-                          onUpdateProjectSettings((p) => ({
-                            ...p,
-                            tracks: p.tracks.map((t) =>
-                              t.id === tr.id ? { ...t, volumeDb: Number(e.target.value) } : t
-                            ),
-                          }))
-                        }
-                        className="w-full accent-emerald-500"
-                      />
-                    </div>
-                  ))}
-              </div>
-            )}
+            <AudioMixerPanel
+              project={project}
+              playheadMs={playheadMs}
+              isPlaying={isPlaying}
+              audioEngine={audioEngine}
+              variant="compact"
+              onUpdateTrack={(trackId, updater) =>
+                onUpdateProjectSettings((p) => ({
+                  ...p,
+                  tracks: p.tracks.map((t) => (t.id === trackId ? updater(t) : t)),
+                }))
+              }
+              onResetAllTracks={() =>
+                onUpdateProjectSettings((p) => ({
+                  ...p,
+                  tracks: p.tracks.map((t) =>
+                    t.kind === 'audio' || t.kind === 'video'
+                      ? { ...t, volumeDb: 0, pan: 0, muted: false, solo: false }
+                      : t
+                  ),
+                }))
+              }
+              onOpenConsole={onOpenAudioMixer}
+            />
           </div>
         )}
       </div>
