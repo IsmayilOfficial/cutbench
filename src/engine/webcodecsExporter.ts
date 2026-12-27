@@ -1,7 +1,7 @@
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4Target } from 'mp4-muxer';
 import { Muxer as WebmMuxer, ArrayBufferTarget as WebmTarget } from 'webm-muxer';
 import { Mp4TimestampNormalizer, type NormalizedMuxSample } from '../core/muxerTiming';
-import { getProjectDurationMs } from '../core/timeline';
+import { getProjectDurationMs, resolveExportRangeMs } from '../core/timeline';
 import type { CutbenchProject, ExportConfig } from '../core/types';
 import { renderMixedProjectAudio } from './audioEngine';
 import { type MediaElementCache, renderProjectFrame } from './compositor';
@@ -263,7 +263,21 @@ export async function exportWithWebCodecs(
     fallbackNotes.push(`Requested codec unavailable; using ${chosen.label} (${chosen.container.toUpperCase()})`);
   }
 
-  const durationMs = Math.min(getProjectDurationMs(project.clips), 15000);
+  const projectDurationMs = getProjectDurationMs(project.clips);
+  const range = resolveExportRangeMs(
+    projectDurationMs,
+    project.settings.workAreaInMs,
+    project.settings.workAreaOutMs,
+    config.rangeMode,
+    config.rangeStartMs,
+    config.rangeEndMs
+  );
+  const rangeStartMs = range.startMs;
+  const durationMs = Math.min(range.durationMs, 60000);
+  if (range.durationMs > 60000) {
+    fallbackNotes.push('Export capped at 60s in browser memory');
+  }
+  const rangeSuffix = range.isSubRange ? '-range' : '';
   const audioSampleRate = project.settings.sampleRate;
   const targetAudioCodec = chosen.container === 'mp4' ? 'mp4a.40.2' : 'opus';
   const canMuxAudio =
@@ -382,7 +396,7 @@ export async function exportWithWebCodecs(
       if (signal.aborted) throw new Error('Export cancelled');
       if (encoderError) throw encoderError;
 
-      const tMs = (i / fps) * 1000;
+      const tMs = rangeStartMs + (i / fps) * 1000;
       const timestampUs = Math.round((i * 1_000_000) / fps);
       const nextTimestampUs = Math.round(((i + 1) * 1_000_000) / fps);
       const frameDurationUs = Math.max(1, nextTimestampUs - timestampUs);
@@ -424,7 +438,8 @@ export async function exportWithWebCodecs(
       project,
       durationMs,
       config.normalizeLufs,
-      config.targetLufs
+      config.targetLufs,
+      rangeStartMs
     );
     const audioOk = await encodeAudioTrack(
       mix.left,
@@ -448,7 +463,7 @@ export async function exportWithWebCodecs(
     onProgress(100);
     return {
       blob: new Blob([mp4Target.buffer], { type: 'video/mp4' }),
-      filename: `${safeBase}.mp4`,
+      filename: `${safeBase}${rangeSuffix}.mp4`,
       codecUsed: `${chosen.label}${canMuxAudio ? ' + AAC' : ''}`,
       fallbackNotice: fallbackNotes.length > 0 ? fallbackNotes.join(' · ') : undefined,
     };
@@ -459,7 +474,7 @@ export async function exportWithWebCodecs(
     onProgress(100);
     return {
       blob: new Blob([webmTarget.buffer], { type: 'video/webm' }),
-      filename: `${safeBase}.webm`,
+      filename: `${safeBase}${rangeSuffix}.webm`,
       codecUsed: `${chosen.label}${canMuxAudio ? ' + Opus' : ''}`,
       fallbackNotice: fallbackNotes.length > 0 ? fallbackNotes.join(' · ') : undefined,
     };

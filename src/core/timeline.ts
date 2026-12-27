@@ -1008,9 +1008,35 @@ export function validateAndSanitizeProject(raw: unknown): CutbenchProject {
           ? Math.max(-48, Math.min(12, rawSettings.masterVolumeDb))
           : 0,
       masterMuted: Boolean(rawSettings.masterMuted ?? false),
+      workAreaInMs:
+        typeof rawSettings.workAreaInMs === 'number' &&
+        Number.isFinite(rawSettings.workAreaInMs) &&
+        rawSettings.workAreaInMs >= 0
+          ? Math.round(rawSettings.workAreaInMs)
+          : null,
+      workAreaOutMs:
+        typeof rawSettings.workAreaOutMs === 'number' &&
+        Number.isFinite(rawSettings.workAreaOutMs) &&
+        rawSettings.workAreaOutMs > 0
+          ? Math.round(rawSettings.workAreaOutMs)
+          : null,
     },
     mediaBin: sanitizedMediaBin,
-    tracks: obj.tracks as CutbenchProject['tracks'],
+    tracks: (obj.tracks as CutbenchProject['tracks']).map((t) => ({
+      ...t,
+      eqLowDb:
+        typeof t.eqLowDb === 'number' && Number.isFinite(t.eqLowDb)
+          ? Math.max(-12, Math.min(12, t.eqLowDb))
+          : 0,
+      eqMidDb:
+        typeof t.eqMidDb === 'number' && Number.isFinite(t.eqMidDb)
+          ? Math.max(-12, Math.min(12, t.eqMidDb))
+          : 0,
+      eqHighDb:
+        typeof t.eqHighDb === 'number' && Number.isFinite(t.eqHighDb)
+          ? Math.max(-12, Math.min(12, t.eqHighDb))
+          : 0,
+    })),
     clips: obj.clips as CutbenchProject['clips'],
     markers: Array.isArray(obj.markers) ? (obj.markers as CutbenchProject['markers']) : [],
     transcript:
@@ -1322,6 +1348,123 @@ export function isTrackCompatibleForClip(
 ): boolean {
   return !targetTrack.locked && targetTrack.kind === sourceKind;
 }
+
+export const MIN_WORK_AREA_MS = 100;
+
+export interface WorkAreaRange {
+  inMs: number;
+  outMs: number;
+}
+
+/**
+ * Returns a valid normalized [inMs, outMs] work area range or null if unset/invalid.
+ */
+export function normalizeWorkArea(
+  inMs: number | null | undefined,
+  outMs: number | null | undefined,
+  maxDurationMs: number
+): WorkAreaRange | null {
+  const safeMax = Math.max(MIN_WORK_AREA_MS, Math.round(maxDurationMs));
+  if (
+    typeof inMs !== 'number' ||
+    typeof outMs !== 'number' ||
+    !Number.isFinite(inMs) ||
+    !Number.isFinite(outMs)
+  ) {
+    return null;
+  }
+  const clampedIn = Math.max(0, Math.min(safeMax - MIN_WORK_AREA_MS, Math.round(inMs)));
+  const clampedOut = Math.max(clampedIn + MIN_WORK_AREA_MS, Math.min(safeMax, Math.round(outMs)));
+  if (clampedOut <= clampedIn) return null;
+  return { inMs: clampedIn, outMs: clampedOut };
+}
+
+/**
+ * Sets either the In or Out point of the work area relative to existing points and timeline duration.
+ */
+export function setWorkAreaPoint(
+  currentInMs: number | null | undefined,
+  currentOutMs: number | null | undefined,
+  edge: 'in' | 'out',
+  timeMs: number,
+  maxDurationMs: number
+): WorkAreaRange {
+  const safeMax = Math.max(MIN_WORK_AREA_MS, Math.round(maxDurationMs));
+  const clampedT = Math.max(0, Math.min(safeMax, Math.round(timeMs)));
+
+  if (edge === 'in') {
+    const nextIn = Math.min(clampedT, safeMax - MIN_WORK_AREA_MS);
+    const hasOut = typeof currentOutMs === 'number' && Number.isFinite(currentOutMs);
+    const nextOut = hasOut
+      ? Math.max(nextIn + MIN_WORK_AREA_MS, Math.min(safeMax, Math.round(currentOutMs!)))
+      : safeMax;
+    return { inMs: nextIn, outMs: nextOut };
+  }
+
+  const nextOut = Math.max(MIN_WORK_AREA_MS, clampedT);
+  const hasIn = typeof currentInMs === 'number' && Number.isFinite(currentInMs);
+  const nextIn = hasIn
+    ? Math.max(0, Math.min(nextOut - MIN_WORK_AREA_MS, Math.round(currentInMs!)))
+    : 0;
+  return { inMs: nextIn, outMs: nextOut };
+}
+
+/**
+ * Resolves the effective [startMs, endMs] export span from export config, work area, and timeline length.
+ */
+export function resolveExportRangeMs(
+  projectDurationMs: number,
+  workAreaInMs: number | null | undefined,
+  workAreaOutMs: number | null | undefined,
+  rangeMode?: 'full' | 'work-area' | 'custom',
+  customStartMs?: number,
+  customEndMs?: number
+): {
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+  isSubRange: boolean;
+  label: string;
+} {
+  const safeDur = Math.max(MIN_WORK_AREA_MS, Math.round(projectDurationMs));
+  if (rangeMode === 'work-area') {
+    const wa = normalizeWorkArea(workAreaInMs, workAreaOutMs, safeDur);
+    if (wa) {
+      return {
+        startMs: wa.inMs,
+        endMs: wa.outMs,
+        durationMs: wa.outMs - wa.inMs,
+        isSubRange: wa.inMs > 0 || wa.outMs < safeDur,
+        label: 'Work Area',
+      };
+    }
+  }
+  if (
+    rangeMode === 'custom' &&
+    typeof customStartMs === 'number' &&
+    typeof customEndMs === 'number' &&
+    Number.isFinite(customStartMs) &&
+    Number.isFinite(customEndMs)
+  ) {
+    const startMs = Math.max(0, Math.min(safeDur - MIN_WORK_AREA_MS, Math.round(customStartMs)));
+    const endMs = Math.max(startMs + MIN_WORK_AREA_MS, Math.min(safeDur, Math.round(customEndMs)));
+    return {
+      startMs,
+      endMs,
+      durationMs: endMs - startMs,
+      isSubRange: startMs > 0 || endMs < safeDur,
+      label: 'Custom Range',
+    };
+  }
+  return {
+    startMs: 0,
+    endMs: safeDur,
+    durationMs: safeDur,
+    isSubRange: false,
+    label: 'Full Timeline',
+  };
+}
+
 
 
 

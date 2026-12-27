@@ -13,8 +13,11 @@ import {
   getAspectDimensions,
   isSafeMediaUrl,
   isTrackCompatibleForClip,
+  normalizeWorkArea,
   parseCubeLut,
   parseSrtToTextClips,
+  resolveExportRangeMs,
+  setWorkAreaPoint,
   slideClip,
   slipClip,
   snapClipEdgeOrMoveMs,
@@ -61,9 +64,13 @@ import { buildRenderGraph } from './renderGraph';
 import {
   applyLufsNormalization,
   clampClipFades,
+  computeDuckIntervals,
+  computeEqResponseDb,
   computeFadeEnvelope,
   computeIntegratedLufs,
+  DUCK_GAIN_SCALE,
   encodeWavFromStereoPcm,
+  isClipDuckedAtTime,
   mixProjectAudioBuffers,
   sampleClipWaveformBars,
 } from './audioMix';
@@ -1326,6 +1333,220 @@ test('batch keyframe helpers clamp rigid deltas, retime/delete selected IDs, and
     ['b', 'c']
   );
 });
+
+test('work area helpers normalize I/O points, resolve export ranges, and offset audio mixdowns', () => {
+  // Null or invalid work areas return null cleanly
+  assert.equal(normalizeWorkArea(null, 5000, 10000), null);
+  assert.equal(normalizeWorkArea(2000, null, 10000), null);
+  assert.deepEqual(normalizeWorkArea(1500, 6200, 10000), { inMs: 1500, outMs: 6200 });
+
+  // Setting In/Out maintains at least 100ms span and defaults opposite bound
+  const fromIn = setWorkAreaPoint(null, null, 'in', 2000, 10000);
+  assert.deepEqual(fromIn, { inMs: 2000, outMs: 10000 });
+  const withOut = setWorkAreaPoint(fromIn.inMs, fromIn.outMs, 'out', 5500, 10000);
+  assert.deepEqual(withOut, { inMs: 2000, outMs: 5500 });
+  const pushedOut = setWorkAreaPoint(withOut.inMs, withOut.outMs, 'in', 8000, 10000);
+  assert.deepEqual(pushedOut, { inMs: 8000, outMs: 8100 });
+
+  // Export range resolution supports full, work-area, and custom modes
+  assert.deepEqual(resolveExportRangeMs(10000, 2000, 5000, 'full'), {
+    startMs: 0,
+    endMs: 10000,
+    durationMs: 10000,
+    isSubRange: false,
+    label: 'Full Timeline',
+  });
+  assert.deepEqual(resolveExportRangeMs(10000, 2000, 5000, 'work-area'), {
+    startMs: 2000,
+    endMs: 5000,
+    durationMs: 3000,
+    isSubRange: true,
+    label: 'Work Area',
+  });
+  assert.deepEqual(resolveExportRangeMs(10000, null, null, 'custom', 3000, 4500), {
+    startMs: 3000,
+    endMs: 4500,
+    durationMs: 1500,
+    isSubRange: true,
+    label: 'Custom Range',
+  });
+
+  // Audio mixdown honors startOffsetMs cleanly
+  const proj = createInitialProject();
+  const audioTrack = proj.tracks.find((t) => t.kind === 'audio')!;
+  const audioAsset = proj.mediaBin.find((m) => m.kind === 'audio' && m.hasAudio)!;
+  const sr = 1000;
+  const offsetProj = {
+    ...proj,
+    tracks: proj.tracks.map((t) =>
+      t.id === audioTrack.id ? { ...t, muted: false, solo: true, volumeDb: 0, pan: 0 } : { ...t, solo: false }
+    ),
+    clips: [
+      {
+        ...proj.clips[0],
+        id: 'offset_clip',
+        trackId: audioTrack.id,
+        mediaId: audioAsset.id,
+        startMs: 2000,
+        durationMs: 3000,
+        sourceInMs: 0,
+        sourceOutMs: 3000,
+        reversed: false,
+        speed: { ...proj.clips[0].speed, rate: 1 },
+        audio: { ...proj.clips[0].audio, volumeDb: 0, fadeInMs: 0, fadeOutMs: 0, duckTarget: false },
+      },
+    ],
+    settings: { ...proj.settings, masterVolumeDb: 0, masterMuted: false },
+  };
+  const decoded = new Map([
+    [audioAsset.id, { left: new Float32Array(sr * 3).fill(0.5), right: new Float32Array(sr * 3).fill(0.5), sampleRate: sr }],
+  ]);
+  const sliced = mixProjectAudioBuffers(offsetProj, 1000, decoded, sr, 2500);
+  assert.equal(sliced.left.length, sr);
+  assert.ok(sliced.left[0] > 0.35);
+
+  // Non-looping GIF skips NETSCAPE2.0 extension
+  const px = new Uint8ClampedArray(4 * 4 * 4).fill(128);
+  const loopGif = encodeGif89a([{ width: 4, height: 4, data: px }], 10, true);
+  const onceGif = encodeGif89a([{ width: 4, height: 4, data: px }], 10, false);
+  assert.equal(loopGif.length - onceGif.length, 19);
+});
+
+test('3-band track EQ response, mixdown filtering, Enhance Speech, and smart ducking', () => {
+  // 1. Frequency response curve checks
+  assert.equal(computeEqResponseDb(60, 0, 0, 0), 0);
+  assert.equal(computeEqResponseDb(1000, 0, 0, 0), 0);
+  assert.equal(computeEqResponseDb(12000, 0, 0, 0), 0);
+
+  const lowCut = computeEqResponseDb(40, -12, 0, 0);
+  assert.ok(lowCut < -9, `Expected strong low cut at 40 Hz, got ${lowCut}`);
+  const midBoost = computeEqResponseDb(1000, 0, 8, 0);
+  assert.ok(midBoost > 7.5 && midBoost < 8.5, `Expected ~+8 dB at 1 kHz, got ${midBoost}`);
+  const highBoost = computeEqResponseDb(14000, 0, 0, 12);
+  assert.ok(highBoost > 9, `Expected strong high boost at 14 kHz, got ${highBoost}`);
+
+  // 2. Mixdown applies per-track 3-band EQ & Enhance Speech shaping
+  const sr = 48000;
+  const makeSine = (freqHz: number, seconds = 0.5) => {
+    const len = Math.floor(sr * seconds);
+    const arr = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      arr[i] = 0.4 * Math.sin((2 * Math.PI * freqHz * i) / sr);
+    }
+    return { left: arr, right: new Float32Array(arr), sampleRate: sr };
+  };
+  const rmsTail = (buf: Float32Array) => {
+    const start = Math.floor(buf.length * 0.4);
+    let sumSq = 0;
+    for (let i = start; i < buf.length; i++) sumSq += buf[i] * buf[i];
+    return Math.sqrt(sumSq / (buf.length - start));
+  };
+
+  const base = createInitialProject();
+  const audioTrack = base.tracks.find((t) => t.kind === 'audio')!;
+  const audioAsset = base.mediaBin.find((m) => m.kind === 'audio')!;
+  const audioClip = base.clips.find((c) => c.trackId === audioTrack.id)!;
+
+  const makeTestProj = (opts: {
+    eqLowDb?: number;
+    eqHighDb?: number;
+    enhanceSpeech?: boolean;
+  }) => ({
+    ...base,
+    settings: { ...base.settings, masterVolumeDb: 0, masterMuted: false, autoDucking: false },
+    tracks: base.tracks.map((t) =>
+      t.id === audioTrack.id
+        ? {
+            ...t,
+            muted: false,
+            solo: true,
+            volumeDb: 0,
+            pan: 0,
+            eqLowDb: opts.eqLowDb ?? 0,
+            eqMidDb: 0,
+            eqHighDb: opts.eqHighDb ?? 0,
+          }
+        : { ...t, solo: false }
+    ),
+    clips: [
+      {
+        ...audioClip,
+        startMs: 0,
+        durationMs: 500,
+        sourceInMs: 0,
+        sourceOutMs: 500,
+        reversed: false,
+        speed: { ...audioClip.speed, rate: 1 },
+        audio: {
+          ...audioClip.audio,
+          volumeDb: 0,
+          fadeInMs: 0,
+          fadeOutMs: 0,
+          duckTarget: false,
+          enhanceSpeech: Boolean(opts.enhanceSpeech),
+        },
+      },
+    ],
+  });
+
+  const lowMap = new Map([[audioAsset.id, makeSine(55, 0.5)]]);
+  const flatLow = rmsTail(mixProjectAudioBuffers(makeTestProj({}), 500, lowMap, sr).left);
+  const cutLow = rmsTail(mixProjectAudioBuffers(makeTestProj({ eqLowDb: -12 }), 500, lowMap, sr).left);
+  assert.ok(cutLow < flatLow * 0.45, `Expected eqLowDb -12 to cut 55 Hz (${cutLow} vs ${flatLow})`);
+
+  const highMap = new Map([[audioAsset.id, makeSine(10000, 0.5)]]);
+  const flatHigh = rmsTail(mixProjectAudioBuffers(makeTestProj({}), 500, highMap, sr).left);
+  const boostHigh = rmsTail(
+    mixProjectAudioBuffers(makeTestProj({ eqHighDb: 12 }), 500, highMap, sr).left
+  );
+  assert.ok(boostHigh > flatHigh * 2.0, `Expected eqHighDb +12 to boost 10 kHz (${boostHigh} vs ${flatHigh})`);
+
+  const rumbleMap = new Map([[audioAsset.id, makeSine(40, 0.5)]]);
+  const flatRumble = rmsTail(mixProjectAudioBuffers(makeTestProj({}), 500, rumbleMap, sr).left);
+  const enhRumble = rmsTail(
+    mixProjectAudioBuffers(makeTestProj({ enhanceSpeech: true }), 500, rumbleMap, sr).left
+  );
+  assert.ok(
+    enhRumble < flatRumble * 0.35,
+    `Expected Enhance Speech high-pass to cut 40 Hz rumble (${enhRumble} vs ${flatRumble})`
+  );
+
+  const presMap = new Map([[audioAsset.id, makeSine(3200, 0.5)]]);
+  const flatPres = rmsTail(mixProjectAudioBuffers(makeTestProj({}), 500, presMap, sr).left);
+  const enhPres = rmsTail(
+    mixProjectAudioBuffers(makeTestProj({ enhanceSpeech: true }), 500, presMap, sr).left
+  );
+  assert.ok(
+    enhPres > flatPres * 1.3,
+    `Expected Enhance Speech presence to boost 3.2 kHz (${enhPres} vs ${flatPres})`
+  );
+
+  // 3. Smart auto-ducking ducks only during overlapping audible non-ducked voice/audio clips
+  const duckProj = {
+    ...base,
+    settings: { ...base.settings, autoDucking: true },
+  };
+  const musicClip = duckProj.clips.find((c) => c.trackId === 'track_a1')!;
+  const intervals = computeDuckIntervals(duckProj, musicClip);
+  assert.equal(intervals.length, 1);
+  assert.deepEqual(intervals[0], [8400, 11600]);
+  assert.equal(isClipDuckedAtTime(duckProj, musicClip, 1500), false);
+  assert.equal(isClipDuckedAtTime(duckProj, musicClip, 5000), false);
+  assert.equal(isClipDuckedAtTime(duckProj, musicClip, 9500), true);
+  assert.ok(DUCK_GAIN_SCALE < 0.5 && DUCK_GAIN_SCALE > 0.2);
+
+  // 4. validateAndSanitizeProject clamps out-of-range EQ values
+  const dirty = structuredClone(base);
+  dirty.tracks[0].eqLowDb = 99;
+  dirty.tracks[0].eqMidDb = -42;
+  dirty.tracks[0].eqHighDb = Number.NaN;
+  const sanitized = validateAndSanitizeProject(dirty);
+  assert.ok(sanitized);
+  assert.equal(sanitized.tracks[0].eqLowDb, 12);
+  assert.equal(sanitized.tracks[0].eqMidDb, -12);
+  assert.equal(sanitized.tracks[0].eqHighDb, 0);
+});
+
 
 
 

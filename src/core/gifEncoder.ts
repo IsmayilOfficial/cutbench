@@ -126,7 +126,11 @@ export interface GifFrameInput {
 /**
  * Encodes an array of RGBA ImageData-compatible frames into a looping GIF89a binary buffer.
  */
-export function encodeGif89a(frames: GifFrameInput[], delayCs = 8): Uint8Array {
+export function encodeGif89a(
+  frames: GifFrameInput[],
+  delayCs = 8,
+  loop = true
+): Uint8Array {
   if (frames.length === 0) {
     throw new Error('Cannot encode GIF with zero frames.');
   }
@@ -155,9 +159,11 @@ export function encodeGif89a(frames: GifFrameInput[], delayCs = 8): Uint8Array {
   }
 
   // Netscape 2.0 Application Extension for infinite looping
-  bytes.push(0x21, 0xff, 0x0b);
-  pushStr('NETSCAPE2.0');
-  bytes.push(0x03, 0x01, 0x00, 0x00, 0x00);
+  if (loop) {
+    bytes.push(0x21, 0xff, 0x0b);
+    pushStr('NETSCAPE2.0');
+    bytes.push(0x03, 0x01, 0x00, 0x00, 0x00);
+  }
 
   const pixelCount = width * height;
   const indices = new Uint8Array(pixelCount);

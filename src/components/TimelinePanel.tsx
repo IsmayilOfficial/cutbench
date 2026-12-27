@@ -29,6 +29,8 @@ import {
   isTrackCompatibleForClip,
   type KeyframeSnapSource,
   MIN_CLIP_DURATION_MS,
+  MIN_WORK_AREA_MS,
+  normalizeWorkArea,
   snapClipEdgeOrMoveMs,
   snapKeyframeTimeMs,
   type TimelineSnapGuide,
@@ -119,6 +121,9 @@ interface TimelinePanelProps {
     fadeMs: number
   ) => void;
   onCommitClipFade?: (clipId: string) => void;
+  onSetWorkArea?: (inMs: number | null, outMs: number | null) => void;
+  onSetWorkAreaAtPlayhead?: (edge: 'in' | 'out') => void;
+  onClearWorkArea?: () => void;
 }
 
 const KF_PROPERTY_LABELS: Record<string, string> = {
@@ -240,6 +245,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onCommitKeyframeDrag,
   onPreviewClipFade,
   onCommitClipFade,
+  onSetWorkArea,
+  onSetWorkAreaAtPlayhead,
+  onClearWorkArea,
 }) => {
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const [dropTargetClipId, setDropTargetClipId] = React.useState<string | null>(null);
@@ -250,7 +258,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     snapped?: TimelineSnapSource;
   } | null>(null);
   const [snapGuide, setSnapGuide] = React.useState<
-    (TimelineSnapGuide & { context: 'move' | 'trim-left' | 'trim-right' | 'keyframe' }) | null
+    (TimelineSnapGuide & { context: 'move' | 'trim-left' | 'trim-right' | 'keyframe' | 'work-area' }) | null
   >(null);
   const [activeKfDrag, setActiveKfDrag] = React.useState<{
     clipId: string;
@@ -296,6 +304,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   }, [project.clips, selectedKfs]);
 
   const durationMs = Math.max(15000, getProjectDurationMs(project.clips) + 4000);
+  const workArea = normalizeWorkArea(
+    project.settings.workAreaInMs,
+    project.settings.workAreaOutMs,
+    durationMs
+  );
   const timelineWidthPx = Math.max(820, Math.round((durationMs / 1000) * zoomPxPerSec));
 
   const dragStateRef = React.useRef<{
@@ -308,7 +321,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       | 'keyframe'
       | 'kf-marquee'
       | 'fade-in'
-      | 'fade-out';
+      | 'fade-out'
+      | 'work-area-in'
+      | 'work-area-out'
+      | 'work-area-move';
     clipId?: string;
     startX: number;
     startY?: number;
@@ -327,6 +343,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     clipDurationMs?: number;
     origFadeMs?: number;
     maxFadeMs?: number;
+    origWorkInMs?: number;
+    origWorkOutMs?: number;
     moved?: boolean;
     snapClips?: TimelineClip[];
     clipRectLeft?: number;
@@ -703,6 +721,81 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             label: `${st.kind === 'fade-in' ? 'Fade In' : 'Fade Out'} ${(nextFadeMs / 1000).toFixed(2)}s`,
           });
         }
+      } else if (
+        (st.kind === 'work-area-in' || st.kind === 'work-area-out' || st.kind === 'work-area-move') &&
+        st.origWorkInMs !== undefined &&
+        st.origWorkOutMs !== undefined &&
+        onSetWorkArea
+      ) {
+        const curProject = projectRef.current;
+        const snapEnabled = curProject.settings.snapEnabled;
+        const bypassSnap = e.shiftKey;
+        const thresholdMs = Math.max(45, Math.min(180, (10 / zoomPxPerSec) * 1000));
+        const maxDur = Math.max(15000, getProjectDurationMs(curProject.clips) + 4000);
+        let guide: TimelineSnapGuide | null = null;
+
+        if (st.kind === 'work-area-in') {
+          let nextIn = Math.max(0, Math.min(st.origWorkOutMs - MIN_WORK_AREA_MS, st.origWorkInMs + deltaMs));
+          if (snapEnabled && !bypassSnap) {
+            const snapped = snapClipEdgeOrMoveMs({
+              mode: 'trim-left',
+              candidateStartMs: nextIn,
+              clipDurationMs: Math.max(MIN_WORK_AREA_MS, st.origWorkOutMs - nextIn),
+              ignoreClipId: '__work_area__',
+              clips: curProject.clips,
+              markers: curProject.markers,
+              playheadMs: playheadRef.current,
+              thresholdMs,
+            });
+            if (snapped.guide) {
+              nextIn = Math.max(0, Math.min(st.origWorkOutMs - MIN_WORK_AREA_MS, snapped.snappedEdgeMs));
+              guide = snapped.guide;
+            }
+          }
+          onSetWorkArea(Math.round(nextIn), st.origWorkOutMs);
+          setSnapGuide(guide ? { ...guide, context: 'work-area' } : null);
+        } else if (st.kind === 'work-area-out') {
+          let nextOut = Math.max(st.origWorkInMs + MIN_WORK_AREA_MS, Math.min(maxDur, st.origWorkOutMs + deltaMs));
+          if (snapEnabled && !bypassSnap) {
+            const snapped = snapClipEdgeOrMoveMs({
+              mode: 'trim-right',
+              candidateStartMs: st.origWorkInMs,
+              clipDurationMs: Math.max(MIN_WORK_AREA_MS, nextOut - st.origWorkInMs),
+              ignoreClipId: '__work_area__',
+              clips: curProject.clips,
+              markers: curProject.markers,
+              playheadMs: playheadRef.current,
+              thresholdMs,
+            });
+            if (snapped.guide) {
+              nextOut = Math.max(st.origWorkInMs + MIN_WORK_AREA_MS, Math.min(maxDur, snapped.snappedEdgeMs));
+              guide = snapped.guide;
+            }
+          }
+          onSetWorkArea(st.origWorkInMs, Math.round(nextOut));
+          setSnapGuide(guide ? { ...guide, context: 'work-area' } : null);
+        } else {
+          const span = st.origWorkOutMs - st.origWorkInMs;
+          let nextIn = Math.max(0, Math.min(maxDur - span, st.origWorkInMs + deltaMs));
+          if (snapEnabled && !bypassSnap) {
+            const snapped = snapClipEdgeOrMoveMs({
+              mode: 'move',
+              candidateStartMs: nextIn,
+              clipDurationMs: span,
+              ignoreClipId: '__work_area__',
+              clips: curProject.clips,
+              markers: curProject.markers,
+              playheadMs: playheadRef.current,
+              thresholdMs,
+            });
+            if (snapped.guide) {
+              nextIn = Math.max(0, Math.min(maxDur - span, snapped.snappedStartMs));
+              guide = snapped.guide;
+            }
+          }
+          onSetWorkArea(Math.round(nextIn), Math.round(nextIn + span));
+          setSnapGuide(guide ? { ...guide, context: 'work-area' } : null);
+        }
       }
     };
 
@@ -752,6 +845,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     onCommitKeyframeDrag,
     onPreviewClipFade,
     onCommitClipFade,
+    onSetWorkArea,
   ]);
 
   const orderedTracks = [...project.tracks].sort((a, b) => a.order - b.order);
@@ -949,6 +1043,48 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               </button>
             </div>
           )}
+          {onSetWorkAreaAtPlayhead && (
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                data-testid="timeline-set-in-btn"
+                title="Set Work Area In point at playhead (I)"
+                onClick={() => onSetWorkAreaAtPlayhead('in')}
+                className={`px-1.5 py-1 rounded border text-[10px] font-mono-tabular font-semibold whitespace-nowrap ${
+                  workArea
+                    ? 'border-amber-500/60 text-amber-400 bg-amber-500/10'
+                    : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:border-amber-500 hover:text-amber-400'
+                }`}
+              >
+                I
+              </button>
+              <button
+                type="button"
+                data-testid="timeline-set-out-btn"
+                title="Set Work Area Out point at playhead (O)"
+                onClick={() => onSetWorkAreaAtPlayhead('out')}
+                className={`px-1.5 py-1 rounded border text-[10px] font-mono-tabular font-semibold whitespace-nowrap ${
+                  workArea
+                    ? 'border-amber-500/60 text-amber-400 bg-amber-500/10'
+                    : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:border-amber-500 hover:text-amber-400'
+                }`}
+              >
+                O
+              </button>
+              {workArea && onClearWorkArea && (
+                <button
+                  type="button"
+                  data-testid="timeline-clear-work-area-btn"
+                  title={`Clear Work Area ${formatTimecode(workArea.inMs, project.settings.fps).slice(3, 8)}–${formatTimecode(workArea.outMs, project.settings.fps).slice(3, 8)} (Alt+X)`}
+                  onClick={onClearWorkArea}
+                  className="px-1.5 py-1 rounded border border-amber-500/50 bg-amber-500/10 text-[10px] font-mono-tabular text-amber-400 hover:bg-amber-500/20 flex items-center gap-1 whitespace-nowrap"
+                >
+                  <span>{((workArea.outMs - workArea.inMs) / 1000).toFixed(1)}s</span>
+                  <span className="text-zinc-400 hover:text-zinc-100">×</span>
+                </button>
+              )}
+            </div>
+          )}
           <button
             type="button"
             onClick={onAddMarker}
@@ -1129,6 +1265,64 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   {formatTimecode(sec * 1000, project.settings.fps).slice(3, 8)}
                 </div>
               ))}
+              {workArea && (
+                <div
+                  data-testid="work-area-bar"
+                  style={{
+                    left: `${msToPx(workArea.inMs)}px`,
+                    width: `${Math.max(8, msToPx(workArea.outMs - workArea.inMs))}px`,
+                  }}
+                  title={`Work Area ${formatTimecode(workArea.inMs, project.settings.fps).slice(3, 8)} – ${formatTimecode(workArea.outMs, project.settings.fps).slice(3, 8)} (drag bar to shift, brackets to trim)`}
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    if (!onSetWorkArea) return;
+                    dragStateRef.current = {
+                      kind: 'work-area-move',
+                      startX: e.clientX,
+                      origWorkInMs: workArea.inMs,
+                      origWorkOutMs: workArea.outMs,
+                    };
+                  }}
+                  className="absolute top-0 h-2.5 bg-amber-400/30 border-t-2 border-amber-400 cursor-grab active:cursor-grabbing z-10"
+                >
+                  <button
+                    type="button"
+                    data-testid="work-area-in-handle"
+                    aria-label="Drag Work Area In point"
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      if (!onSetWorkArea) return;
+                      dragStateRef.current = {
+                        kind: 'work-area-in',
+                        startX: e.clientX,
+                        origWorkInMs: workArea.inMs,
+                        origWorkOutMs: workArea.outMs,
+                      };
+                    }}
+                    className="absolute -left-1 -top-[2px] w-2 h-7 bg-amber-400 hover:bg-amber-300 border border-zinc-950 rounded-l-[2px] cursor-ew-resize flex items-center justify-center z-20"
+                  >
+                    <span className="w-px h-3 bg-zinc-950/80" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="work-area-out-handle"
+                    aria-label="Drag Work Area Out point"
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      if (!onSetWorkArea) return;
+                      dragStateRef.current = {
+                        kind: 'work-area-out',
+                        startX: e.clientX,
+                        origWorkInMs: workArea.inMs,
+                        origWorkOutMs: workArea.outMs,
+                      };
+                    }}
+                    className="absolute -right-1 -top-[2px] w-2 h-7 bg-amber-400 hover:bg-amber-300 border border-zinc-950 rounded-r-[2px] cursor-ew-resize flex items-center justify-center z-20"
+                  >
+                    <span className="w-px h-3 bg-zinc-950/80" />
+                  </button>
+                </div>
+              )}
               {project.markers.map((mk) => (
                 <button
                   key={mk.id}
@@ -2066,6 +2260,29 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 </div>
               );
             })}
+
+            {/* Work Area Out-of-Range Dimming Overlays */}
+            {workArea && (
+              <>
+                {workArea.inMs > 0 && (
+                  <div
+                    data-testid="work-area-dim-left"
+                    style={{ left: '0px', width: `${msToPx(workArea.inMs)}px` }}
+                    className="absolute top-7 bottom-0 bg-zinc-950/55 border-r border-amber-400/70 pointer-events-none z-10"
+                  />
+                )}
+                {workArea.outMs < durationMs && (
+                  <div
+                    data-testid="work-area-dim-right"
+                    style={{
+                      left: `${msToPx(workArea.outMs)}px`,
+                      width: `${Math.max(0, timelineWidthPx - msToPx(workArea.outMs))}px`,
+                    }}
+                    className="absolute top-7 bottom-0 bg-zinc-950/55 border-l border-amber-400/70 pointer-events-none z-10"
+                  />
+                )}
+              </>
+            )}
 
             {/* Shared Magnetic Alignment Guideline & Snap Indicator (Moves, Trims, Keyframes) */}
             {snapGuide && (

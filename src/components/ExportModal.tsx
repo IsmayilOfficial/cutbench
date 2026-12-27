@@ -8,6 +8,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { resolveExportRangeMs, type WorkAreaRange } from '../core/timeline';
 import type { ExportConfig, ExportJob } from '../core/types';
 import { type CodecSupportSummary, detectCodecSupport } from '../engine/webcodecsExporter';
 
@@ -17,6 +18,8 @@ interface ExportModalProps {
   defaultWidth: number;
   defaultHeight: number;
   defaultFps: 24 | 30 | 60;
+  projectDurationMs: number;
+  workArea: WorkAreaRange | null;
   jobs: ExportJob[];
   onStartExport: (config: ExportConfig) => void;
   onCancelJob: (jobId: string) => void;
@@ -35,6 +38,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   defaultWidth,
   defaultHeight,
   defaultFps,
+  projectDurationMs,
+  workArea,
   jobs,
   onStartExport,
   onCancelJob,
@@ -52,9 +57,27 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [bitrateMbps, setBitrateMbps] = React.useState(18);
   const [normalizeLufs, setNormalizeLufs] = React.useState(true);
   const [targetLufs, setTargetLufs] = React.useState<-14 | -16>(-14);
+  const [rangeMode, setRangeMode] = React.useState<'full' | 'work-area' | 'custom'>(
+    workArea ? 'work-area' : 'full'
+  );
+  const [customStartSec, setCustomStartSec] = React.useState(0);
+  const [customEndSec, setCustomEndSec] = React.useState(
+    Number((Math.max(1000, projectDurationMs) / 1000).toFixed(2))
+  );
+  const [gifFps, setGifFps] = React.useState<8 | 10 | 12 | 15 | 24>(12);
+  const [gifWidth, setGifWidth] = React.useState<320 | 480 | 640 | 720>(480);
+  const [gifLoop, setGifLoop] = React.useState(true);
 
   React.useEffect(() => {
     if (!isOpen) return;
+    if (workArea) {
+      setRangeMode('work-area');
+      setCustomStartSec(Number((workArea.inMs / 1000).toFixed(2)));
+      setCustomEndSec(Number((workArea.outMs / 1000).toFixed(2)));
+    } else {
+      setRangeMode((prev) => (prev === 'work-area' ? 'full' : prev));
+      setCustomEndSec(Number((Math.max(1000, projectDurationMs) / 1000).toFixed(2)));
+    }
     void detectCodecSupport().then((sup) => {
       setCodecSupport(sup);
       if (!sup.webcodecsVideoMp4 && sup.webcodecsVideoWebm) {
@@ -62,7 +85,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         setCodecLabel((prev) => (prev === 'H.264 (NVENC/MF)' ? 'VP9 / WebM' : prev));
       }
     });
-  }, [isOpen]);
+  }, [isOpen, workArea, projectDurationMs]);
 
   React.useEffect(() => {
     setWidth(defaultWidth);
@@ -103,6 +126,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   };
 
   const isVideoFormat = format === 'video-mp4' || format === 'video-webm';
+  const resolvedRange = resolveExportRangeMs(
+    projectDurationMs,
+    workArea?.inMs ?? null,
+    workArea?.outMs ?? null,
+    rangeMode,
+    Math.round(customStartSec * 1000),
+    Math.round(customEndSec * 1000)
+  );
+  const estimatedFrames =
+    format === 'image-gif'
+      ? Math.min(300, Math.max(2, Math.round((resolvedRange.durationMs / 1000) * gifFps)))
+      : Math.max(1, Math.round((resolvedRange.durationMs / 1000) * fps));
 
   return (
     <div
@@ -271,6 +306,124 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           </div>
 
+          {/* Export Range Selector */}
+          {format !== 'still-png' && (
+            <div className="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">Export Range</span>
+                <span
+                  data-testid="export-range-summary"
+                  className="font-mono-tabular text-[11px] text-amber-500"
+                >
+                  {(resolvedRange.startMs / 1000).toFixed(2)}s – {(resolvedRange.endMs / 1000).toFixed(2)}s ({(resolvedRange.durationMs / 1000).toFixed(2)}s · {estimatedFrames}f)
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    ['full', 'Full Timeline', false],
+                    ['work-area', 'Work Area (I/O)', !workArea],
+                    ['custom', 'Custom Range', false],
+                  ] as const
+                ).map(([id, label, isDisabled]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    data-testid={`export-range-${id}`}
+                    disabled={isDisabled}
+                    onClick={() => setRangeMode(id)}
+                    className={`py-1.5 px-2 rounded border text-[11px] font-medium disabled:opacity-40 transition-colors ${
+                      rangeMode === id
+                        ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                        : 'border-zinc-200 dark:border-zinc-800 hover:border-zinc-400'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {rangeMode === 'custom' && (
+                <div className="grid grid-cols-2 gap-3 pt-1">
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-zinc-500">Start (seconds)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={Math.max(0, projectDurationMs / 1000 - 0.1)}
+                      step={0.1}
+                      value={customStartSec}
+                      onChange={(e) => setCustomStartSec(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-full px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 font-mono-tabular"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-zinc-500">End (seconds)</span>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={projectDurationMs / 1000}
+                      step={0.1}
+                      value={customEndSec}
+                      onChange={(e) =>
+                        setCustomEndSec(
+                          Math.max(0.1, Math.min(projectDurationMs / 1000, Number(e.target.value) || 0.1))
+                        )
+                      }
+                      className="w-full px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 font-mono-tabular"
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Configurable GIF Settings */}
+          {format === 'image-gif' && (
+            <div
+              data-testid="export-gif-options"
+              className="p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 grid grid-cols-3 gap-3 items-end"
+            >
+              <label className="space-y-1">
+                <span className="text-[10px] font-medium text-zinc-500">GIF Frame Rate</span>
+                <select
+                  aria-label="GIF Frame Rate"
+                  value={gifFps}
+                  onChange={(e) => setGifFps(Number(e.target.value) as 8 | 10 | 12 | 15 | 24)}
+                  className="w-full px-2 py-1.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 font-mono-tabular"
+                >
+                  <option value={8}>8 fps</option>
+                  <option value={10}>10 fps</option>
+                  <option value={12}>12 fps</option>
+                  <option value={15}>15 fps</option>
+                  <option value={24}>24 fps</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[10px] font-medium text-zinc-500">GIF Max Width</span>
+                <select
+                  aria-label="GIF Max Width"
+                  value={gifWidth}
+                  onChange={(e) => setGifWidth(Number(e.target.value) as 320 | 480 | 640 | 720)}
+                  className="w-full px-2 py-1.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 font-mono-tabular"
+                >
+                  <option value={320}>320 px</option>
+                  <option value={480}>480 px</option>
+                  <option value={640}>640 px</option>
+                  <option value={720}>720 px</option>
+                </select>
+              </label>
+              <label className="flex items-center gap-2 pb-1.5">
+                <input
+                  type="checkbox"
+                  checked={gifLoop}
+                  onChange={(e) => setGifLoop(e.target.checked)}
+                  className="accent-amber-500"
+                />
+                <span>Loop forever</span>
+              </label>
+            </div>
+          )}
+
           <div className="flex items-center justify-between p-3 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950">
             <label className="flex items-center gap-2">
               <input
@@ -417,6 +570,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 bitrateMbps,
                 normalizeLufs,
                 targetLufs,
+                rangeMode,
+                rangeStartMs: rangeMode === 'custom' ? Math.round(customStartSec * 1000) : undefined,
+                rangeEndMs: rangeMode === 'custom' ? Math.round(customEndSec * 1000) : undefined,
+                gifFps: format === 'image-gif' ? gifFps : undefined,
+                gifWidth: format === 'image-gif' ? gifWidth : undefined,
+                gifLoop: format === 'image-gif' ? gifLoop : undefined,
               })
             }
             className="px-4 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold flex items-center gap-1.5"

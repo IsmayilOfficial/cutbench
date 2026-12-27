@@ -5,6 +5,7 @@ import type {
   MixerMeterSnapshot,
   StereoMeterReading,
 } from '../engine/audioEngine';
+import { clampEqDb, hasActiveTrackEq } from '../core/audioMix';
 import type { CutbenchProject, Track } from '../core/types';
 
 interface AudioMixerPanelProps {
@@ -52,6 +53,12 @@ function formatPan(pan: number): string {
   const pct = Math.round(pan * 100);
   if (Math.abs(pct) < 2) return 'C';
   return pct < 0 ? `L${Math.abs(pct)}` : `R${pct}`;
+}
+
+function formatEqDb(db: number | undefined): string {
+  const v = clampEqDb(db);
+  if (Math.abs(v) < 0.1) return '0';
+  return `${v > 0 ? '+' : ''}${Number.isInteger(v) ? v : v.toFixed(1)}`;
 }
 
 /**
@@ -531,6 +538,53 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
                     {formatPan(tr.pan)}
                   </span>
                 </div>
+
+                {/* Compact 3-Band EQ */}
+                <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-zinc-100 dark:border-zinc-800/80 text-[9px]">
+                  {(
+                    [
+                      { key: 'eqLowDb', label: 'LO', value: clampEqDb(tr.eqLowDb) },
+                      { key: 'eqMidDb', label: 'MID', value: clampEqDb(tr.eqMidDb) },
+                      { key: 'eqHighDb', label: 'HI', value: clampEqDb(tr.eqHighDb) },
+                    ] as const
+                  ).map((band) => {
+                    const active = Math.abs(band.value) > 0.05;
+                    return (
+                      <div key={band.key} className="space-y-0.5 min-w-0">
+                        <div className="flex items-center justify-between">
+                          <span className={active ? 'text-amber-500 font-semibold' : 'text-zinc-500'}>
+                            {band.label}
+                          </span>
+                          <span
+                            className={`font-mono-tabular ${
+                              active ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-400'
+                            }`}
+                          >
+                            {formatEqDb(band.value)}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-12}
+                          max={12}
+                          step={0.5}
+                          value={band.value}
+                          onDoubleClick={() =>
+                            onUpdateTrack(tr.id, (t) => ({ ...t, [band.key]: 0 }))
+                          }
+                          onChange={(e) =>
+                            onUpdateTrack(tr.id, (t) => ({
+                              ...t,
+                              [band.key]: Number(e.target.value),
+                            }))
+                          }
+                          aria-label={`${tr.name} EQ ${band.label}`}
+                          className="w-full accent-amber-500 h-1"
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             );
           })}
@@ -743,7 +797,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
                 </div>
 
                 {/* Stereo Pan */}
-                <div className="px-2 pt-1.5 pb-1 space-y-0.5">
+                <div className="px-2 pt-1 pb-0.5 space-y-0.5">
                   <div className="flex items-center justify-between text-[9px] text-zinc-500">
                     <span>L</span>
                     <span className="font-mono-tabular font-medium text-zinc-700 dark:text-zinc-300">
@@ -767,8 +821,64 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
                   />
                 </div>
 
+                {/* Compact 3-Band EQ Strip */}
+                <div
+                  className={`px-2 py-1 border-y space-y-0.5 ${
+                    hasActiveTrackEq(tr.eqLowDb, tr.eqMidDb, tr.eqHighDb)
+                      ? 'border-amber-500/30 bg-amber-500/5'
+                      : 'border-zinc-100 dark:border-zinc-800/80'
+                  }`}
+                >
+                  {(
+                    [
+                      { key: 'eqLowDb', label: 'LO', value: clampEqDb(tr.eqLowDb) },
+                      { key: 'eqMidDb', label: 'MID', value: clampEqDb(tr.eqMidDb) },
+                      { key: 'eqHighDb', label: 'HI', value: clampEqDb(tr.eqHighDb) },
+                    ] as const
+                  ).map((band) => {
+                    const active = Math.abs(band.value) > 0.05;
+                    return (
+                      <div key={band.key} className="flex items-center gap-1 text-[8px]">
+                        <span
+                          className={`w-5 shrink-0 font-semibold ${
+                            active ? 'text-amber-500' : 'text-zinc-500'
+                          }`}
+                        >
+                          {band.label}
+                        </span>
+                        <input
+                          type="range"
+                          min={-12}
+                          max={12}
+                          step={0.5}
+                          value={band.value}
+                          onDoubleClick={() =>
+                            onUpdateTrack(tr.id, (t) => ({ ...t, [band.key]: 0 }))
+                          }
+                          onChange={(e) =>
+                            onUpdateTrack(tr.id, (t) => ({
+                              ...t,
+                              [band.key]: Number(e.target.value),
+                            }))
+                          }
+                          data-testid={`mixer-${band.key}-${tr.id}`}
+                          aria-label={`${tr.name} EQ ${band.label}`}
+                          className="flex-1 min-w-0 accent-amber-500 h-1 cursor-pointer"
+                        />
+                        <span
+                          className={`w-6 text-right font-mono-tabular shrink-0 ${
+                            active ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-400'
+                          }`}
+                        >
+                          {formatEqDb(band.value)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+
                 {/* Vertical Volume Fader + Live Stereo Peak Meter */}
-                <div className="flex-1 min-h-0 px-2 pb-1 pt-1 flex items-stretch justify-center gap-3">
+                <div className="flex-1 min-h-[60px] px-2 pb-1 pt-1 flex items-stretch justify-center gap-3">
                   <div className="relative flex items-center justify-center w-8">
                     <input
                       type="range"
@@ -782,7 +892,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
                       }
                       data-testid={`mixer-fader-${tr.id}`}
                       aria-label={`${tr.name} volume fader`}
-                      className="h-24 w-1.5 cursor-pointer accent-emerald-500"
+                      className="h-16 w-1.5 cursor-pointer accent-emerald-500"
                       style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
                     />
                   </div>

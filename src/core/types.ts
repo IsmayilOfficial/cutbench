@@ -203,6 +203,9 @@ export interface Track {
   locked: boolean;
   volumeDb: number;
   pan: number; // -1..1
+  eqLowDb?: number; // -12..+12 dB low shelf (120 Hz)
+  eqMidDb?: number; // -12..+12 dB peaking (1 kHz)
+  eqHighDb?: number; // -12..+12 dB high shelf (6 kHz)
   heightMode: TrackHeightMode;
 }
 
@@ -270,6 +273,8 @@ export interface ProjectSettings {
   autoDucking: boolean;
   masterVolumeDb?: number;
   masterMuted?: boolean;
+  workAreaInMs?: number | null;
+  workAreaOutMs?: number | null;
 }
 
 export interface CutbenchProject {
@@ -330,6 +335,12 @@ export interface ExportConfig {
   bitrateMbps: number;
   normalizeLufs: boolean;
   targetLufs: -14 | -16;
+  rangeMode?: 'full' | 'work-area' | 'custom';
+  rangeStartMs?: number;
+  rangeEndMs?: number;
+  gifFps?: 8 | 10 | 12 | 15 | 24;
+  gifWidth?: 320 | 480 | 640 | 720;
+  gifLoop?: boolean;
 }
 
 export interface ExportJob {

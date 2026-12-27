@@ -1,9 +1,15 @@
 import {
   applyLufsNormalization,
   clampClipFades,
+  clampEqDb,
+  computeDuckIntervals,
   computeFadeEnvelope,
   type DecodedChannelPair,
+  DUCK_RAMP_MS,
   encodeWavFromStereoPcm,
+  ENHANCE_SPEECH_SPEC,
+  EQ_BANDS,
+  evaluateDuckScaleAtTime,
   mixProjectAudioBuffers,
 } from '../core/audioMix';
 import { isSafeMediaUrl } from '../core/timeline';
@@ -35,6 +41,9 @@ export interface MixerMeterSnapshot {
 }
 
 interface TrackAudioBus {
+  eqLow: BiquadFilterNode | null;
+  eqMid: BiquadFilterNode | null;
+  eqHigh: BiquadFilterNode | null;
   gain: GainNode;
   panner: StereoPannerNode | null;
   splitter: ChannelSplitterNode | null;
@@ -185,6 +194,32 @@ export class CutbenchAudioEngine {
 
     const master = this.ensureMasterBus(ctx);
     const gain = ctx.createGain();
+    let eqLow: BiquadFilterNode | null = null;
+    let eqMid: BiquadFilterNode | null = null;
+    let eqHigh: BiquadFilterNode | null = null;
+
+    if (typeof ctx.createBiquadFilter === 'function') {
+      eqLow = ctx.createBiquadFilter();
+      eqLow.type = 'lowshelf';
+      eqLow.frequency.value = EQ_BANDS.low.freqHz;
+      eqLow.gain.value = clampEqDb(track.eqLowDb);
+
+      eqMid = ctx.createBiquadFilter();
+      eqMid.type = 'peaking';
+      eqMid.frequency.value = EQ_BANDS.mid.freqHz;
+      eqMid.Q.value = EQ_BANDS.mid.q;
+      eqMid.gain.value = clampEqDb(track.eqMidDb);
+
+      eqHigh = ctx.createBiquadFilter();
+      eqHigh.type = 'highshelf';
+      eqHigh.frequency.value = EQ_BANDS.high.freqHz;
+      eqHigh.gain.value = clampEqDb(track.eqHighDb);
+
+      eqLow.connect(eqMid);
+      eqMid.connect(eqHigh);
+      eqHigh.connect(gain);
+    }
+
     const panner = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
     const analyserL = ctx.createAnalyser();
     analyserL.fftSize = 256;
@@ -210,7 +245,16 @@ export class CutbenchAudioEngine {
       gain.connect(analyserL);
     }
 
-    const bus: TrackAudioBus = { gain, panner, splitter, analyserL, analyserR };
+    const bus: TrackAudioBus = {
+      eqLow,
+      eqMid,
+      eqHigh,
+      gain,
+      panner,
+      splitter,
+      analyserL,
+      analyserR,
+    };
     this.trackBuses.set(track.id, bus);
     return bus;
   }
@@ -261,6 +305,15 @@ export class CutbenchAudioEngine {
       bus.gain.gain.setTargetAtTime(targetGain, now, 0.015);
       if (bus.panner) {
         bus.panner.pan.setTargetAtTime(Math.max(-1, Math.min(1, track.pan)), now, 0.015);
+      }
+      if (bus.eqLow) {
+        bus.eqLow.gain.setTargetAtTime(clampEqDb(track.eqLowDb), now, 0.015);
+      }
+      if (bus.eqMid) {
+        bus.eqMid.gain.setTargetAtTime(clampEqDb(track.eqMidDb), now, 0.015);
+      }
+      if (bus.eqHigh) {
+        bus.eqHigh.gain.setTargetAtTime(clampEqDb(track.eqHighDb), now, 0.015);
       }
     }
   }
@@ -349,7 +402,9 @@ export class CutbenchAudioEngine {
           Math.floor(localFrac * asset.waveformPeaks.length)
         );
         const raw = Math.max(0, asset.waveformPeaks[peakIdx] ?? 0);
-        const duckScale = project.settings.autoDucking && clip.audio.duckTarget ? 0.45 : 1;
+        const duckIntervals = computeDuckIntervals(project, clip);
+        const duckScale =
+          duckIntervals.length > 0 ? evaluateDuckScaleAtTime(duckIntervals, playheadMs) : 1;
         const fadeEnv = computeFadeEnvelope(
           playheadMs - clip.startMs,
           clip.durationMs,
@@ -524,11 +579,30 @@ export class CutbenchAudioEngine {
       source.playbackRate.value = Math.max(0.25, Math.min(4, clip.speed.rate));
 
       const clipGain = ctx.createGain();
-      const duckScale = project.settings.autoDucking && clip.audio.duckTarget ? 0.45 : 1;
-      const baseGain = Math.max(0, Math.min(4, dbToGain(clip.audio.volumeDb) * duckScale));
+      const baseGain = Math.max(0, Math.min(4, dbToGain(clip.audio.volumeDb)));
+      const trackInput: AudioNode = trackBus.eqLow ?? trackBus.gain;
 
-      source.connect(clipGain);
-      clipGain.connect(trackBus.gain);
+      const clipNodes: AudioNode[] = [source, clipGain];
+      if (clip.audio.enhanceSpeech && typeof ctx.createBiquadFilter === 'function') {
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'highpass';
+        hp.frequency.value = ENHANCE_SPEECH_SPEC.highpassFreqHz;
+        hp.Q.value = ENHANCE_SPEECH_SPEC.highpassQ;
+
+        const presence = ctx.createBiquadFilter();
+        presence.type = 'peaking';
+        presence.frequency.value = ENHANCE_SPEECH_SPEC.presenceFreqHz;
+        presence.Q.value = ENHANCE_SPEECH_SPEC.presenceQ;
+        presence.gain.value = ENHANCE_SPEECH_SPEC.presenceGainDb;
+
+        source.connect(hp);
+        hp.connect(presence);
+        presence.connect(clipGain);
+        clipNodes.push(hp, presence);
+      } else {
+        source.connect(clipGain);
+      }
+      clipGain.connect(trackInput);
 
       const whenOffsetSec = Math.max(0, (clip.startMs - startTimeMs) / 1000);
       const offsetIntoClipMs = Math.max(0, startTimeMs - clip.startMs);
@@ -543,43 +617,63 @@ export class CutbenchAudioEngine {
       );
 
       const clipPlayStartAt = ctx.currentTime + whenOffsetSec;
-      const clipPlayEndAt = clipPlayStartAt + playDurationSec;
+      const activeStartMs = Math.max(startTimeMs, clip.startMs);
+      const activeEndMs = clipEnd;
       const clampedFades = clampClipFades(
         clip.audio.fadeInMs,
         clip.audio.fadeOutMs,
         clip.durationMs
       );
+      const duckIntervals = computeDuckIntervals(project, clip, activeStartMs, activeEndMs);
 
-      if (clampedFades.fadeInMs <= 0 && clampedFades.fadeOutMs <= 0) {
+      if (
+        clampedFades.fadeInMs <= 0 &&
+        clampedFades.fadeOutMs <= 0 &&
+        duckIntervals.length === 0
+      ) {
         clipGain.gain.setValueAtTime(baseGain, clipPlayStartAt);
       } else {
-        const startEnv = computeFadeEnvelope(
-          offsetIntoClipMs,
-          clip.durationMs,
-          clampedFades.fadeInMs,
-          clampedFades.fadeOutMs
-        );
-        clipGain.gain.setValueAtTime(baseGain * startEnv, clipPlayStartAt);
-
-        if (clampedFades.fadeInMs > 0 && offsetIntoClipMs < clampedFades.fadeInMs) {
-          const fadeInEndAt =
-            clipPlayStartAt + (clampedFades.fadeInMs - offsetIntoClipMs) / 1000;
-          clipGain.gain.linearRampToValueAtTime(baseGain, fadeInEndAt);
+        // Schedule piecewise linear fade × smart-ducking envelope points without ramp conflicts
+        const knots = new Set<number>([activeStartMs, activeEndMs]);
+        if (clampedFades.fadeInMs > 0) {
+          const t = clip.startMs + clampedFades.fadeInMs;
+          if (t > activeStartMs && t < activeEndMs) knots.add(t);
         }
-
         if (clampedFades.fadeOutMs > 0) {
-          const fadeOutStartMs = clip.durationMs - clampedFades.fadeOutMs;
-          if (offsetIntoClipMs < fadeOutStartMs) {
-            const fadeOutStartAt =
-              clipPlayStartAt + (fadeOutStartMs - offsetIntoClipMs) / 1000;
-            clipGain.gain.setValueAtTime(baseGain, fadeOutStartAt);
-          }
-          clipGain.gain.linearRampToValueAtTime(0, clipPlayEndAt);
+          const t = clipEnd - clampedFades.fadeOutMs;
+          if (t > activeStartMs && t < activeEndMs) knots.add(t);
         }
+        for (const [s, e] of duckIntervals) {
+          for (const t of [s - DUCK_RAMP_MS, s, e, e + DUCK_RAMP_MS]) {
+            if (t > activeStartMs && t < activeEndMs) knots.add(t);
+          }
+        }
+        const sortedKnots = Array.from(knots).sort((a, b) => a - b);
+
+        sortedKnots.forEach((globalMs, idx) => {
+          const localMs = globalMs - clip.startMs;
+          const fadeEnv = computeFadeEnvelope(
+            localMs,
+            clip.durationMs,
+            clampedFades.fadeInMs,
+            clampedFades.fadeOutMs
+          );
+          const duckScale =
+            duckIntervals.length > 0
+              ? evaluateDuckScaleAtTime(duckIntervals, globalMs)
+              : 1;
+          const val = Math.max(0, baseGain * fadeEnv * duckScale);
+          const atTime = clipPlayStartAt + (globalMs - activeStartMs) / 1000;
+          if (idx === 0) {
+            clipGain.gain.setValueAtTime(val, atTime);
+          } else {
+            clipGain.gain.linearRampToValueAtTime(val, atTime);
+          }
+        });
       }
 
       source.start(clipPlayStartAt, sourceOffsetSec, playDurationSec);
-      this.activeSources.push(source, clipGain);
+      this.activeSources.push(...clipNodes);
     }
   }
 
@@ -654,7 +748,8 @@ export async function renderMixedProjectAudio(
   project: CutbenchProject,
   durationMs: number,
   normalizeLufs: boolean,
-  targetLufs: -14 | -16
+  targetLufs: -14 | -16,
+  startOffsetMs = 0
 ): Promise<{
   left: Float32Array;
   right: Float32Array;
@@ -698,7 +793,7 @@ export async function renderMixedProjectAudio(
     }
   }
 
-  const mix = mixProjectAudioBuffers(project, durationMs, decodedMap, sampleRate);
+  const mix = mixProjectAudioBuffers(project, durationMs, decodedMap, sampleRate, startOffsetMs);
   if (normalizeLufs) {
     const stats = applyLufsNormalization(mix.left, mix.right, sampleRate, targetLufs);
     return {
@@ -726,9 +821,16 @@ export async function encodeMixedWavFromProject(
   project: CutbenchProject,
   durationMs: number,
   normalizeLufs = true,
-  targetLufs: -14 | -16 = -14
+  targetLufs: -14 | -16 = -14,
+  startOffsetMs = 0
 ): Promise<Blob> {
-  const mix = await renderMixedProjectAudio(project, durationMs, normalizeLufs, targetLufs);
+  const mix = await renderMixedProjectAudio(
+    project,
+    durationMs,
+    normalizeLufs,
+    targetLufs,
+    startOffsetMs
+  );
   return encodeWavFromStereoPcm(mix.left, mix.right, mix.sampleRate);
 }
 

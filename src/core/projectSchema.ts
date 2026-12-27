@@ -42,6 +42,8 @@ export const CUTBENCH_PROJECT_JSON_SCHEMA = {
         autoDucking: { type: 'boolean' },
         masterVolumeDb: { type: 'number', minimum: -48, maximum: 12 },
         masterMuted: { type: 'boolean' },
+        workAreaInMs: { type: ['number', 'null'], minimum: 0 },
+        workAreaOutMs: { type: ['number', 'null'], minimum: 0 },
       },
     },
     mediaBin: {
@@ -88,6 +90,9 @@ export const CUTBENCH_PROJECT_JSON_SCHEMA = {
           locked: { type: 'boolean' },
           volumeDb: { type: 'number' },
           pan: { type: 'number', minimum: -1, maximum: 1 },
+          eqLowDb: { type: 'number', minimum: -12, maximum: 12 },
+          eqMidDb: { type: 'number', minimum: -12, maximum: 12 },
+          eqHighDb: { type: 'number', minimum: -12, maximum: 12 },
           heightMode: { type: 'string', enum: ['compact', 'standard', 'expanded'] },
         },
       },

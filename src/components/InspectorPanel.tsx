@@ -15,6 +15,12 @@ import {
   Volume2,
   Wand2,
 } from 'lucide-react';
+import {
+  clampEqDb,
+  computeEqResponseDb,
+  hasActiveTrackEq,
+  TRACK_EQ_PRESETS,
+} from '../core/audioMix';
 import { CHROMA_KEY_PRESETS } from '../core/chromaKey';
 import { BUILTIN_LUTS, createDefaultKeying } from '../core/defaults';
 import { evaluateKeyframes } from '../core/keyframes';
@@ -1675,7 +1681,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             <label className="flex items-center justify-between pt-1">
-              <span className="text-zinc-500">Enhance Speech (On-Device)</span>
+              <div>
+                <div className="text-zinc-700 dark:text-zinc-200">Enhance Speech</div>
+                <div className="text-[10px] text-zinc-500 font-mono-tabular">
+                  90 Hz HP + 3.2 kHz Clarity
+                </div>
+              </div>
               <input
                 type="checkbox"
                 checked={selectedClip.audio.enhanceSpeech}
@@ -1690,7 +1701,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </label>
 
             <label className="flex items-center justify-between">
-              <span className="text-zinc-500">Auto-Duck Under Voice</span>
+              <div>
+                <div className="text-zinc-700 dark:text-zinc-200">Auto-Duck Under Voice</div>
+                <div className="text-[10px] text-zinc-500">
+                  Ducks music during overlapping speech
+                </div>
+              </div>
               <input
                 type="checkbox"
                 checked={project.settings.autoDucking}
@@ -1703,6 +1719,192 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 className="accent-amber-500"
               />
             </label>
+
+            {(() => {
+              const clipTrack = project.tracks.find((t) => t.id === selectedClip.trackId);
+              if (!clipTrack || (clipTrack.kind !== 'audio' && clipTrack.kind !== 'video')) {
+                return null;
+              }
+              const low = clampEqDb(clipTrack.eqLowDb);
+              const mid = clampEqDb(clipTrack.eqMidDb);
+              const high = clampEqDb(clipTrack.eqHighDb);
+              const eqActive = hasActiveTrackEq(low, mid, high);
+
+              const width = 220;
+              const height = 56;
+              const minLog = Math.log10(30);
+              const maxLog = Math.log10(18000);
+              const samples = 44;
+              const points: string[] = [];
+              for (let i = 0; i <= samples; i++) {
+                const frac = i / samples;
+                const freq = Math.pow(10, minLog + frac * (maxLog - minLog));
+                const db = computeEqResponseDb(freq, low, mid, high, project.settings.sampleRate);
+                const x = (frac * width).toFixed(1);
+                const y = (height / 2 - (Math.max(-14, Math.min(14, db)) / 14) * (height / 2 - 4)).toFixed(1);
+                points.push(`${x},${y}`);
+              }
+              const polyline = points.join(' ');
+              const fillPath = `M0,${height / 2} L${points.join(' L')} L${width},${height / 2} Z`;
+
+              return (
+                <div
+                  className="p-2.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/70 space-y-2"
+                  data-testid="inspector-track-eq"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold truncate">
+                      Track EQ · {clipTrack.name}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!eqActive}
+                      onClick={() =>
+                        onUpdateProjectSettings((p) => ({
+                          ...p,
+                          tracks: p.tracks.map((t) =>
+                            t.id === clipTrack.id
+                              ? { ...t, eqLowDb: 0, eqMidDb: 0, eqHighDb: 0 }
+                              : t
+                          ),
+                        }))
+                      }
+                      className="text-[10px] font-medium text-zinc-500 hover:text-amber-500 disabled:opacity-40"
+                    >
+                      Flat
+                    </button>
+                  </div>
+
+                  {/* Mini SVG Frequency Response Curve */}
+                  <svg
+                    viewBox={`0 0 ${width} ${height}`}
+                    className="w-full h-14 rounded bg-zinc-100 dark:bg-zinc-900/90 border border-zinc-200/80 dark:border-zinc-800"
+                    aria-label="Track 3-band EQ response curve"
+                  >
+                    <line
+                      x1={0}
+                      y1={height / 2}
+                      x2={width}
+                      y2={height / 2}
+                      stroke="currentColor"
+                      strokeOpacity={0.2}
+                      strokeDasharray="3 3"
+                    />
+                    {[120, 1000, 6000].map((hz) => {
+                      const gx = ((Math.log10(hz) - minLog) / (maxLog - minLog)) * width;
+                      return (
+                        <line
+                          key={hz}
+                          x1={gx}
+                          y1={0}
+                          x2={gx}
+                          y2={height}
+                          stroke="currentColor"
+                          strokeOpacity={0.1}
+                        />
+                      );
+                    })}
+                    <path d={fillPath} fill={eqActive ? 'rgba(245,158,11,0.16)' : 'rgba(113,113,122,0.12)'} />
+                    <polyline
+                      points={polyline}
+                      fill="none"
+                      stroke={eqActive ? '#f59e0b' : '#71717a'}
+                      strokeWidth={1.75}
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+
+                  {/* Preset Buttons */}
+                  <div className="grid grid-cols-4 gap-1">
+                    {TRACK_EQ_PRESETS.map((preset) => {
+                      const isMatch =
+                        Math.abs(low - preset.eqLowDb) < 0.05 &&
+                        Math.abs(mid - preset.eqMidDb) < 0.05 &&
+                        Math.abs(high - preset.eqHighDb) < 0.05;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() =>
+                            onUpdateProjectSettings((p) => ({
+                              ...p,
+                              tracks: p.tracks.map((t) =>
+                                t.id === clipTrack.id
+                                  ? {
+                                      ...t,
+                                      eqLowDb: preset.eqLowDb,
+                                      eqMidDb: preset.eqMidDb,
+                                      eqHighDb: preset.eqHighDb,
+                                    }
+                                  : t
+                              ),
+                            }))
+                          }
+                          className={`py-0.5 rounded border text-[10px] font-medium transition-colors ${
+                            isMatch
+                              ? 'border-amber-500 bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                              : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Band Sliders */}
+                  <div className="space-y-1.5 text-[10px]">
+                    {(
+                      [
+                        { key: 'eqLowDb', label: 'Low', freq: '120 Hz', value: low },
+                        { key: 'eqMidDb', label: 'Mid', freq: '1 kHz', value: mid },
+                        { key: 'eqHighDb', label: 'High', freq: '6 kHz', value: high },
+                      ] as const
+                    ).map((band) => (
+                      <div key={band.key} className="flex items-center gap-2">
+                        <span className="w-16 shrink-0 text-zinc-500">
+                          {band.label}{' '}
+                          <span className="text-[9px] text-zinc-400 font-mono-tabular">
+                            {band.freq}
+                          </span>
+                        </span>
+                        <input
+                          type="range"
+                          min={-12}
+                          max={12}
+                          step={0.5}
+                          value={band.value}
+                          onDoubleClick={() =>
+                            onUpdateProjectSettings((p) => ({
+                              ...p,
+                              tracks: p.tracks.map((t) =>
+                                t.id === clipTrack.id ? { ...t, [band.key]: 0 } : t
+                              ),
+                            }))
+                          }
+                          onChange={(e) =>
+                            onUpdateProjectSettings((p) => ({
+                              ...p,
+                              tracks: p.tracks.map((t) =>
+                                t.id === clipTrack.id
+                                  ? { ...t, [band.key]: Number(e.target.value) }
+                                  : t
+                              ),
+                            }))
+                          }
+                          aria-label={`${clipTrack.name} ${band.label} EQ`}
+                          className="flex-1 min-w-0 accent-amber-500 h-1"
+                        />
+                        <span className="w-11 text-right font-mono-tabular text-zinc-700 dark:text-zinc-300 shrink-0">
+                          {band.value > 0 ? '+' : ''}
+                          {Number.isInteger(band.value) ? band.value : band.value.toFixed(1)} dB
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
 
             <AudioMixerPanel
               project={project}
@@ -1739,7 +1941,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   settings: { ...p.settings, masterVolumeDb: 0, masterMuted: false },
                   tracks: p.tracks.map((t) =>
                     t.kind === 'audio' || t.kind === 'video'
-                      ? { ...t, volumeDb: 0, pan: 0, muted: false, solo: false }
+                      ? {
+                          ...t,
+                          volumeDb: 0,
+                          pan: 0,
+                          eqLowDb: 0,
+                          eqMidDb: 0,
+                          eqHighDb: 0,
+                          muted: false,
+                          solo: false,
+                        }
                       : t
                   ),
                 }))

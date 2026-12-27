@@ -1,5 +1,5 @@
 import { encodeGif89a, type GifFrameInput } from '../core/gifEncoder';
-import { getProjectDurationMs } from '../core/timeline';
+import { getProjectDurationMs, resolveExportRangeMs } from '../core/timeline';
 import type { CutbenchProject, ExportConfig } from '../core/types';
 import { encodeMixedWavFromProject } from './audioEngine';
 import { type MediaElementCache, renderProjectFrame } from './compositor';
@@ -21,7 +21,17 @@ export async function runExportJob(
   signal: AbortSignal
 ): Promise<ExportResult> {
   const safeBase = project.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'cutbench-export';
-  const durationMs = getProjectDurationMs(project.clips);
+  const projectDurationMs = getProjectDurationMs(project.clips);
+  const range = resolveExportRangeMs(
+    projectDurationMs,
+    project.settings.workAreaInMs,
+    project.settings.workAreaOutMs,
+    config.rangeMode,
+    config.rangeStartMs,
+    config.rangeEndMs
+  );
+  const rangeSuffix = range.isSubRange ? '-range' : '';
+  const durationMs = range.durationMs;
 
   if (config.format === 'still-png') {
     onProgress(35);
@@ -50,20 +60,21 @@ export async function runExportJob(
       project,
       durationMs,
       config.normalizeLufs,
-      config.targetLufs
+      config.targetLufs,
+      range.startMs
     );
     onProgress(100);
     return {
       blob,
-      filename: `${safeBase}-audio.wav`,
+      filename: `${safeBase}${rangeSuffix}-audio.wav`,
       codecUsed: config.normalizeLufs
-        ? `48 kHz PCM (${config.targetLufs} LUFS)`
+        ? `48 kHz PCM (${config.targetLufs} LUFS)${range.isSubRange ? ` · ${(durationMs / 1000).toFixed(1)}s` : ''}`
         : '48 kHz PCM Unnormalized',
     };
   }
 
   if (config.format === 'image-gif') {
-    const maxW = 480;
+    const maxW = config.gifWidth ?? 480;
     const aspect = config.width / Math.max(1, config.height);
     const gifW = aspect >= 1 ? maxW : Math.max(120, Math.round(maxW * aspect));
     const gifH = aspect >= 1 ? Math.max(120, Math.round(maxW / aspect)) : maxW;
@@ -73,14 +84,16 @@ export async function runExportJob(
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Unable to initialize canvas for GIF export.');
 
-    const gifFps = Math.min(12, config.fps);
-    const exportDurMs = Math.min(durationMs, 8000);
-    const frameCount = Math.max(2, Math.round((exportDurMs / 1000) * gifFps));
+    const gifFps = config.gifFps ?? Math.min(12, config.fps);
+    const gifLoop = config.gifLoop ?? true;
+    const rawFrameCount = Math.max(2, Math.round((durationMs / 1000) * gifFps));
+    const MAX_GIF_FRAMES = 300;
+    const frameCount = Math.min(MAX_GIF_FRAMES, rawFrameCount);
     const frames: GifFrameInput[] = [];
 
     for (let i = 0; i < frameCount; i++) {
       if (signal.aborted) throw new Error('Export cancelled');
-      const tMs = (i / Math.max(1, frameCount - 1)) * exportDurMs;
+      const tMs = range.startMs + (i / Math.max(1, frameCount - 1)) * durationMs;
       renderProjectFrame(ctx, project, tMs, mediaCache, {
         safeZone: 'none',
         preferOriginalSource: true,
@@ -92,12 +105,16 @@ export async function runExportJob(
     }
 
     const delayCs = Math.round(100 / gifFps);
-    const gifBytes = encodeGif89a(frames, delayCs);
+    const gifBytes = encodeGif89a(frames, delayCs, gifLoop);
     onProgress(100);
     return {
       blob: new Blob([gifBytes.buffer as ArrayBuffer], { type: 'image/gif' }),
-      filename: `${safeBase}.gif`,
-      codecUsed: `GIF89a (${gifW}x${gifH} @ ${gifFps}fps)`,
+      filename: `${safeBase}${rangeSuffix}.gif`,
+      codecUsed: `GIF89a (${gifW}x${gifH} @ ${gifFps}fps · ${frameCount}f${gifLoop ? ' · loop' : ''})`,
+      fallbackNotice:
+        rawFrameCount > MAX_GIF_FRAMES
+          ? `Sampled ${MAX_GIF_FRAMES} frames from ${(durationMs / 1000).toFixed(1)}s range to keep memory bounded`
+          : undefined,
     };
   }
 
@@ -107,26 +124,26 @@ export async function runExportJob(
     canvas.height = Math.min(720, config.height);
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Unable to initialize canvas for sequence export.');
-    const frameCount = 8;
+    const frameCount = Math.max(4, Math.min(32, Math.round((durationMs / 1000) * 2)));
     const frames: Array<{ timeMs: number; dataUrl: string }> = [];
     for (let i = 0; i < frameCount; i++) {
       if (signal.aborted) throw new Error('Export cancelled');
-      const t = (i / (frameCount - 1)) * durationMs;
+      const t = range.startMs + (i / Math.max(1, frameCount - 1)) * durationMs;
       renderProjectFrame(ctx, project, t, mediaCache, {
         safeZone: 'none',
         preferOriginalSource: true,
       });
       frames.push({ timeMs: Math.round(t), dataUrl: canvas.toDataURL('image/png') });
       onProgress(Math.round(((i + 1) / frameCount) * 100));
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 12));
     }
-    const blob = new Blob([JSON.stringify({ frames }, null, 2)], {
+    const blob = new Blob([JSON.stringify({ range, frames }, null, 2)], {
       type: 'application/json',
     });
     return {
       blob,
-      filename: `${safeBase}-sequence.json`,
-      codecUsed: 'PNG Sequence Bundle',
+      filename: `${safeBase}${rangeSuffix}-sequence.json`,
+      codecUsed: `PNG Sequence Bundle (${frameCount}f)`,
     };
   }
 
@@ -178,20 +195,20 @@ export async function runExportJob(
     if (e.data.size > 0) chunks.push(e.data);
   };
 
-  const exportDurationMs = Math.min(durationMs, 12000);
+  const exportDurationMs = Math.min(durationMs, 30000);
   const stepMs = 1000 / Math.min(30, config.fps);
   recorder.start(150);
 
-  for (let t = 0; t <= exportDurationMs; t += stepMs) {
+  for (let offset = 0; offset <= exportDurationMs; offset += stepMs) {
     if (signal.aborted) {
       recorder.stop();
       throw new Error('Export cancelled');
     }
-    renderProjectFrame(ctx, project, t, mediaCache, {
+    renderProjectFrame(ctx, project, range.startMs + offset, mediaCache, {
       safeZone: 'none',
       preferOriginalSource: true,
     });
-    onProgress(Math.min(96, Math.round((t / Math.max(1, exportDurationMs)) * 96)));
+    onProgress(Math.min(96, Math.round((offset / Math.max(1, exportDurationMs)) * 96)));
     await new Promise((r) => setTimeout(r, Math.max(16, stepMs * 0.45)));
   }
 
@@ -203,7 +220,7 @@ export async function runExportJob(
   onProgress(100);
   return {
     blob,
-    filename: `${safeBase}.webm`,
+    filename: `${safeBase}${rangeSuffix}.webm`,
     codecUsed: 'MediaRecorder WebM',
     fallbackNotice: 'WebCodecs hardware/software encoder unavailable; fell back to MediaRecorder WebM',
   };

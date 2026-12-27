@@ -42,7 +42,9 @@ import {
   getAspectDimensions,
   getProjectDurationMs,
   makeId,
+  normalizeWorkArea,
   parseSrtToTextClips,
+  setWorkAreaPoint,
   slideClip,
   slipClip,
   snapTimeMs,
@@ -408,16 +410,34 @@ export default function App() {
   }, [project.mediaBin]);
 
   const durationMs = getProjectDurationMs(project.clips);
+  const workArea = React.useMemo(
+    () =>
+      normalizeWorkArea(
+        project.settings.workAreaInMs,
+        project.settings.workAreaOutMs,
+        Math.max(1000, durationMs)
+      ),
+    [project.settings.workAreaInMs, project.settings.workAreaOutMs, durationMs]
+  );
 
-  // Real-time rAF playback loop (supports 0.5x/1x/2x and J/K/L reverse shuttle)
+  // Real-time rAF playback loop (supports 0.5x/1x/2x, J/K/L reverse shuttle, and In/Out loop range)
   React.useEffect(() => {
     if (!isPlaying || playbackRate === 0) {
       audioEngineRef.current?.stopPlayback();
       return;
     }
 
+    const loopStartMs = loopEnabled && workArea ? workArea.inMs : 0;
+    const loopEndMs = loopEnabled && workArea ? workArea.outMs : durationMs;
+
+    let startMs = playheadMs;
+    if (playbackRate > 0 && loopEnabled && workArea && (startMs < loopStartMs || startMs >= loopEndMs - 20)) {
+      startMs = loopStartMs;
+      setPlayheadMs(startMs);
+    }
+
     if (playbackRate > 0) {
-      void audioEngineRef.current?.startPlayback(project, playheadMs);
+      void audioEngineRef.current?.startPlayback(project, startMs);
     } else {
       audioEngineRef.current?.stopPlayback();
     }
@@ -429,18 +449,21 @@ export default function App() {
       lastTs = now;
       setPlayheadMs((prev) => {
         const next = prev + dt;
-        if (next <= 0 && playbackRate < 0) {
-          setIsPlaying(false);
-          setPlaybackRate(1);
-          return 0;
-        }
-        if (next >= durationMs && playbackRate > 0) {
-          if (loopEnabled) {
-            void audioEngineRef.current?.startPlayback(project, 0);
-            return 0;
+        if (next <= loopStartMs && playbackRate < 0) {
+          if (loopEnabled && workArea) {
+            return loopEndMs;
           }
           setIsPlaying(false);
-          return durationMs;
+          setPlaybackRate(1);
+          return Math.max(0, loopStartMs);
+        }
+        if (next >= loopEndMs && playbackRate > 0) {
+          if (loopEnabled) {
+            void audioEngineRef.current?.startPlayback(project, loopStartMs);
+            return loopStartMs;
+          }
+          setIsPlaying(false);
+          return loopEndMs;
         }
         return Math.max(0, Math.min(durationMs, next));
       });
@@ -452,7 +475,7 @@ export default function App() {
       cancelAnimationFrame(rafId);
       audioEngineRef.current?.stopPlayback();
     };
-  }, [isPlaying, playbackRate, durationMs, loopEnabled]);
+  }, [isPlaying, playbackRate, durationMs, loopEnabled, workArea?.inMs, workArea?.outMs]);
 
   const handleSeek = React.useCallback(
     (ms: number) => {
@@ -613,6 +636,74 @@ export default function App() {
       } else if (eventMatchesShortcut(e, shortcuts.export)) {
         e.preventDefault();
         setIsExportOpen(true);
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'i'
+      ) {
+        e.preventDefault();
+        const nextWa = setWorkAreaPoint(
+          project.settings.workAreaInMs,
+          project.settings.workAreaOutMs,
+          'in',
+          playheadMs,
+          Math.max(1000, durationMs)
+        );
+        commitProject(
+          (p) => ({
+            ...p,
+            settings: {
+              ...p.settings,
+              workAreaInMs: nextWa.inMs,
+              workAreaOutMs: nextWa.outMs,
+            },
+          }),
+          'Set Work Area In'
+        );
+        showNotice(`Work Area In set at ${(nextWa.inMs / 1000).toFixed(2)}s`);
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'o'
+      ) {
+        e.preventDefault();
+        const nextWa = setWorkAreaPoint(
+          project.settings.workAreaInMs,
+          project.settings.workAreaOutMs,
+          'out',
+          playheadMs,
+          Math.max(1000, durationMs)
+        );
+        commitProject(
+          (p) => ({
+            ...p,
+            settings: {
+              ...p.settings,
+              workAreaInMs: nextWa.inMs,
+              workAreaOutMs: nextWa.outMs,
+            },
+          }),
+          'Set Work Area Out'
+        );
+        showNotice(`Work Area Out set at ${(nextWa.outMs / 1000).toFixed(2)}s`);
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'x') {
+        e.preventDefault();
+        commitProject(
+          (p) => ({
+            ...p,
+            settings: {
+              ...p.settings,
+              workAreaInMs: null,
+              workAreaOutMs: null,
+            },
+          }),
+          'Clear Work Area'
+        );
+        showNotice('Cleared Work Area');
       }
     };
 
@@ -621,13 +712,17 @@ export default function App() {
   }, [
     shortcuts,
     isPlaying,
+    durationMs,
     project.settings.fps,
+    project.settings.workAreaInMs,
+    project.settings.workAreaOutMs,
     handleSplitAtPlayhead,
     handleCopySelectedClip,
     handlePasteClipAtPlayhead,
     handleDeleteSelected,
     handleSeek,
     commitProject,
+    showNotice,
     playheadMs,
   ]);
 
@@ -1684,11 +1779,20 @@ export default function App() {
               settings: { ...p.settings, masterVolumeDb: 0, masterMuted: false },
               tracks: p.tracks.map((t) =>
                 t.kind === 'audio' || t.kind === 'video'
-                  ? { ...t, volumeDb: 0, pan: 0, muted: false, solo: false }
+                  ? {
+                      ...t,
+                      volumeDb: 0,
+                      pan: 0,
+                      eqLowDb: 0,
+                      eqMidDb: 0,
+                      eqHighDb: 0,
+                      muted: false,
+                      solo: false,
+                    }
                   : t
               ),
             }), 'Reset Audio Mix');
-            showNotice('Reset all track volume faders, pan, mute, solo, and master bus');
+            showNotice('Reset all track volume faders, pan, EQ, mute, solo, and master bus');
           }}
           onToggleAutoDucking={() =>
             commitProject((p) => ({
@@ -2092,6 +2196,56 @@ export default function App() {
             };
           });
         }}
+        onSetWorkArea={(inMs, outMs) => {
+          setHistory((h) => ({
+            ...h,
+            present: {
+              ...h.present,
+              settings: {
+                ...h.present.settings,
+                workAreaInMs: inMs,
+                workAreaOutMs: outMs,
+              },
+            },
+          }));
+        }}
+        onSetWorkAreaAtPlayhead={(edge) => {
+          const nextWa = setWorkAreaPoint(
+            project.settings.workAreaInMs,
+            project.settings.workAreaOutMs,
+            edge,
+            playheadMs,
+            Math.max(1000, durationMs)
+          );
+          commitProject(
+            (p) => ({
+              ...p,
+              settings: {
+                ...p.settings,
+                workAreaInMs: nextWa.inMs,
+                workAreaOutMs: nextWa.outMs,
+              },
+            }),
+            edge === 'in' ? 'Set Work Area In' : 'Set Work Area Out'
+          );
+          showNotice(
+            `Work Area ${edge === 'in' ? 'In' : 'Out'} set at ${((edge === 'in' ? nextWa.inMs : nextWa.outMs) / 1000).toFixed(2)}s`
+          );
+        }}
+        onClearWorkArea={() => {
+          commitProject(
+            (p) => ({
+              ...p,
+              settings: {
+                ...p.settings,
+                workAreaInMs: null,
+                workAreaOutMs: null,
+              },
+            }),
+            'Clear Work Area'
+          );
+          showNotice('Cleared Work Area');
+        }}
       />
 
       <ExportModal
@@ -2100,6 +2254,8 @@ export default function App() {
         defaultWidth={project.settings.width}
         defaultHeight={project.settings.height}
         defaultFps={project.settings.fps}
+        projectDurationMs={durationMs}
+        workArea={workArea}
         jobs={exportJobs}
         onStartExport={handleStartExport}
         onCancelJob={(jobId) => {
