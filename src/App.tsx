@@ -18,6 +18,10 @@ import {
 } from './core/defaults';
 import { cloneClipMask } from './core/mask';
 import {
+  DEFAULT_MARKER_COLOR_BY_KIND,
+  findAdjacentMarker,
+} from './core/markers';
+import {
   deleteClipKeyframesBatch,
   retimeClipKeyframesBatch,
 } from './core/keyframes';
@@ -65,6 +69,7 @@ import type {
   EditTool,
   ExportConfig,
   ExportJob,
+  Marker,
   MediaAsset,
   ProxyJob,
   SafeZonePreset,
@@ -178,6 +183,7 @@ export default function App() {
   const transformDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const kfDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const fadeDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
+  const markerDragOrigRef = React.useRef<Marker[] | null>(null);
   const previewCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const rawThumbCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const handlePreviewFrameRendered = React.useCallback(() => {
@@ -608,21 +614,76 @@ export default function App() {
       ) {
         e.preventDefault();
         setHistory((h) => redoCommand(h));
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.shiftKey &&
+        e.key.toLowerCase() === 'm'
+      ) {
+        e.preventDefault();
+        const tMs = Math.round(playheadMs);
+        commitProject(
+          (p) => ({
+            ...p,
+            markers: [
+              ...p.markers,
+              {
+                id: makeId('mk'),
+                timeMs: tMs,
+                label: `Chapter ${p.markers.filter((m) => m.kind === 'chapter').length + 1}`,
+                kind: 'chapter',
+                color: DEFAULT_MARKER_COLOR_BY_KIND.chapter,
+              },
+            ],
+          }),
+          'Add Chapter Marker'
+        );
+        showNotice(`Added chapter at ${(tMs / 1000).toFixed(2)}s`);
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.shiftKey &&
+        e.key === 'ArrowLeft'
+      ) {
+        e.preventDefault();
+        const prev = findAdjacentMarker(project.markers, playheadMs, 'prev');
+        if (prev) {
+          handleSeek(prev.timeMs);
+          showNotice(`Jumped to "${prev.label}"`);
+        }
+      } else if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.shiftKey &&
+        e.key === 'ArrowRight'
+      ) {
+        e.preventDefault();
+        const next = findAdjacentMarker(project.markers, playheadMs, 'next');
+        if (next) {
+          handleSeek(next.timeMs);
+          showNotice(`Jumped to "${next.label}"`);
+        }
       } else if (eventMatchesShortcut(e, shortcuts.addMarker)) {
         e.preventDefault();
-        commitProject((p) => ({
-          ...p,
-          markers: [
-            ...p.markers,
-            {
-              id: makeId('mk'),
-              timeMs: Math.round(playheadMs),
-              label: `Marker ${p.markers.length + 1}`,
-              kind: 'user',
-              color: '#f59e0b',
-            },
-          ],
-        }));
+        commitProject(
+          (p) => ({
+            ...p,
+            markers: [
+              ...p.markers,
+              {
+                id: makeId('mk'),
+                timeMs: Math.round(playheadMs),
+                label: `Marker ${p.markers.length + 1}`,
+                kind: 'user',
+                color: DEFAULT_MARKER_COLOR_BY_KIND.user,
+              },
+            ],
+          }),
+          'Add Marker'
+        );
       } else if (eventMatchesShortcut(e, shortcuts.toggleSnap)) {
         e.preventDefault();
         commitProject((p) => ({
@@ -720,6 +781,7 @@ export default function App() {
     project.settings.fps,
     project.settings.workAreaInMs,
     project.settings.workAreaOutMs,
+    project.markers,
     handleSplitAtPlayhead,
     handleCopySelectedClip,
     handlePasteClipAtPlayhead,
@@ -1865,21 +1927,99 @@ export default function App() {
           if (!selectedClip) return;
           commitProject((p) => unnestCompoundClip(p, selectedClip.id));
         }}
-        onAddMarker={() =>
-          commitProject((p) => ({
-            ...p,
-            markers: [
-              ...p.markers,
-              {
-                id: makeId('mk'),
-                timeMs: Math.round(playheadMs),
-                label: `Marker ${p.markers.length + 1}`,
-                kind: 'user',
-                color: '#f59e0b',
-              },
-            ],
-          }))
+        onAddMarker={(kind = 'user') => {
+          const tMs = Math.round(playheadMs);
+          commitProject(
+            (p) => ({
+              ...p,
+              markers: [
+                ...p.markers,
+                {
+                  id: makeId('mk'),
+                  timeMs: tMs,
+                  label:
+                    kind === 'chapter'
+                      ? `Chapter ${p.markers.filter((m) => m.kind === 'chapter').length + 1}`
+                      : `Marker ${p.markers.length + 1}`,
+                  kind,
+                  color: DEFAULT_MARKER_COLOR_BY_KIND[kind],
+                },
+              ],
+            }),
+            kind === 'chapter' ? 'Add Chapter Marker' : 'Add Marker'
+          );
+          if (kind === 'chapter') {
+            showNotice(`Added chapter at ${(tMs / 1000).toFixed(2)}s`);
+          }
+        }}
+        onUpdateMarker={(markerId, patch) =>
+          commitProject(
+            (p) => ({
+              ...p,
+              markers: p.markers.map((m) =>
+                m.id === markerId ? { ...m, ...patch } : m
+              ),
+            }),
+            'Update Marker'
+          )
         }
+        onDeleteMarker={(markerId) =>
+          commitProject(
+            (p) => ({
+              ...p,
+              markers: p.markers.filter((m) => m.id !== markerId),
+            }),
+            'Delete Marker'
+          )
+        }
+        onDeleteBeatMarkers={() => {
+          commitProject(
+            (p) => ({
+              ...p,
+              markers: p.markers.filter((m) => m.kind !== 'beat'),
+            }),
+            'Clear Beat Markers'
+          );
+          showNotice('Cleared beat markers');
+        }}
+        onPreviewMoveMarker={(markerId, nextTimeMs) => {
+          if (!markerDragOrigRef.current) {
+            markerDragOrigRef.current = project.markers;
+          }
+          const clampedMs = Math.max(0, Math.round(nextTimeMs));
+          setHistory((h) => ({
+            ...h,
+            present: {
+              ...h.present,
+              markers: h.present.markers.map((m) =>
+                m.id === markerId ? { ...m, timeMs: clampedMs } : m
+              ),
+            },
+          }));
+        }}
+        onCommitMarkerMove={(markerId) => {
+          const origMarkers = markerDragOrigRef.current;
+          markerDragOrigRef.current = null;
+          if (!origMarkers) return;
+          setHistory((h) => {
+            const before = origMarkers.find((m) => m.id === markerId);
+            const after = h.present.markers.find((m) => m.id === markerId);
+            if (!before || !after || before.timeMs === after.timeMs) {
+              return h;
+            }
+            const prevProj = { ...h.present, markers: origMarkers };
+            const cmd = createPatchCommand('Move Marker', prevProj, h.present);
+            return {
+              past: [...h.past, cmd],
+              present: h.present,
+              future: [],
+            };
+          });
+        }}
+        onExportMarkersDownload={(content, filename, mime) =>
+          downloadTextFile(content, filename, mime)
+        }
+        onNotify={showNotice}
         onToggleSnap={() =>
           commitProject((p) => ({
             ...p,

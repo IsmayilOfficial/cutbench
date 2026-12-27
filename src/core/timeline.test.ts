@@ -51,6 +51,15 @@ import {
   solveCubicBezier,
 } from './keyframes';
 import {
+  buildYouTubeChaptersText,
+  exportMarkersAsCsv,
+  exportMarkersAsJson,
+  filterMarkers,
+  findAdjacentMarker,
+  formatYouTubeTimestamp,
+  sortMarkers,
+} from './markers';
+import {
   createHistory,
   pushHistory,
   redoHistory,
@@ -1650,3 +1659,81 @@ test('speed ramp curve helpers, nonlinear source mapping, and audio mixdown inte
   assert.ok(peak(slowMix.left) < 0.01, `Expected 0.5x ramp to remain in silent intro, got ${peak(slowMix.left)}`);
   assert.ok(peak(fastMix.left) > 0.35, `Expected 2.5x ramp to advance into tone, got ${peak(fastMix.left)}`);
 });
+
+test('marker & chapter helpers: sorting, filtering, Prev/Next jump, YouTube/CSV/JSON export, and sanitization', () => {
+  const sampleMarkers = [
+    { id: 'm3', timeMs: 3665_200, label: 'Deep Dive, "Part 2"', kind: 'chapter' as const, color: '#10b981' },
+    { id: 'm1', timeMs: 0, label: 'Intro', kind: 'chapter' as const, color: '#10b981' },
+    { id: 'm2b', timeMs: 12_800, label: 'Beat Drop', kind: 'beat' as const, color: '#38bdf8' },
+    { id: 'm2', timeMs: 12_100, label: 'Hook Note', kind: 'user' as const, color: '#f59e0b' },
+    { id: 'm2c', timeMs: 12_900, label: 'Duplicate Second Chapter', kind: 'chapter' as const, color: '#10b981' },
+  ];
+
+  // Chronological sort
+  const sorted = sortMarkers(sampleMarkers);
+  assert.deepEqual(
+    sorted.map((m) => m.id),
+    ['m1', 'm2', 'm2b', 'm2c', 'm3']
+  );
+
+  // Adjacent marker Prev/Next navigation + hysteresis
+  assert.equal(findAdjacentMarker(sampleMarkers, 0, 'next')?.id, 'm2');
+  assert.equal(findAdjacentMarker(sampleMarkers, 12_100, 'prev')?.id, 'm1');
+  assert.equal(findAdjacentMarker(sampleMarkers, 12_200, 'prev')?.id, 'm1');
+  assert.equal(findAdjacentMarker(sampleMarkers, 100, 'prev')?.id, 'm1');
+  assert.equal(findAdjacentMarker(sampleMarkers, 0, 'prev'), null);
+  assert.equal(findAdjacentMarker(sampleMarkers, 4_000_000, 'next'), null);
+
+  // Search & kind filter
+  assert.equal(filterMarkers(sampleMarkers, '', 'chapter').length, 3);
+  assert.equal(filterMarkers(sampleMarkers, 'beat', 'all').length, 1);
+  assert.equal(filterMarkers(sampleMarkers, '1:01:05', 'all')[0]?.id, 'm3');
+
+  // YouTube timestamp formatting (<1h and >=1h)
+  assert.equal(formatYouTubeTimestamp(0), '0:00');
+  assert.equal(formatYouTubeTimestamp(75_400), '1:15');
+  assert.equal(formatYouTubeTimestamp(3665_200), '1:01:05');
+
+  // YouTube chapters text: chapters-only vs all, deduplicating same whole-second timestamps
+  const ytChaptersOnly = buildYouTubeChaptersText(sampleMarkers, 'chapters');
+  assert.equal(
+    ytChaptersOnly,
+    '0:00 Intro\n0:12 Duplicate Second Chapter\n1:01:05 Deep Dive, "Part 2"'
+  );
+  const ytAll = buildYouTubeChaptersText(sampleMarkers, 'all');
+  // m2 (12.1s), m2b (12.8s), m2c (12.9s) all fall in second 12, so first chronologically (m2) wins
+  assert.equal(
+    ytAll,
+    '0:00 Intro\n0:12 Hook Note\n1:01:05 Deep Dive, "Part 2"'
+  );
+
+  // RFC-4180 CSV escaping
+  const csv = exportMarkersAsCsv(sampleMarkers, 30);
+  const csvLines = csv.split('\n');
+  assert.equal(csvLines[0], 'Timecode,TimeMs,Seconds,Kind,Label,Color');
+  assert.ok(csvLines.some((line) => line.includes('"Deep Dive, ""Part 2"""')));
+
+  // JSON export metadata + embedded YouTube chapters
+  const parsedJson = JSON.parse(exportMarkersAsJson(sampleMarkers, 'Studio Cut'));
+  assert.equal(parsedJson.projectName, 'Studio Cut');
+  assert.equal(parsedJson.chapterCount, 3);
+  assert.equal(parsedJson.markerCount, 5);
+  assert.equal(parsedJson.youtubeChapters, ytChaptersOnly);
+
+  // validateAndSanitizeProject normalizes malformed markers safely
+  const rawProject = createInitialProject() as unknown as Record<string, unknown>;
+  rawProject.markers = [
+    { id: 'bad1', timeMs: -50, label: '  ', kind: 'invalid', color: 'nothex' },
+    { id: 'good', timeMs: 2500.6, label: 'Act II', kind: 'chapter', color: '#10b981' },
+    null,
+  ];
+  const sanitized = validateAndSanitizeProject(rawProject);
+  assert.equal(sanitized.markers.length, 2);
+  assert.equal(sanitized.markers[0].timeMs, 0);
+  assert.equal(sanitized.markers[0].kind, 'user');
+  assert.equal(sanitized.markers[0].color, '#f59e0b');
+  assert.equal(sanitized.markers[1].id, 'good');
+  assert.equal(sanitized.markers[1].timeMs, 2501);
+  assert.equal(sanitized.markers[1].kind, 'chapter');
+});
+

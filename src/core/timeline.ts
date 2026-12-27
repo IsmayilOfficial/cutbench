@@ -1,5 +1,6 @@
 import { resampleCubeLut3D } from './colorGrade';
 import { cloneClipMask, createDefaultMask } from './mask';
+import { sanitizeMarkers } from './markers';
 import type {
   AspectPreset,
   CubeLutTable,
@@ -1038,7 +1039,7 @@ export function validateAndSanitizeProject(raw: unknown): CutbenchProject {
           : 0,
     })),
     clips: obj.clips as CutbenchProject['clips'],
-    markers: Array.isArray(obj.markers) ? (obj.markers as CutbenchProject['markers']) : [],
+    markers: sanitizeMarkers(obj.markers),
     transcript:
       obj.transcript && typeof obj.transcript === 'object' && Array.isArray((obj.transcript as { words?: unknown }).words)
         ? (obj.transcript as CutbenchProject['transcript'])

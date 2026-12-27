@@ -1,11 +1,15 @@
 import React from 'react';
 import {
   Bookmark,
+  ChevronLeft,
+  ChevronRight,
   ClipboardPaste,
   Copy,
+  Flag,
   FlipHorizontal,
   Gauge,
   Layers,
+  List,
   Lock,
   Magnet,
   MousePointer,
@@ -20,6 +24,8 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { clampClipFades, sampleClipWaveformBars } from '../core/audioMix';
+import { findAdjacentMarker } from '../core/markers';
+import { MarkersManagerPopover } from './MarkersManagerPopover';
 import {
   computeClampedBatchDeltaMs,
   computeEffectiveAverageSpeed,
@@ -46,6 +52,7 @@ import {
 import type {
   CutbenchProject,
   EditTool,
+  Marker,
   TimelineClip,
   TrackKind,
   TransitionKind,
@@ -73,7 +80,17 @@ interface TimelinePanelProps {
   onToggleReverse: () => void;
   onCompoundSelected: () => void;
   onUnnestSelected: () => void;
-  onAddMarker: () => void;
+  onAddMarker: (kind?: Marker['kind']) => void;
+  onUpdateMarker?: (
+    markerId: string,
+    patch: Partial<Pick<Marker, 'label' | 'kind' | 'color' | 'timeMs'>>
+  ) => void;
+  onDeleteMarker?: (markerId: string) => void;
+  onDeleteBeatMarkers?: () => void;
+  onPreviewMoveMarker?: (markerId: string, nextTimeMs: number) => void;
+  onCommitMarkerMove?: (markerId: string) => void;
+  onExportMarkersDownload?: (content: string, filename: string, mime: string) => void;
+  onNotify?: (msg: string) => void;
   onToggleSnap: () => void;
   showAudioMixer?: boolean;
   onToggleAudioMixer?: () => void;
@@ -233,6 +250,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onCompoundSelected,
   onUnnestSelected,
   onAddMarker,
+  onUpdateMarker,
+  onDeleteMarker,
+  onDeleteBeatMarkers,
+  onPreviewMoveMarker,
+  onCommitMarkerMove,
+  onExportMarkersDownload,
+  onNotify,
   onToggleSnap,
   showAudioMixer = false,
   onToggleAudioMixer,
@@ -266,7 +290,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onResetClipFades,
 }) => {
   const scrollRef = React.useRef<HTMLDivElement>(null);
+  const timelineSectionRef = React.useRef<HTMLElement>(null);
   const contextMenuRef = React.useRef<HTMLDivElement>(null);
+  const [showMarkersManager, setShowMarkersManager] = React.useState(false);
+  const [focusedMarkerId, setFocusedMarkerId] = React.useState<string | null>(null);
   const [clipContextMenu, setClipContextMenu] = React.useState<{
     clipId: string;
     x: number;
@@ -281,7 +308,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     snapped?: TimelineSnapSource;
   } | null>(null);
   const [snapGuide, setSnapGuide] = React.useState<
-    (TimelineSnapGuide & { context: 'move' | 'trim-left' | 'trim-right' | 'keyframe' | 'work-area' }) | null
+    (TimelineSnapGuide & { context: 'move' | 'trim-left' | 'trim-right' | 'keyframe' | 'work-area' | 'marker' }) | null
   >(null);
   const [activeKfDrag, setActiveKfDrag] = React.useState<{
     clipId: string;
@@ -354,6 +381,33 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     };
   }, [clipContextMenu]);
 
+  // Dismiss Markers Manager popover on Escape or click outside the timeline workspace
+  React.useEffect(() => {
+    if (!showMarkersManager) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowMarkersManager(false);
+        setFocusedMarkerId(null);
+      }
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        timelineSectionRef.current &&
+        timelineSectionRef.current.contains(e.target as Node)
+      ) {
+        return;
+      }
+      setShowMarkersManager(false);
+      setFocusedMarkerId(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onMouseDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onMouseDown);
+    };
+  }, [showMarkersManager]);
+
   const durationMs = Math.max(15000, getProjectDurationMs(project.clips) + 4000);
   const workArea = normalizeWorkArea(
     project.settings.workAreaInMs,
@@ -375,8 +429,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       | 'fade-out'
       | 'work-area-in'
       | 'work-area-out'
-      | 'work-area-move';
+      | 'work-area-move'
+      | 'marker';
     clipId?: string;
+    markerId?: string;
+    origMarkerTimeMs?: number;
     startX: number;
     startY?: number;
     origStartMs?: number;
@@ -847,6 +904,37 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           onSetWorkArea(Math.round(nextIn), Math.round(nextIn + span));
           setSnapGuide(guide ? { ...guide, context: 'work-area' } : null);
         }
+      } else if (
+        st.kind === 'marker' &&
+        st.markerId &&
+        st.origMarkerTimeMs !== undefined &&
+        onPreviewMoveMarker
+      ) {
+        if (Math.abs(dx) > 2) st.moved = true;
+        if (!st.moved) return;
+        const curProject = projectRef.current;
+        const maxDur = Math.max(15000, getProjectDurationMs(curProject.clips) + 4000);
+        let nextTimeMs = Math.max(0, Math.min(maxDur, st.origMarkerTimeMs + deltaMs));
+        let guide: TimelineSnapGuide | null = null;
+        if (curProject.settings.snapEnabled && !e.shiftKey) {
+          const thresholdMs = Math.max(45, Math.min(180, (10 / zoomPxPerSec) * 1000));
+          const snapped = snapClipEdgeOrMoveMs({
+            mode: 'trim-left',
+            candidateStartMs: nextTimeMs,
+            clipDurationMs: 0,
+            ignoreClipId: '__marker__',
+            clips: curProject.clips,
+            markers: curProject.markers.filter((m) => m.id !== st.markerId),
+            playheadMs: playheadRef.current,
+            thresholdMs,
+          });
+          if (snapped.guide) {
+            nextTimeMs = Math.max(0, Math.min(maxDur, snapped.snappedStartMs));
+            guide = snapped.guide;
+          }
+        }
+        onPreviewMoveMarker(st.markerId, Math.round(nextTimeMs));
+        setSnapGuide(guide ? { ...guide, context: 'marker' } : null);
       }
     };
 
@@ -869,6 +957,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         setSelectedKfs(null);
       } else if ((st?.kind === 'fade-in' || st?.kind === 'fade-out') && st.clipId) {
         onCommitClipFade?.(st.clipId);
+      } else if (st?.kind === 'marker' && st.markerId) {
+        if (st.moved) {
+          onCommitMarkerMove?.(st.markerId);
+        } else if (st.origMarkerTimeMs !== undefined) {
+          onSeek(st.origMarkerTimeMs);
+        }
       }
       dragStateRef.current = null;
       setDragReadout(null);
@@ -897,6 +991,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     onPreviewClipFade,
     onCommitClipFade,
     onSetWorkArea,
+    onPreviewMoveMarker,
+    onCommitMarkerMove,
   ]);
 
   const orderedTracks = [...project.tracks].sort((a, b) => a.order - b.order);
@@ -945,10 +1041,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     }
   };
 
+  const prevMarker = findAdjacentMarker(project.markers, playheadMs, 'prev');
+  const nextMarker = findAdjacentMarker(project.markers, playheadMs, 'next');
+
   return (
     <section
+      ref={timelineSectionRef}
       aria-label="Multi-track timeline"
-      className="h-72 shrink-0 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex flex-col select-none hc-surface hc-border"
+      className="h-72 shrink-0 relative border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex flex-col select-none hc-surface hc-border"
     >
       {/* Timeline Action Toolbar */}
       <div className="h-10 px-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 shrink-0 overflow-x-auto hc-border">
@@ -1136,15 +1236,68 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               )}
             </div>
           )}
-          <button
-            type="button"
-            onClick={onAddMarker}
-            title="Add marker at playhead (M)"
-            className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
-          >
-            <Bookmark className="w-3 h-3 text-amber-500" />
-            <span>Marker</span>
-          </button>
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              data-testid="timeline-prev-marker-btn"
+              disabled={!prevMarker}
+              onClick={() => prevMarker && onSeek(prevMarker.timeMs)}
+              title={
+                prevMarker
+                  ? `Jump to previous marker: ${prevMarker.label} (Shift+Left)`
+                  : 'No previous marker (Shift+Left)'
+              }
+              aria-label="Jump to previous marker"
+              className="p-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 disabled:opacity-35 text-zinc-500 hover:text-amber-500"
+            >
+              <ChevronLeft className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onAddMarker('user')}
+              title="Add marker at playhead (M) · Shift+M for chapter"
+              className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
+            >
+              <Bookmark className="w-3 h-3 text-amber-500" />
+              <span>Marker</span>
+            </button>
+            <button
+              type="button"
+              data-testid="timeline-next-marker-btn"
+              disabled={!nextMarker}
+              onClick={() => nextMarker && onSeek(nextMarker.timeMs)}
+              title={
+                nextMarker
+                  ? `Jump to next marker: ${nextMarker.label} (Shift+Right)`
+                  : 'No next marker (Shift+Right)'
+              }
+              aria-label="Jump to next marker"
+              className="p-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 disabled:opacity-35 text-zinc-500 hover:text-amber-500"
+            >
+              <ChevronRight className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              data-testid="markers-manager-toggle"
+              aria-expanded={showMarkersManager}
+              onClick={() => {
+                setShowMarkersManager((open) => !open);
+                setFocusedMarkerId(null);
+              }}
+              title="Manage markers, chapters & YouTube timestamp exports"
+              className={`px-2 py-1 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
+                showMarkersManager
+                  ? 'border-amber-500 text-amber-500 bg-amber-500/10'
+                  : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:border-amber-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+              }`}
+            >
+              <List className="w-3 h-3" />
+              <span>Chapters</span>
+              <span className="font-mono-tabular text-[10px] opacity-80">
+                {project.markers.length}
+              </span>
+            </button>
+          </div>
 
           <button
             type="button"
@@ -1293,6 +1446,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             {/* Timecode Ruler + Markers */}
             <div
               role="slider"
+              data-testid="timeline-ruler"
               aria-label="Timeline scrub ruler"
               aria-valuemin={0}
               aria-valuemax={durationMs}
@@ -1374,20 +1528,52 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   </button>
                 </div>
               )}
-              {project.markers.map((mk) => (
-                <button
-                  key={mk.id}
-                  type="button"
-                  title={`${mk.label} (${formatTimecode(mk.timeMs, project.settings.fps)})`}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSeek(mk.timeMs);
-                  }}
-                  style={{ left: `${msToPx(mk.timeMs)}px`, backgroundColor: mk.color }}
-                  className="absolute bottom-0.5 -translate-x-1/2 w-2.5 h-2.5 rotate-45 rounded-[1px]"
-                />
-              ))}
+              {project.markers.map((mk) => {
+                const isChapter = mk.kind === 'chapter';
+                const isBeat = mk.kind === 'beat';
+                return (
+                  <React.Fragment key={mk.id}>
+                    <button
+                      type="button"
+                      data-testid={`ruler-marker-${mk.id}`}
+                      title={`${isChapter ? '[Chapter] ' : isBeat ? '[Beat] ' : ''}${mk.label} (${formatTimecode(mk.timeMs, project.settings.fps)}) — drag to move, double-click to edit`}
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        dragStateRef.current = {
+                          kind: 'marker',
+                          markerId: mk.id,
+                          origMarkerTimeMs: mk.timeMs,
+                          startX: e.clientX,
+                          moved: false,
+                        };
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setFocusedMarkerId(mk.id);
+                        setShowMarkersManager(true);
+                      }}
+                      style={{ left: `${msToPx(mk.timeMs)}px`, backgroundColor: mk.color }}
+                      className={
+                        isChapter
+                          ? 'absolute bottom-0.5 -translate-x-1/2 w-3 h-3.5 rounded-t-[2px] rounded-b-[4px] border border-zinc-950/80 shadow-xs cursor-ew-resize z-20 flex items-center justify-center'
+                          : isBeat
+                          ? 'absolute bottom-0.5 -translate-x-1/2 w-2 h-2 rotate-45 rounded-[1px] opacity-85 cursor-ew-resize z-15'
+                          : 'absolute bottom-0.5 -translate-x-1/2 w-2.5 h-2.5 rotate-45 rounded-[1px] border border-zinc-950/60 cursor-ew-resize z-20'
+                      }
+                    >
+                      {isChapter && <Flag className="w-2 h-2 text-zinc-950" />}
+                    </button>
+                    {isChapter && (
+                      <span
+                        style={{ left: `${msToPx(mk.timeMs) + 8}px`, color: mk.color }}
+                        className="absolute bottom-0.5 text-[9px] font-semibold leading-none max-w-[88px] truncate pointer-events-none drop-shadow-[0_1px_1px_rgba(0,0,0,0.9)] z-15"
+                      >
+                        {mk.label}
+                      </span>
+                    )}
+                  </React.Fragment>
+                );
+              })}
             </div>
 
             {/* Track Lanes */}
@@ -2347,6 +2533,17 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               );
             })}
 
+            {/* Chapter Vertical Hairlines */}
+            {project.markers
+              .filter((m) => m.kind === 'chapter')
+              .map((mk) => (
+                <div
+                  key={`chapter-line-${mk.id}`}
+                  style={{ left: `${msToPx(mk.timeMs)}px`, borderColor: mk.color }}
+                  className="absolute top-7 bottom-0 border-l border-dashed opacity-25 pointer-events-none z-5"
+                />
+              ))}
+
             {/* Work Area Out-of-Range Dimming Overlays */}
             {workArea && (
               <>
@@ -2720,6 +2917,28 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </div>
         );
       })()}
+
+      <MarkersManagerPopover
+        isOpen={showMarkersManager}
+        onClose={() => {
+          setShowMarkersManager(false);
+          setFocusedMarkerId(null);
+        }}
+        markers={project.markers}
+        fps={project.settings.fps}
+        projectName={project.name}
+        playheadMs={playheadMs}
+        focusedMarkerId={focusedMarkerId}
+        onSeek={onSeek}
+        onAddMarker={(kind) => onAddMarker(kind)}
+        onUpdateMarker={(markerId, patch) => onUpdateMarker?.(markerId, patch)}
+        onDeleteMarker={(markerId) => onDeleteMarker?.(markerId)}
+        onDeleteBeatMarkers={() => onDeleteBeatMarkers?.()}
+        onExportDownload={(content, filename, mime) =>
+          onExportMarkersDownload?.(content, filename, mime)
+        }
+        onNotify={onNotify}
+      />
     </section>
   );
 };
