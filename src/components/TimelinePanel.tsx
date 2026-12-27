@@ -4,6 +4,7 @@ import {
   ClipboardPaste,
   Copy,
   FlipHorizontal,
+  Gauge,
   Layers,
   Lock,
   Magnet,
@@ -21,6 +22,7 @@ import {
 import { clampClipFades, sampleClipWaveformBars } from '../core/audioMix';
 import {
   computeClampedBatchDeltaMs,
+  computeEffectiveAverageSpeed,
   selectItemsInRect,
 } from '../core/keyframes';
 import {
@@ -124,6 +126,13 @@ interface TimelinePanelProps {
   onSetWorkArea?: (inMs: number | null, outMs: number | null) => void;
   onSetWorkAreaAtPlayhead?: (edge: 'in' | 'out') => void;
   onClearWorkArea?: () => void;
+  hasCopiedAttributes?: boolean;
+  onDuplicateClip?: (clipId: string) => void;
+  onSetClipSpeedRate?: (clipId: string, rate: number) => void;
+  onEditClipSpeedRamp?: (clipId: string) => void;
+  onCopyClipAttributes?: (clipId: string) => void;
+  onPasteClipAttributes?: (clipId: string) => void;
+  onResetClipFades?: (clipId: string) => void;
 }
 
 const KF_PROPERTY_LABELS: Record<string, string> = {
@@ -248,8 +257,22 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onSetWorkArea,
   onSetWorkAreaAtPlayhead,
   onClearWorkArea,
+  hasCopiedAttributes = false,
+  onDuplicateClip,
+  onSetClipSpeedRate,
+  onEditClipSpeedRamp,
+  onCopyClipAttributes,
+  onPasteClipAttributes,
+  onResetClipFades,
 }) => {
   const scrollRef = React.useRef<HTMLDivElement>(null);
+  const contextMenuRef = React.useRef<HTMLDivElement>(null);
+  const [clipContextMenu, setClipContextMenu] = React.useState<{
+    clipId: string;
+    x: number;
+    y: number;
+    clickTimeMs: number;
+  } | null>(null);
   const [dropTargetClipId, setDropTargetClipId] = React.useState<string | null>(null);
   const [dropTargetSeamKey, setDropTargetSeamKey] = React.useState<string | null>(null);
   const [dragReadout, setDragReadout] = React.useState<{
@@ -302,6 +325,34 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       setSelectedKfs(filtered.length > 0 ? { clipId: selectedKfs.clipId, ids: filtered } : null);
     }
   }, [project.clips, selectedKfs]);
+
+  // Dismiss clip context menu on Escape, outside mousedown, or scroll
+  React.useEffect(() => {
+    if (!clipContextMenu) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (contextMenuRef.current && contextMenuRef.current.contains(e.target as Node)) {
+        return;
+      }
+      setClipContextMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setClipContextMenu(null);
+      }
+    };
+    const onScrollOrResize = () => setClipContextMenu(null);
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onScrollOrResize);
+    const scroller = scrollRef.current;
+    scroller?.addEventListener('scroll', onScrollOrResize);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onScrollOrResize);
+      scroller?.removeEventListener('scroll', onScrollOrResize);
+    };
+  }, [clipContextMenu]);
 
   const durationMs = Math.max(15000, getProjectDurationMs(project.clips) + 4000);
   const workArea = normalizeWorkArea(
@@ -1666,6 +1717,33 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             };
                           }
                         }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (!selectedClipIds.includes(clip.id)) {
+                            onSelectClip(clip.id, false);
+                          }
+                          let clickTimeMs = playheadMs;
+                          if (scrollRef.current) {
+                            const rect = scrollRef.current.getBoundingClientRect();
+                            const relX = e.clientX - rect.left + scrollRef.current.scrollLeft;
+                            clickTimeMs = Math.max(
+                              clip.startMs + 100,
+                              Math.min(clip.startMs + clip.durationMs - 100, pxToMs(relX))
+                            );
+                          }
+                          const menuW = 220;
+                          const menuH = 340;
+                          const x = Math.max(
+                            8,
+                            Math.min(window.innerWidth - menuW - 8, e.clientX)
+                          );
+                          const y = Math.max(
+                            8,
+                            Math.min(window.innerHeight - menuH - 8, e.clientY)
+                          );
+                          setClipContextMenu({ clipId: clip.id, x, y, clickTimeMs });
+                        }}
                         className={`group/clip absolute top-1 bottom-1 rounded border overflow-visible cursor-grab active:cursor-grabbing flex flex-col justify-between px-1.5 py-0.5 transition-shadow ${
                           isFxDropTarget
                             ? 'border-amber-400 bg-amber-500/35 ring-2 ring-amber-400 shadow-lg z-10'
@@ -1843,7 +1921,15 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                   : `FX·${activeFxCount}`}
                               </span>
                             )}
-                            {clip.speed.rate !== 1 ? `${clip.speed.rate}x ` : ''}
+                            {clip.speed.curvePoints.length >= 2 ? (
+                              <span className="px-1 rounded bg-amber-500/20 text-amber-300">
+                                ⚡{computeEffectiveAverageSpeed(clip.speed).toFixed(1)}x
+                              </span>
+                            ) : clip.speed.rate !== 1 ? (
+                              `${clip.speed.rate}x `
+                            ) : (
+                              ''
+                            )}
                             {kfCount > 0 && widthPx < 48 ? `◆${kfCount}` : ''}
                           </span>
                         </div>
@@ -2341,6 +2427,299 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Compact Right-Click Clip Context Menu */}
+      {clipContextMenu && (() => {
+        const ctxClip = project.clips.find((c) => c.id === clipContextMenu.clipId);
+        if (!ctxClip) return null;
+        const ctxTrack = project.tracks.find((t) => t.id === ctxClip.trackId);
+        const ctxAsset = project.mediaBin.find((m) => m.id === ctxClip.mediaId);
+        const isLocked = Boolean(ctxTrack?.locked);
+        const isCompound = ctxAsset?.kind === 'compound';
+        const canSplitAtPlayhead =
+          playheadMs > ctxClip.startMs + 100 &&
+          playheadMs < ctxClip.startMs + ctxClip.durationMs - 100;
+        const canSplitAtCursor =
+          ctxClip.durationMs > 220 &&
+          clipContextMenu.clickTimeMs > ctxClip.startMs + 100 &&
+          clipContextMenu.clickTimeMs < ctxClip.startMs + ctxClip.durationMs - 100;
+        const hasAudioFades = ctxClip.audio.fadeInMs > 0 || ctxClip.audio.fadeOutMs > 0;
+
+        return (
+          <div
+            ref={contextMenuRef}
+            role="menu"
+            data-testid="clip-context-menu"
+            style={{ left: `${clipContextMenu.x}px`, top: `${clipContextMenu.y}px` }}
+            onContextMenu={(e) => e.preventDefault()}
+            className="fixed z-50 w-52 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl py-1 text-[11px] text-zinc-800 dark:text-zinc-200 select-none hc-surface hc-border"
+          >
+            <div className="px-2.5 py-1 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
+              <span className="font-semibold truncate">{ctxClip.label}</span>
+              <span className="text-[9px] font-mono-tabular text-zinc-400 shrink-0">
+                {(ctxClip.durationMs / 1000).toFixed(1)}s
+              </span>
+            </div>
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={isLocked || !canSplitAtCursor}
+              onClick={() => {
+                onSplitClipDirect(ctxClip.id, clipContextMenu.clickTimeMs);
+                setClipContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center justify-between"
+            >
+              <span className="flex items-center gap-1.5">
+                <Scissors className="w-3 h-3 text-zinc-400" />
+                <span>Split Here</span>
+              </span>
+              <span className="text-[9px] font-mono-tabular text-zinc-400">
+                {((clipContextMenu.clickTimeMs - ctxClip.startMs) / 1000).toFixed(1)}s
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={isLocked || !canSplitAtPlayhead}
+              onClick={() => {
+                onSplitAtPlayhead();
+                setClipContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center justify-between"
+            >
+              <span className="flex items-center gap-1.5">
+                <Scissors className="w-3 h-3 text-zinc-400" />
+                <span>Split at Playhead</span>
+              </span>
+              <span className="text-[9px] font-mono-tabular text-zinc-400">S</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onCopySelectedClip();
+                setClipContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-between"
+            >
+              <span className="flex items-center gap-1.5">
+                <Copy className="w-3 h-3 text-zinc-400" />
+                <span>Copy Clip</span>
+              </span>
+              <span className="text-[9px] font-mono-tabular text-zinc-400">Ctrl+C</span>
+            </button>
+
+            {onDuplicateClip && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={isLocked}
+                onClick={() => {
+                  onDuplicateClip(ctxClip.id);
+                  setClipContextMenu(null);
+                }}
+                className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
+              >
+                <ClipboardPaste className="w-3 h-3 text-zinc-400" />
+                <span>Duplicate Next</span>
+              </button>
+            )}
+
+            <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
+
+            {/* Quick Speed Row + Speed Ramp Link */}
+            {onSetClipSpeedRate && (
+              <div className="px-2.5 py-1 flex items-center justify-between gap-1">
+                <span className="text-[10px] text-zinc-500 flex items-center gap-1">
+                  <Gauge className="w-3 h-3 text-amber-500" />
+                  <span>Speed</span>
+                </span>
+                <div className="flex items-center gap-0.5">
+                  {[0.5, 1, 2].map((rate) => {
+                    const active =
+                      ctxClip.speed.curvePoints.length < 2 &&
+                      Math.abs(ctxClip.speed.rate - rate) < 0.01;
+                    return (
+                      <button
+                        key={rate}
+                        type="button"
+                        disabled={isLocked}
+                        onClick={() => {
+                          onSetClipSpeedRate(ctxClip.id, rate);
+                          setClipContextMenu(null);
+                        }}
+                        className={`px-1.5 py-0.5 rounded border text-[9px] font-mono-tabular ${
+                          active
+                            ? 'border-amber-500 bg-amber-500/15 text-amber-500 font-semibold'
+                            : 'border-zinc-200 dark:border-zinc-700 hover:border-amber-500'
+                        }`}
+                      >
+                        {rate}x
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {onEditClipSpeedRamp && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="ctx-edit-speed-ramp"
+                onClick={() => {
+                  onEditClipSpeedRamp(ctxClip.id);
+                  setClipContextMenu(null);
+                }}
+                className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center justify-between"
+              >
+                <span className="flex items-center gap-1.5">
+                  <Gauge className="w-3 h-3 text-amber-500" />
+                  <span>Edit Speed Ramp...</span>
+                </span>
+                {ctxClip.speed.curvePoints.length >= 2 && (
+                  <span className="text-[9px] font-mono-tabular text-amber-500">On</span>
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={isLocked}
+              onClick={() => {
+                onToggleReverse();
+                setClipContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center justify-between"
+            >
+              <span className="flex items-center gap-1.5">
+                <FlipHorizontal className="w-3 h-3 text-zinc-400" />
+                <span>Reverse Playback</span>
+              </span>
+              {ctxClip.reversed && <span className="text-amber-500 text-[10px]">✓</span>}
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={isLocked}
+              onClick={() => {
+                onFreezeFrame();
+                setClipContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
+            >
+              <Snowflake className="w-3 h-3 text-zinc-400" />
+              <span>Freeze Frame (2s)</span>
+            </button>
+
+            <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
+
+            {onCopyClipAttributes && onPasteClipAttributes && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onCopyClipAttributes(ctxClip.id);
+                    setClipContextMenu(null);
+                  }}
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5"
+                >
+                  <Copy className="w-3 h-3 text-zinc-400" />
+                  <span>Copy Attributes</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!hasCopiedAttributes || isLocked}
+                  onClick={() => {
+                    onPasteClipAttributes(ctxClip.id);
+                    setClipContextMenu(null);
+                  }}
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
+                >
+                  <ClipboardPaste className="w-3 h-3 text-zinc-400" />
+                  <span>Paste Attributes</span>
+                </button>
+              </>
+            )}
+
+            {hasAudioFades && onResetClipFades && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={isLocked}
+                onClick={() => {
+                  onResetClipFades(ctxClip.id);
+                  setClipContextMenu(null);
+                }}
+                className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
+              >
+                <VolumeX className="w-3 h-3 text-zinc-400" />
+                <span>Reset Audio Fades</span>
+              </button>
+            )}
+
+            {(selectedClipIds.length >= 2 || isCompound) && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  if (isCompound) onUnnestSelected();
+                  else onCompoundSelected();
+                  setClipContextMenu(null);
+                }}
+                className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5"
+              >
+                <Layers className="w-3 h-3 text-zinc-400" />
+                <span>{isCompound ? 'Unnest Compound' : 'Compound Clips'}</span>
+              </button>
+            )}
+
+            <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={isLocked}
+              onClick={() => {
+                onDeleteSelected(false);
+                setClipContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-red-500/10 text-red-500 disabled:opacity-40 flex items-center justify-between"
+            >
+              <span className="flex items-center gap-1.5">
+                <Trash2 className="w-3 h-3" />
+                <span>Delete</span>
+              </span>
+              <span className="text-[9px] font-mono-tabular opacity-75">Del</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={isLocked}
+              onClick={() => {
+                onDeleteSelected(true);
+                setClipContextMenu(null);
+              }}
+              className="w-full px-2.5 py-1.5 text-left hover:bg-red-500/10 text-red-500 disabled:opacity-40 flex items-center justify-between"
+            >
+              <span className="flex items-center gap-1.5">
+                <Trash2 className="w-3 h-3" />
+                <span>Ripple Delete</span>
+              </span>
+              <span className="text-[9px] font-mono-tabular opacity-75">Shift+Del</span>
+            </button>
+          </div>
+        );
+      })()}
     </section>
   );
 };

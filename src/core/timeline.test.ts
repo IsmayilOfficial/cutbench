@@ -39,9 +39,13 @@ import { Mp4TimestampNormalizer, type NormalizedMuxSample } from './muxerTiming'
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4Target } from 'mp4-muxer';
 import {
   computeClampedBatchDeltaMs,
+  computeEffectiveAverageSpeed,
   deleteClipKeyframesBatch,
+  deleteSpeedCurvePoint,
   evaluateKeyframes,
+  insertSpeedCurvePoint,
   mapTimelineToSourceMs,
+  moveSpeedCurvePoint,
   retimeClipKeyframesBatch,
   selectItemsInRect,
   solveCubicBezier,
@@ -1547,6 +1551,102 @@ test('3-band track EQ response, mixdown filtering, Enhance Speech, and smart duc
   assert.equal(sanitized.tracks[0].eqHighDb, 0);
 });
 
+test('speed ramp curve helpers, nonlinear source mapping, and audio mixdown integration', () => {
+  const baseSpeed = {
+    rate: 1,
+    pitchCorrection: true,
+    interpolation: 'blend' as const,
+    curvePoints: [],
+  };
 
+  // Inserting onto constant 1x seeds endpoints [0, 1] plus interior point
+  const ins1 = insertSpeedCurvePoint(baseSpeed, 0.4, 2.5);
+  assert.equal(ins1.points.length, 3);
+  assert.equal(ins1.activeIndex, 1);
+  assert.equal(ins1.points[0].tNorm, 0);
+  assert.equal(ins1.points[1].tNorm, 0.4);
+  assert.equal(ins1.points[1].rate, 2.5);
+  assert.equal(ins1.points[2].tNorm, 1);
 
+  // Endpoints remain pinned and interior points cannot cross neighbors
+  const movedEndpoint = moveSpeedCurvePoint(ins1.points, 0, 0.25, 3.0);
+  assert.equal(movedEndpoint[0].tNorm, 0);
+  assert.equal(movedEndpoint[0].rate, 3.0);
 
+  const movedInterior = moveSpeedCurvePoint(movedEndpoint, 1, 1.0, 0.5);
+  assert.ok(movedInterior[1].tNorm > 0 && movedInterior[1].tNorm < 1);
+  assert.equal(movedInterior[1].rate, 0.5);
+
+  // Deleting an interior point drops back cleanly; deleting endpoint is a no-op
+  const afterEndpointDel = deleteSpeedCurvePoint(movedInterior, 0);
+  assert.equal(afterEndpointDel.length, 3);
+  const afterInteriorDel = deleteSpeedCurvePoint(movedInterior, 1);
+  assert.equal(afterInteriorDel.length, 2);
+
+  // Effective average speed reflects ramp values
+  const avg = computeEffectiveAverageSpeed({
+    ...baseSpeed,
+    curvePoints: [
+      { tNorm: 0, rate: 2.0 },
+      { tNorm: 1, rate: 2.0 },
+    ],
+  });
+  assert.ok(Math.abs(avg - 2.0) < 0.01);
+
+  // Audio mixdown obeys variable speed curve (silence-then-tone vs tone-then-silence)
+  const sr = 48000;
+  const srcLen = sr * 2;
+  const srcArr = new Float32Array(srcLen);
+  // First 0.6s silent, remainder loud 440 Hz tone
+  for (let i = Math.floor(sr * 0.6); i < srcLen; i++) {
+    srcArr[i] = 0.5 * Math.sin((2 * Math.PI * 440 * i) / sr);
+  }
+  const proj = createInitialProject();
+  const audioTrack = proj.tracks.find((t) => t.kind === 'audio')!;
+  const audioAsset = proj.mediaBin.find((m) => m.kind === 'audio')!;
+  const audioClip = proj.clips.find((c) => c.trackId === audioTrack.id)!;
+
+  const makeRampProj = (curveRate: number) => ({
+    ...proj,
+    settings: { ...proj.settings, masterVolumeDb: 0, masterMuted: false, autoDucking: false },
+    tracks: proj.tracks.map((t) =>
+      t.id === audioTrack.id
+        ? { ...t, muted: false, solo: true, volumeDb: 0, pan: 0, eqLowDb: 0, eqMidDb: 0, eqHighDb: 0 }
+        : { ...t, solo: false }
+    ),
+    clips: [
+      {
+        ...audioClip,
+        startMs: 0,
+        durationMs: 500,
+        sourceInMs: 0,
+        sourceOutMs: 500,
+        reversed: false,
+        speed: {
+          ...audioClip.speed,
+          rate: 1,
+          curvePoints: [
+            { tNorm: 0, rate: curveRate },
+            { tNorm: 1, rate: curveRate },
+          ],
+        },
+        audio: {
+          ...audioClip.audio,
+          volumeDb: 0,
+          fadeInMs: 0,
+          fadeOutMs: 0,
+          duckTarget: false,
+          enhanceSpeech: false,
+        },
+      },
+    ],
+  });
+
+  const decoded = new Map([[audioAsset.id, { left: srcArr, right: new Float32Array(srcArr), sampleRate: sr }]]);
+  const slowMix = mixProjectAudioBuffers(makeRampProj(0.5), 500, decoded, sr);
+  const fastMix = mixProjectAudioBuffers(makeRampProj(2.5), 500, decoded, sr);
+  // At 0.5x over 0.5s we only reach 0.25s in source (still silent); at 2.5x we reach 1.25s (into the tone)
+  const peak = (arr: Float32Array) => arr.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  assert.ok(peak(slowMix.left) < 0.01, `Expected 0.5x ramp to remain in silent intro, got ${peak(slowMix.left)}`);
+  assert.ok(peak(fastMix.left) > 0.35, `Expected 2.5x ramp to advance into tone, got ${peak(fastMix.left)}`);
+});

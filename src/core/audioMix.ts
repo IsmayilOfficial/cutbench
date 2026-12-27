@@ -1,3 +1,4 @@
+import { evaluateSpeedAtNorm } from './keyframes';
 import type { CutbenchProject, TimelineClip } from './types';
 
 function dbToGain(db: number): number {
@@ -625,8 +626,9 @@ export function mixProjectAudioBuffers(
       const duckIntervals = computeDuckIntervals(project, clip, safeOffsetMs, rangeEndMs);
       const hasDuck = duckIntervals.length > 0;
 
+      const hasSpeedCurve = Boolean(clip.speed.curvePoints && clip.speed.curvePoints.length >= 2);
       const speedRate = Math.max(0.25, Math.min(4, clip.speed.rate || 1));
-      const srcRatio = (buf.sampleRate / sampleRate) * speedRate;
+      const baseSrcRatio = buf.sampleRate / sampleRate;
       const srcStart = Math.max(0, (clip.sourceInMs / 1000) * buf.sampleRate);
       const clampedFades = clampClipFades(
         clip.audio.fadeInMs,
@@ -642,6 +644,19 @@ export function mixProjectAudioBuffers(
       );
       const renderLen = endSample - startSample;
 
+      let curveSrcAdvance = 0;
+      if (hasSpeedCurve && clipLocalOffsetSamples > 0) {
+        const preSteps = Math.min(64, Math.max(8, Math.round((clipLocalOffsetSamples / totalClipSamples) * 32)));
+        const endNorm = Math.min(1, clipLocalOffsetSamples / totalClipSamples);
+        for (let k = 0; k < preSteps; k++) {
+          const mid = ((k + 0.5) / preSteps) * endNorm;
+          curveSrcAdvance +=
+            (clipLocalOffsetSamples / preSteps) *
+            baseSrcRatio *
+            evaluateSpeedAtNorm(clip.speed, mid);
+        }
+      }
+
       const useEnhance = Boolean(clip.audio.enhanceSpeech);
       const hpL = useEnhance ? createBiquadState() : null;
       const hpR = useEnhance ? createBiquadState() : null;
@@ -651,9 +666,16 @@ export function mixProjectAudioBuffers(
       for (let i = 0; i < renderLen; i++) {
         const outIdx = startSample + i;
         const localIdx = clipLocalOffsetSamples + i;
+        const sampleAdvance = hasSpeedCurve
+          ? curveSrcAdvance
+          : localIdx * baseSrcRatio * speedRate;
+        if (hasSpeedCurve) {
+          const localNorm = Math.min(1, localIdx / totalClipSamples);
+          curveSrcAdvance += baseSrcRatio * evaluateSpeedAtNorm(clip.speed, localNorm);
+        }
         const srcPos = clip.reversed
-          ? Math.max(0, buf.left.length - 1 - (srcStart + localIdx * srcRatio))
-          : srcStart + localIdx * srcRatio;
+          ? Math.max(0, buf.left.length - 1 - (srcStart + sampleAdvance))
+          : srcStart + sampleAdvance;
         const idx0 = Math.floor(srcPos) % buf.left.length;
         const frac = srcPos - Math.floor(srcPos);
         const idx1 = (idx0 + 1) % buf.left.length;

@@ -99,7 +99,7 @@ import type {
 } from './workers/whisper.worker';
 import { AudioMixerPanel } from './components/AudioMixerPanel';
 import { ExportModal } from './components/ExportModal';
-import { InspectorPanel } from './components/InspectorPanel';
+import { InspectorPanel, type InspectorTab } from './components/InspectorPanel';
 import { LeftDock, type LeftDockTab } from './components/LeftDock';
 import { PreviewStage } from './components/PreviewStage';
 import { ProjectModal } from './components/ProjectModal';
@@ -168,6 +168,10 @@ export default function App() {
   const [inspectorWidthPx, setInspectorWidthPx] = React.useState(320);
   const [mixerHeightPx, setMixerHeightPx] = React.useState(240);
   const [previewFrameTick, setPreviewFrameTick] = React.useState(0);
+  const [requestedInspectorTab, setRequestedInspectorTab] = React.useState<{
+    tab: InspectorTab;
+    nonce: number;
+  } | null>(null);
 
   const dragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const maskDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
@@ -1697,6 +1701,7 @@ export default function App() {
           onOpenAudioMixer={() => setShowAudioMixer(true)}
           widthPx={inspectorWidthPx}
           onResizeWidth={setInspectorWidthPx}
+          requestedTab={requestedInspectorTab}
           onUpdateClip={(clipId, updater) =>
             commitProject((p) => ({
               ...p,
@@ -2245,6 +2250,91 @@ export default function App() {
             'Clear Work Area'
           );
           showNotice('Cleared Work Area');
+        }}
+        hasCopiedAttributes={copiedAttrs !== null}
+        onDuplicateClip={(clipId) => {
+          const src = project.clips.find((c) => c.id === clipId);
+          if (!src) return;
+          const dup = duplicateClipAtTime(src, src.startMs + src.durationMs);
+          commitProject(
+            (p) => ({ ...p, clips: [...p.clips, dup] }),
+            'Duplicate Clip'
+          );
+          setSelectedClipIds([dup.id]);
+          showNotice(`Duplicated "${src.label}"`);
+        }}
+        onSetClipSpeedRate={(clipId, rate) => {
+          commitProject(
+            (p) => ({
+              ...p,
+              clips: p.clips.map((c) =>
+                c.id === clipId
+                  ? { ...c, speed: { ...c.speed, rate, curvePoints: [] } }
+                  : c
+              ),
+            }),
+            `Set Speed ${rate}x`
+          );
+          showNotice(`Set clip speed to ${rate}x`);
+        }}
+        onEditClipSpeedRamp={(clipId) => {
+          setSelectedClipIds([clipId]);
+          setRequestedInspectorTab((prev) => ({
+            tab: 'basic',
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        }}
+        onCopyClipAttributes={(clipId) => {
+          const src = project.clips.find((c) => c.id === clipId);
+          if (!src) return;
+          setCopiedAttrs({
+            transform: {
+              ...src.transform,
+              mask: cloneClipMask(src.transform.mask),
+            },
+            color: { ...src.color },
+            effects: src.effects.map((e) => ({ ...e })),
+            keying: { ...src.keying },
+          });
+          showNotice(`Copied attributes from "${src.label}"`);
+        }}
+        onPasteClipAttributes={(clipId) => {
+          if (!copiedAttrs) return;
+          commitProject(
+            (p) => ({
+              ...p,
+              clips: p.clips.map((c) =>
+                c.id === clipId
+                  ? {
+                      ...c,
+                      transform: {
+                        ...copiedAttrs.transform,
+                        mask: cloneClipMask(copiedAttrs.transform.mask),
+                      },
+                      color: { ...copiedAttrs.color },
+                      effects: copiedAttrs.effects.map((e) => ({ ...e, id: makeId('fx') })),
+                      keying: { ...copiedAttrs.keying },
+                    }
+                  : c
+              ),
+            }),
+            'Paste Attributes'
+          );
+          showNotice('Pasted color, transform & effects');
+        }}
+        onResetClipFades={(clipId) => {
+          commitProject(
+            (p) => ({
+              ...p,
+              clips: p.clips.map((c) =>
+                c.id === clipId
+                  ? { ...c, audio: { ...c.audio, fadeInMs: 0, fadeOutMs: 0 } }
+                  : c
+              ),
+            }),
+            'Reset Audio Fades'
+          );
+          showNotice('Cleared clip fade-in and fade-out');
         }}
       />
 

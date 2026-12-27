@@ -39,6 +39,7 @@ import { AudioMixerPanel } from './AudioMixerPanel';
 import { ColorWheelsInspector } from './ColorWheelsInspector';
 import { KeyframeGraphEditor } from './KeyframeGraphEditor';
 import { LutGridInspector } from './LutGridInspector';
+import { SpeedRampEditor } from './SpeedRampEditor';
 import { VectorscopeInspector } from './VectorscopeInspector';
 import type {
   BlendMode,
@@ -77,37 +78,8 @@ interface InspectorPanelProps {
   onOpenAudioMixer?: () => void;
   widthPx?: number;
   onResizeWidth?: (widthPx: number) => void;
+  requestedTab?: { tab: InspectorTab; nonce: number } | null;
 }
-
-const SPEED_CURVE_PRESETS = [
-  { label: 'Flat 1x', pts: [] },
-  {
-    label: 'Hero Ramp',
-    pts: [
-      { tNorm: 0, rate: 2.5 },
-      { tNorm: 0.35, rate: 0.45 },
-      { tNorm: 0.7, rate: 0.45 },
-      { tNorm: 1, rate: 2.5 },
-    ],
-  },
-  {
-    label: 'Bullet Time',
-    pts: [
-      { tNorm: 0, rate: 1.5 },
-      { tNorm: 0.4, rate: 0.25 },
-      { tNorm: 0.65, rate: 0.25 },
-      { tNorm: 1, rate: 1.5 },
-    ],
-  },
-  {
-    label: 'Jump Cut Surge',
-    pts: [
-      { tNorm: 0, rate: 0.8 },
-      { tNorm: 0.5, rate: 3.2 },
-      { tNorm: 1, rate: 1.0 },
-    ],
-  },
-];
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   project,
@@ -133,8 +105,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onOpenAudioMixer,
   widthPx = 320,
   onResizeWidth,
+  requestedTab = null,
 }) => {
   const [activeTab, setActiveTab] = React.useState<InspectorTab>('basic');
+  React.useEffect(() => {
+    if (requestedTab) {
+      setActiveTab(requestedTab.tab);
+    }
+  }, [requestedTab]);
   const [kfProperty, setKfProperty] = React.useState<KeyframeProperty>('scale');
   const [kfEasing, setKfEasing] = React.useState<EasingType>('easeInOut');
   const [bezierCtrl, setBezierCtrl] = React.useState<[number, number, number, number]>([
@@ -767,12 +745,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
             </div>
 
-            {/* Speed & Speed Curve Presets */}
+            {/* Speed & Interactive Speed Ramp Curve */}
             <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2.5">
               <div className="flex items-center justify-between">
                 <h3 className="font-semibold text-zinc-800 dark:text-zinc-200">Speed</h3>
                 <span className="font-mono-tabular text-amber-500">
-                  {selectedClip.speed.rate.toFixed(2)}x
+                  {selectedClip.speed.curvePoints.length >= 2
+                    ? 'Ramp'
+                    : `${selectedClip.speed.rate.toFixed(2)}x`}
                 </span>
               </div>
               <input
@@ -786,52 +766,40 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   const nextRate = Number(e.target.value);
                   onUpdateClip(selectedClip.id, (c) => ({
                     ...c,
-                    speed: { ...c.speed, rate: nextRate },
+                    speed: { ...c.speed, rate: nextRate, curvePoints: [] },
                   }));
                 }}
                 className="w-full accent-amber-500"
               />
+              <SpeedRampEditor
+                clip={selectedClip}
+                playheadMs={playheadMs}
+                onJumpToTime={onJumpToTime}
+                onUpdateClip={onUpdateClip}
+                onShowNotice={onShowNotice}
+              />
               {workspaceMode === 'advanced' && (
-                <>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {SPEED_CURVE_PRESETS.map((preset) => (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() =>
-                          onUpdateClip(selectedClip.id, (c) => ({
-                            ...c,
-                            speed: { ...c.speed, curvePoints: preset.pts },
-                          }))
-                        }
-                        className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 text-[11px] text-left"
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex items-center justify-between pt-1">
-                    <span className="text-zinc-500">Slow-Mo Mode</span>
-                    <select
-                      aria-label="Slow motion frame interpolation"
-                      value={selectedClip.speed.interpolation}
-                      onChange={(e) =>
-                        onUpdateClip(selectedClip.id, (c) => ({
-                          ...c,
-                          speed: {
-                            ...c.speed,
-                            interpolation: e.target.value as 'nearest' | 'blend' | 'optical_flow',
-                          },
-                        }))
-                      }
-                      className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-[11px]"
-                    >
-                      <option value="nearest">Frame Sampling</option>
-                      <option value="blend">Frame Blending</option>
-                      <option value="optical_flow">Optical Flow</option>
-                    </select>
-                  </div>
-                </>
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-zinc-500">Slow-Mo Mode</span>
+                  <select
+                    aria-label="Slow motion frame interpolation"
+                    value={selectedClip.speed.interpolation}
+                    onChange={(e) =>
+                      onUpdateClip(selectedClip.id, (c) => ({
+                        ...c,
+                        speed: {
+                          ...c.speed,
+                          interpolation: e.target.value as 'nearest' | 'blend' | 'optical_flow',
+                        },
+                      }))
+                    }
+                    className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-[11px]"
+                  >
+                    <option value="nearest">Frame Sampling</option>
+                    <option value="blend">Frame Blending</option>
+                    <option value="optical_flow">Optical Flow</option>
+                  </select>
+                </div>
               )}
               <label className="flex items-center justify-between">
                 <span className="text-zinc-500">Keep Audio Pitch</span>

@@ -1,4 +1,10 @@
-import type { ClipSpeedConfig, EasingType, Keyframe, TimelineClip } from './types';
+import type {
+  ClipSpeedConfig,
+  EasingType,
+  Keyframe,
+  SpeedCurvePoint,
+  TimelineClip,
+} from './types';
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -105,27 +111,182 @@ export function evaluateKeyframes(
   return defaultValue;
 }
 
+export const SPEED_MIN_RATE = 0.25;
+export const SPEED_MAX_RATE = 4.0;
+
+export interface SpeedCurvePreset {
+  id: string;
+  label: string;
+  pts: SpeedCurvePoint[];
+}
+
+export const SPEED_CURVE_PRESETS: SpeedCurvePreset[] = [
+  { id: 'flat', label: 'Flat 1x', pts: [] },
+  {
+    id: 'montage',
+    label: 'Montage',
+    pts: [
+      { tNorm: 0, rate: 2.2 },
+      { tNorm: 0.25, rate: 0.6 },
+      { tNorm: 0.75, rate: 0.6 },
+      { tNorm: 1, rate: 2.2 },
+    ],
+  },
+  {
+    id: 'hero',
+    label: 'Hero Ramp',
+    pts: [
+      { tNorm: 0, rate: 2.5 },
+      { tNorm: 0.35, rate: 0.45 },
+      { tNorm: 0.7, rate: 0.45 },
+      { tNorm: 1, rate: 2.5 },
+    ],
+  },
+  {
+    id: 'bullet',
+    label: 'Bullet Time',
+    pts: [
+      { tNorm: 0, rate: 1.5 },
+      { tNorm: 0.4, rate: 0.25 },
+      { tNorm: 0.65, rate: 0.25 },
+      { tNorm: 1, rate: 1.5 },
+    ],
+  },
+  {
+    id: 'surge',
+    label: 'Jump Surge',
+    pts: [
+      { tNorm: 0, rate: 0.8 },
+      { tNorm: 0.5, rate: 3.2 },
+      { tNorm: 1, rate: 1.0 },
+    ],
+  },
+  {
+    id: 'flashOut',
+    label: 'Flash Out',
+    pts: [
+      { tNorm: 0, rate: 0.65 },
+      { tNorm: 0.7, rate: 0.85 },
+      { tNorm: 1, rate: 3.5 },
+    ],
+  },
+];
+
 export function evaluateSpeedAtNorm(speed: ClipSpeedConfig, tNorm: number): number {
   const pts = speed.curvePoints;
-  if (!pts || pts.length === 0) return speed.rate;
+  if (!pts || pts.length === 0) return clamp(speed.rate, SPEED_MIN_RATE, SPEED_MAX_RATE);
   const sorted = [...pts].sort((a, b) => a.tNorm - b.tNorm);
   const u = clamp(tNorm, 0, 1);
 
-  if (u <= sorted[0].tNorm) return sorted[0].rate;
-  if (u >= sorted[sorted.length - 1].tNorm) return sorted[sorted.length - 1].rate;
+  if (u <= sorted[0].tNorm) return clamp(sorted[0].rate, SPEED_MIN_RATE, SPEED_MAX_RATE);
+  if (u >= sorted[sorted.length - 1].tNorm) {
+    return clamp(sorted[sorted.length - 1].rate, SPEED_MIN_RATE, SPEED_MAX_RATE);
+  }
 
   for (let i = 0; i < sorted.length - 1; i++) {
     const p0 = sorted[i];
     const p1 = sorted[i + 1];
     if (u >= p0.tNorm && u <= p1.tNorm) {
       const span = p1.tNorm - p0.tNorm;
-      if (span <= 0) return p1.rate;
+      if (span <= 0) return clamp(p1.rate, SPEED_MIN_RATE, SPEED_MAX_RATE);
       const localT = (u - p0.tNorm) / span;
       const smooth = localT * localT * (3 - 2 * localT);
-      return p0.rate + (p1.rate - p0.rate) * smooth;
+      return clamp(p0.rate + (p1.rate - p0.rate) * smooth, SPEED_MIN_RATE, SPEED_MAX_RATE);
     }
   }
-  return speed.rate;
+  return clamp(speed.rate, SPEED_MIN_RATE, SPEED_MAX_RATE);
+}
+
+export function normalizeSpeedCurvePoints(pts: SpeedCurvePoint[]): SpeedCurvePoint[] {
+  return [...pts]
+    .map((p) => ({
+      tNorm: Number(clamp(p.tNorm, 0, 1).toFixed(4)),
+      rate: Number(clamp(Math.round(p.rate * 20) / 20, SPEED_MIN_RATE, SPEED_MAX_RATE).toFixed(2)),
+    }))
+    .sort((a, b) => a.tNorm - b.tNorm);
+}
+
+export function insertSpeedCurvePoint(
+  speed: ClipSpeedConfig,
+  tNorm: number,
+  rate: number
+): { points: SpeedCurvePoint[]; activeIndex: number } {
+  const baseRate = clamp(speed.rate || 1, SPEED_MIN_RATE, SPEED_MAX_RATE);
+  const base: SpeedCurvePoint[] =
+    speed.curvePoints && speed.curvePoints.length >= 2
+      ? normalizeSpeedCurvePoints(speed.curvePoints)
+      : [
+          { tNorm: 0, rate: baseRate },
+          { tNorm: 1, rate: baseRate },
+        ];
+
+  const clampedT = Number(clamp(tNorm, 0, 1).toFixed(4));
+  const clampedR = Number(
+    clamp(Math.round(rate * 20) / 20, SPEED_MIN_RATE, SPEED_MAX_RATE).toFixed(2)
+  );
+
+  const nearIdx = base.findIndex((p) => Math.abs(p.tNorm - clampedT) <= 0.025);
+  if (nearIdx !== -1) {
+    const updated = base.map((p, i) => (i === nearIdx ? { ...p, rate: clampedR } : p));
+    return { points: updated, activeIndex: nearIdx };
+  }
+
+  const next = normalizeSpeedCurvePoints([...base, { tNorm: clampedT, rate: clampedR }]);
+  const activeIndex = next.findIndex((p) => Math.abs(p.tNorm - clampedT) < 0.001);
+  return { points: next, activeIndex: activeIndex === -1 ? 0 : activeIndex };
+}
+
+export function moveSpeedCurvePoint(
+  pts: SpeedCurvePoint[],
+  index: number,
+  nextTNorm: number,
+  nextRate: number
+): SpeedCurvePoint[] {
+  if (index < 0 || index >= pts.length) return pts;
+  const sorted = normalizeSpeedCurvePoints(pts);
+  const clampedRate = Number(
+    clamp(Math.round(nextRate * 20) / 20, SPEED_MIN_RATE, SPEED_MAX_RATE).toFixed(2)
+  );
+
+  let clampedT = clamp(nextTNorm, 0, 1);
+  if (sorted.length >= 2) {
+    if (index === 0) {
+      clampedT = 0;
+    } else if (index === sorted.length - 1) {
+      clampedT = 1;
+    } else {
+      const minT = sorted[index - 1].tNorm + 0.02;
+      const maxT = sorted[index + 1].tNorm - 0.02;
+      clampedT = minT <= maxT ? clamp(clampedT, minT, maxT) : sorted[index].tNorm;
+    }
+  }
+
+  return sorted.map((p, i) =>
+    i === index ? { tNorm: Number(clampedT.toFixed(4)), rate: clampedRate } : p
+  );
+}
+
+export function deleteSpeedCurvePoint(
+  pts: SpeedCurvePoint[],
+  index: number
+): SpeedCurvePoint[] {
+  if (pts.length <= 2 || index <= 0 || index >= pts.length - 1) {
+    return pts;
+  }
+  const next = pts.filter((_, i) => i !== index);
+  return next.length >= 2 ? next : [];
+}
+
+export function computeEffectiveAverageSpeed(speed: ClipSpeedConfig): number {
+  if (!speed.curvePoints || speed.curvePoints.length < 2) {
+    return clamp(speed.rate || 1, SPEED_MIN_RATE, SPEED_MAX_RATE);
+  }
+  const steps = 32;
+  let sum = 0;
+  for (let i = 0; i < steps; i++) {
+    sum += evaluateSpeedAtNorm(speed, (i + 0.5) / steps);
+  }
+  return sum / steps;
 }
 
 /**

@@ -12,6 +12,7 @@ import {
   evaluateDuckScaleAtTime,
   mixProjectAudioBuffers,
 } from '../core/audioMix';
+import { evaluateSpeedAtNorm } from '../core/keyframes';
 import { isSafeMediaUrl } from '../core/timeline';
 import type { CutbenchProject, MediaAsset, Track } from '../core/types';
 
@@ -619,6 +620,26 @@ export class CutbenchAudioEngine {
       const clipPlayStartAt = ctx.currentTime + whenOffsetSec;
       const activeStartMs = Math.max(startTimeMs, clip.startMs);
       const activeEndMs = clipEnd;
+
+      if (clip.speed.curvePoints && clip.speed.curvePoints.length >= 2) {
+        const rateSteps = 16;
+        for (let step = 0; step <= rateSteps; step++) {
+          const frac = step / rateSteps;
+          const globalMs = activeStartMs + frac * (activeEndMs - activeStartMs);
+          const localNorm = Math.max(
+            0,
+            Math.min(1, (globalMs - clip.startMs) / Math.max(1, clip.durationMs))
+          );
+          const r = Math.max(0.25, Math.min(4, evaluateSpeedAtNorm(clip.speed, localNorm)));
+          const atTime = clipPlayStartAt + (globalMs - activeStartMs) / 1000;
+          if (step === 0) {
+            source.playbackRate.setValueAtTime(r, atTime);
+          } else {
+            source.playbackRate.linearRampToValueAtTime(r, atTime);
+          }
+        }
+      }
+
       const clampedFades = clampClipFades(
         clip.audio.fadeInMs,
         clip.audio.fadeOutMs,
