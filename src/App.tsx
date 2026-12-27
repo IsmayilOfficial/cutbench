@@ -18,6 +18,10 @@ import {
 } from './core/defaults';
 import { cloneClipMask } from './core/mask';
 import {
+  deleteClipKeyframesBatch,
+  retimeClipKeyframesBatch,
+} from './core/keyframes';
+import {
   createCommandHistory,
   createDeleteClipCommand,
   createPatchCommand,
@@ -2004,6 +2008,35 @@ export default function App() {
             };
           });
         }}
+        onPreviewBatchRetimeKeyframes={(clipId, selectedIds, deltaMs) => {
+          if (!kfDragOrigClipsRef.current) {
+            kfDragOrigClipsRef.current = project.clips;
+          }
+          const origClipsSnapshot = kfDragOrigClipsRef.current;
+          const idSet = new Set(selectedIds);
+          setHistory((h) => {
+            const origClip = origClipsSnapshot.find((c) => c.id === clipId);
+            if (!origClip) return h;
+            const nextClip = retimeClipKeyframesBatch(origClip, idSet, deltaMs);
+            return {
+              ...h,
+              present: {
+                ...h.present,
+                clips: h.present.clips.map((c) => (c.id === clipId ? nextClip : c)),
+              },
+            };
+          });
+        }}
+        onDeleteKeyframesBatch={(clipId, selectedIds) => {
+          const idSet = new Set(selectedIds);
+          if (idSet.size === 0) return;
+          commitProject((p) => ({
+            ...p,
+            clips: p.clips.map((c) =>
+              c.id === clipId ? deleteClipKeyframesBatch(c, idSet) : c
+            ),
+          }));
+        }}
         onCommitKeyframeDrag={() => {
           const origClips = kfDragOrigClipsRef.current;
           kfDragOrigClipsRef.current = null;
@@ -2011,7 +2044,7 @@ export default function App() {
           setHistory((h) => {
             if (origClips === h.present.clips) return h;
             const prevProj = { ...h.present, clips: origClips };
-            const cmd = createPatchCommand('Retime Clip Keyframe', prevProj, h.present);
+            const cmd = createPatchCommand('Retime Keyframes', prevProj, h.present);
             return {
               past: [...h.past, cmd],
               present: h.present,

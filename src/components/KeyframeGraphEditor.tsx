@@ -1,6 +1,12 @@
 import React from 'react';
 import { Diamond, Plus, Trash2, Zap } from 'lucide-react';
-import { applyEasing, evaluateKeyframes } from '../core/keyframes';
+import {
+  applyEasing,
+  computeClampedBatchDeltaMs,
+  deleteClipKeyframesBatch,
+  evaluateKeyframes,
+  selectItemsInRect,
+} from '../core/keyframes';
 import { makeId } from '../core/timeline';
 import type {
   EasingType,
@@ -138,11 +144,41 @@ export const KeyframeGraphEditor: React.FC<KeyframeGraphEditorProps> = ({
   onUpdateClip,
   onShowNotice,
 }) => {
-  const [selectedKfId, setSelectedKfId] = React.useState<string | null>(null);
+  const [selectedKfIds, setSelectedKfIds] = React.useState<string[]>([]);
+  const [primaryKfId, setPrimaryKfId] = React.useState<string | null>(null);
+  const [valMarquee, setValMarquee] = React.useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
   const bezSvgRef = React.useRef<SVGSVGElement>(null);
   const valSvgRef = React.useRef<SVGSVGElement>(null);
   const bezDragRef = React.useRef<'p1' | 'p2' | null>(null);
-  const valDragRef = React.useRef<{ kind: 'kf'; id: string } | { kind: 'playhead' } | null>(null);
+  const valDragRef = React.useRef<
+    | {
+        kind: 'kf-group';
+        anchorId: string;
+        startX: number;
+        startY: number;
+        origKfs: Keyframe[];
+        selectedIds: string[];
+        origTimesMs: number[];
+        origAnchorTimeMs: number;
+        origAnchorVal: number;
+        moved: boolean;
+        clickedId: string;
+      }
+    | {
+        kind: 'marquee';
+        startX: number;
+        startY: number;
+        moved: boolean;
+        additive: boolean;
+        baseIds: string[];
+      }
+    | null
+  >(null);
 
   const meta = PROPERTY_META.find((p) => p.id === kfProperty) ?? PROPERTY_META[0];
   const sortedKfs = React.useMemo(
@@ -150,18 +186,33 @@ export const KeyframeGraphEditor: React.FC<KeyframeGraphEditorProps> = ({
     [selectedClip.keyframes, kfProperty]
   );
 
-  // Sync selected keyframe safely when property or clip changes
+  // Sync selected keyframes safely when property or clip changes
   React.useEffect(() => {
     if (sortedKfs.length === 0) {
-      setSelectedKfId(null);
+      if (selectedKfIds.length > 0) setSelectedKfIds([]);
+      if (primaryKfId !== null) setPrimaryKfId(null);
       return;
     }
-    if (!selectedKfId || !sortedKfs.some((k) => k.id === selectedKfId)) {
-      setSelectedKfId(sortedKfs[0].id);
+    const validIds = new Set(sortedKfs.map((k) => k.id));
+    const kept = selectedKfIds.filter((id) => validIds.has(id));
+    if (kept.length === 0) {
+      setSelectedKfIds([sortedKfs[0].id]);
+      setPrimaryKfId(sortedKfs[0].id);
+    } else if (kept.length !== selectedKfIds.length) {
+      setSelectedKfIds(kept);
+      if (!primaryKfId || !validIds.has(primaryKfId)) {
+        setPrimaryKfId(kept[0]);
+      }
+    } else if (!primaryKfId || !validIds.has(primaryKfId)) {
+      setPrimaryKfId(kept[0]);
     }
-  }, [sortedKfs, selectedKfId]);
+  }, [sortedKfs, selectedKfIds, primaryKfId]);
 
-  const activeKf = sortedKfs.find((k) => k.id === selectedKfId) ?? sortedKfs[0] ?? null;
+  const activeKf =
+    sortedKfs.find((k) => k.id === primaryKfId) ??
+    sortedKfs.find((k) => selectedKfIds.includes(k.id)) ??
+    sortedKfs[0] ??
+    null;
   const activeEasing: EasingType = activeKf ? activeKf.easing : kfEasing;
   const activeBezier: [number, number, number, number] =
     activeKf?.easing === 'bezier' && activeKf.bezier
@@ -195,13 +246,48 @@ export const KeyframeGraphEditor: React.FC<KeyframeGraphEditorProps> = ({
   const applyCurveToActive = (easing: EasingType, bezier?: [number, number, number, number]) => {
     onChangeEasing(easing);
     if (bezier) onChangeBezier(bezier);
-    if (activeKf) {
-      updateKfById(activeKf.id, (k) => ({
-        ...k,
-        easing,
-        bezier: easing === 'bezier' ? bezier ?? activeBezier : undefined,
-      }));
-    }
+    const targetIds =
+      selectedKfIds.length > 0
+        ? new Set(selectedKfIds)
+        : activeKf
+        ? new Set([activeKf.id])
+        : null;
+    if (!targetIds || targetIds.size === 0) return;
+    const nextBezier = easing === 'bezier' ? bezier ?? activeBezier : undefined;
+    onUpdateClip(selectedClip.id, (c) => ({
+      ...c,
+      keyframes: {
+        ...c.keyframes,
+        [kfProperty]: (c.keyframes[kfProperty] ?? [])
+          .map((k) =>
+            targetIds.has(k.id)
+              ? { ...k, easing, bezier: nextBezier }
+              : k
+          )
+          .sort((a, b) => a.timeMs - b.timeMs),
+      },
+    }));
+  };
+
+  const toggleKfSelection = (kfId: string) => {
+    setSelectedKfIds((prev) => {
+      if (prev.includes(kfId)) {
+        const next = prev.filter((id) => id !== kfId);
+        if (primaryKfId === kfId) setPrimaryKfId(next[0] ?? null);
+        return next;
+      }
+      setPrimaryKfId(kfId);
+      return [...prev, kfId];
+    });
+  };
+
+  const deleteSelectedKeyframes = () => {
+    if (selectedKfIds.length === 0) return;
+    const idSet = new Set(selectedKfIds);
+    onUpdateClip(selectedClip.id, (c) => deleteClipKeyframesBatch(c, idSet));
+    setSelectedKfIds([]);
+    setPrimaryKfId(null);
+    onShowNotice?.(`Deleted ${idSet.size} keyframe${idSet.size === 1 ? '' : 's'}`);
   };
 
   const addKeyframeAtPlayhead = () => {
@@ -227,7 +313,8 @@ export const KeyframeGraphEditor: React.FC<KeyframeGraphEditorProps> = ({
         },
       };
     });
-    setSelectedKfId(newId);
+    setSelectedKfIds([newId]);
+    setPrimaryKfId(newId);
     onShowNotice?.(`Added ${meta.label} keyframe at ${(tMs / 1000).toFixed(2)}s`);
   };
 
@@ -259,7 +346,8 @@ export const KeyframeGraphEditor: React.FC<KeyframeGraphEditorProps> = ({
     }));
     onChangeEasing('bezier');
     onChangeBezier([0.42, 0, 0.58, 1]);
-    setSelectedKfId(k1Id);
+    setSelectedKfIds([k1Id]);
+    setPrimaryKfId(k1Id);
     onShowNotice?.(`Created 2-point ${meta.label} curve`);
   };
 
@@ -330,14 +418,84 @@ export const KeyframeGraphEditor: React.FC<KeyframeGraphEditorProps> = ({
     if (rect.width <= 0 || rect.height <= 0) return;
     const px = ((e.clientX - rect.left) / rect.width) * VAL_W;
     const py = ((e.clientY - rect.top) / rect.height) * VAL_H;
-    const tMs = Math.round(clamp((px - VP_L) / VW_IN, 0, 1) * clipDur);
-    if (drag.kind === 'playhead') {
-      onJumpToTime(selectedClip.startMs + tMs);
+
+    if (drag.kind === 'marquee') {
+      const dist = Math.hypot(px - drag.startX, py - drag.startY);
+      if (dist > 4) drag.moved = true;
+      if (!drag.moved) return;
+      const box = {
+        x1: clamp(drag.startX, 0, VAL_W),
+        y1: clamp(drag.startY, 0, VAL_H),
+        x2: clamp(px, 0, VAL_W),
+        y2: clamp(py, 0, VAL_H),
+      };
+      setValMarquee(box);
+      const hitIds = selectItemsInRect(
+        sortedKfs.map((k) => ({ id: k.id, x: toValX(k.timeMs), y: toValY(k.value) })),
+        box
+      );
+      const nextIds = drag.additive
+        ? Array.from(new Set([...drag.baseIds, ...hitIds]))
+        : hitIds;
+      setSelectedKfIds(nextIds);
+      if (nextIds.length > 0 && (!primaryKfId || !nextIds.includes(primaryKfId))) {
+        setPrimaryKfId(nextIds[0]);
+      }
       return;
     }
-    const rawVal = valMin + clamp(1 - (py - VP_T) / VH_IN, 0, 1) * valSpan;
-    const snapped = Number((Math.round(rawVal / meta.step) * meta.step).toFixed(2));
-    updateKfById(drag.id, (k) => ({ ...k, timeMs: tMs, value: clamp(snapped, meta.min, meta.max) }));
+
+    if (Math.hypot(px - drag.startX, py - drag.startY) > 2) {
+      drag.moved = true;
+    }
+    if (!drag.moved) return;
+
+    const rawDeltaMs = ((px - drag.startX) / VW_IN) * clipDur;
+    const clampedDeltaMs = computeClampedBatchDeltaMs(
+      drag.origTimesMs,
+      rawDeltaMs,
+      clipDur
+    );
+    const rawDeltaVal = -((py - drag.startY) / VH_IN) * valSpan;
+    const snappedDeltaVal = Math.round(rawDeltaVal / meta.step) * meta.step;
+    const origMap = new Map(drag.origKfs.map((k) => [k.id, k]));
+    const selSet = new Set(drag.selectedIds);
+
+    onUpdateClip(selectedClip.id, (c) => ({
+      ...c,
+      keyframes: {
+        ...c.keyframes,
+        [kfProperty]: (c.keyframes[kfProperty] ?? [])
+          .map((k) => {
+            if (!selSet.has(k.id)) return k;
+            const orig = origMap.get(k.id);
+            if (!orig) return k;
+            return {
+              ...k,
+              timeMs: Math.round(clamp(orig.timeMs + clampedDeltaMs, 0, clipDur)),
+              value: Number(
+                clamp(orig.value + snappedDeltaVal, meta.min, meta.max).toFixed(2)
+              ),
+            };
+          })
+          .sort((a, b) => a.timeMs - b.timeMs),
+      },
+    }));
+  };
+
+  const handleValPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    const drag = valDragRef.current;
+    const svg = valSvgRef.current;
+    if (drag?.kind === 'marquee' && !drag.moved && svg) {
+      const rect = svg.getBoundingClientRect();
+      const px = ((e.clientX - rect.left) / rect.width) * VAL_W;
+      const tMs = Math.round(clamp((px - VP_L) / VW_IN, 0, 1) * clipDur);
+      onJumpToTime(selectedClip.startMs + tMs);
+    } else if (drag?.kind === 'kf-group' && !drag.moved) {
+      setSelectedKfIds([drag.clickedId]);
+      setPrimaryKfId(drag.clickedId);
+    }
+    valDragRef.current = null;
+    setValMarquee(null);
   };
 
   return (
@@ -654,34 +812,87 @@ export const KeyframeGraphEditor: React.FC<KeyframeGraphEditorProps> = ({
 
       {/* Evaluated Value Over Clip Time Graph */}
       <div className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-950 p-2 space-y-1">
-        <div className="flex items-center justify-between text-[10px]">
-          <span className="text-zinc-400 font-medium">{meta.label} Over Time</span>
-          <span className="font-mono-tabular text-zinc-200">
+        <div className="flex items-center justify-between text-[10px] gap-1">
+          <span className="text-zinc-400 font-medium truncate">
+            {meta.label} Over Time
+          </span>
+          <span className="font-mono-tabular text-zinc-200 shrink-0">
             {evalAtPlayhead.toFixed(2)}
             {meta.unit}
           </span>
         </div>
+        {(sortedKfs.length >= 2 || selectedKfIds.length >= 2) && (
+          <div
+            data-testid="kf-graph-selection-bar"
+            className="flex items-center justify-between text-[9px] text-zinc-400 pt-0.5"
+          >
+            <span className="font-mono-tabular text-sky-400">
+              {selectedKfIds.length} of {sortedKfs.length} selected
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="kf-graph-select-all"
+                onClick={() => {
+                  const allIds = sortedKfs.map((k) => k.id);
+                  setSelectedKfIds(allIds);
+                  setPrimaryKfId(allIds[0] ?? null);
+                }}
+                className="hover:text-zinc-100"
+              >
+                All
+              </button>
+              {selectedKfIds.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="kf-graph-delete-selected"
+                    onClick={deleteSelectedKeyframes}
+                    className="text-red-400 hover:text-red-300"
+                  >
+                    Del ({selectedKfIds.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedKfIds([]);
+                      setPrimaryKfId(null);
+                    }}
+                    className="hover:text-zinc-100"
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
         <svg
           ref={valSvgRef}
           viewBox={`0 0 ${VAL_W} ${VAL_H}`}
           data-testid="value-curve-svg"
-          className="w-full h-24 block touch-none select-none cursor-pointer"
+          className="w-full h-24 block touch-none select-none cursor-crosshair"
           onPointerDown={(e) => {
             const svg = valSvgRef.current;
             if (!svg) return;
             const rect = svg.getBoundingClientRect();
             const px = ((e.clientX - rect.left) / rect.width) * VAL_W;
-            const tMs = Math.round(clamp((px - VP_L) / VW_IN, 0, 1) * clipDur);
-            valDragRef.current = { kind: 'playhead' };
+            const py = ((e.clientY - rect.top) / rect.height) * VAL_H;
+            valDragRef.current = {
+              kind: 'marquee',
+              startX: px,
+              startY: py,
+              moved: false,
+              additive: e.shiftKey,
+              baseIds: e.shiftKey ? selectedKfIds : [],
+            };
             svg.setPointerCapture(e.pointerId);
-            onJumpToTime(selectedClip.startMs + tMs);
           }}
           onPointerMove={handleValPointerMove}
-          onPointerUp={() => {
-            valDragRef.current = null;
-          }}
+          onPointerUp={handleValPointerUp}
           onPointerCancel={() => {
             valDragRef.current = null;
+            setValMarquee(null);
           }}
         >
           {/* Baseline */}
@@ -722,31 +933,92 @@ export const KeyframeGraphEditor: React.FC<KeyframeGraphEditorProps> = ({
             strokeWidth="1.25"
           />
 
+          {/* Marquee Box Overlay */}
+          {valMarquee && (
+            <rect
+              data-testid="value-curve-marquee"
+              x={Math.min(valMarquee.x1, valMarquee.x2)}
+              y={Math.min(valMarquee.y1, valMarquee.y2)}
+              width={Math.abs(valMarquee.x2 - valMarquee.x1)}
+              height={Math.abs(valMarquee.y2 - valMarquee.y1)}
+              fill="rgba(56,189,248,0.16)"
+              stroke="#38bdf8"
+              strokeWidth="1"
+              strokeDasharray="3 2"
+              pointerEvents="none"
+            />
+          )}
+
           {/* Draggable Diamond Keyframes */}
           {sortedKfs.map((kf) => {
             const x = toValX(kf.timeMs);
             const y = toValY(kf.value);
-            const isSel = kf.id === activeKf?.id;
+            const isSel = selectedKfIds.includes(kf.id);
+            const isPrimary = kf.id === activeKf?.id;
             return (
               <g
                 key={kf.id}
+                data-testid={`kf-graph-diamond-${kf.id}`}
+                data-selected={isSel ? 'true' : 'false'}
                 transform={`translate(${x} ${y})`}
                 className="cursor-grab active:cursor-grabbing"
                 onPointerDown={(e) => {
                   e.stopPropagation();
-                  setSelectedKfId(kf.id);
-                  valDragRef.current = { kind: 'kf', id: kf.id };
-                  valSvgRef.current?.setPointerCapture(e.pointerId);
+                  if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                    toggleKfSelection(kf.id);
+                    return;
+                  }
+                  const alreadyInSelection =
+                    selectedKfIds.includes(kf.id) && selectedKfIds.length > 1;
+                  const dragIds = alreadyInSelection ? selectedKfIds : [kf.id];
+                  if (!alreadyInSelection) {
+                    setSelectedKfIds([kf.id]);
+                  }
+                  setPrimaryKfId(kf.id);
+                  const svg = valSvgRef.current;
+                  if (!svg) return;
+                  const rect = svg.getBoundingClientRect();
+                  const px = ((e.clientX - rect.left) / rect.width) * VAL_W;
+                  const py = ((e.clientY - rect.top) / rect.height) * VAL_H;
+                  const origTimesMs = sortedKfs
+                    .filter((item) => dragIds.includes(item.id))
+                    .map((item) => item.timeMs);
+                  valDragRef.current = {
+                    kind: 'kf-group',
+                    anchorId: kf.id,
+                    startX: px,
+                    startY: py,
+                    origKfs: sortedKfs.map((item) => ({ ...item })),
+                    selectedIds: dragIds,
+                    origTimesMs,
+                    origAnchorTimeMs: kf.timeMs,
+                    origAnchorVal: kf.value,
+                    moved: false,
+                    clickedId: kf.id,
+                  };
+                  svg.setPointerCapture(e.pointerId);
                 }}
               >
                 <circle r="9" fill="transparent" />
+                {isSel && (
+                  <rect
+                    x={-6}
+                    y={-6}
+                    width={12}
+                    height={12}
+                    transform="rotate(45)"
+                    fill="none"
+                    stroke={selectedKfIds.length > 1 ? '#38bdf8' : 'rgba(245,158,11,0.45)'}
+                    strokeWidth="1.2"
+                  />
+                )}
                 <rect
-                  x={isSel ? -4.5 : -3.5}
-                  y={isSel ? -4.5 : -3.5}
-                  width={isSel ? 9 : 7}
-                  height={isSel ? 9 : 7}
+                  x={isPrimary ? -4.5 : isSel ? -4 : -3.5}
+                  y={isPrimary ? -4.5 : isSel ? -4 : -3.5}
+                  width={isPrimary ? 9 : isSel ? 8 : 7}
+                  height={isPrimary ? 9 : isSel ? 8 : 7}
                   transform="rotate(45)"
-                  fill={isSel ? '#f59e0b' : '#e4e4e7'}
+                  fill={isPrimary ? '#f59e0b' : isSel ? '#38bdf8' : '#e4e4e7'}
                   stroke="#09090b"
                   strokeWidth="1.2"
                 />
@@ -765,14 +1037,24 @@ export const KeyframeGraphEditor: React.FC<KeyframeGraphEditorProps> = ({
           </p>
         ) : (
           sortedKfs.map((kf) => {
-            const isSel = kf.id === activeKf?.id;
+            const isSel = selectedKfIds.includes(kf.id);
+            const isPrimary = kf.id === activeKf?.id;
             return (
               <div
                 key={kf.id}
-                onClick={() => setSelectedKfId(kf.id)}
+                onClick={(e) => {
+                  if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                    toggleKfSelection(kf.id);
+                  } else {
+                    setSelectedKfIds([kf.id]);
+                    setPrimaryKfId(kf.id);
+                  }
+                }}
                 className={`px-2 py-1.5 rounded border flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
-                  isSel
+                  isPrimary
                     ? 'border-amber-500 bg-amber-500/10'
+                    : isSel
+                    ? 'border-sky-400 bg-sky-500/10'
                     : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 hover:border-zinc-400 dark:hover:border-zinc-700'
                 }`}
               >
@@ -780,7 +1062,12 @@ export const KeyframeGraphEditor: React.FC<KeyframeGraphEditorProps> = ({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setSelectedKfId(kf.id);
+                    if (e.shiftKey || e.metaKey || e.ctrlKey) {
+                      toggleKfSelection(kf.id);
+                      return;
+                    }
+                    setSelectedKfIds([kf.id]);
+                    setPrimaryKfId(kf.id);
                     onJumpToTime(selectedClip.startMs + kf.timeMs);
                   }}
                   title="Jump playhead to keyframe"

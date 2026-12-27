@@ -35,8 +35,12 @@ import { CUTBENCH_PROJECT_JSON_SCHEMA } from './projectSchema';
 import { Mp4TimestampNormalizer, type NormalizedMuxSample } from './muxerTiming';
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4Target } from 'mp4-muxer';
 import {
+  computeClampedBatchDeltaMs,
+  deleteClipKeyframesBatch,
   evaluateKeyframes,
   mapTimelineToSourceMs,
+  retimeClipKeyframesBatch,
+  selectItemsInRect,
   solveCubicBezier,
 } from './keyframes';
 import {
@@ -1235,5 +1239,93 @@ test('sampleClipWaveformBars trims to source window, reverses, and applies fade 
   assert.ok(Math.abs(faded[0] - 0.25) < 0.01);
   assert.ok(Math.abs(faded[3] - 0.25) < 0.01);
 });
+
+test('batch keyframe helpers clamp rigid deltas, retime/delete selected IDs, and select marquee rects', () => {
+  // Clamps rigid group delta so relative spacing stays intact at both clip boundaries
+  assert.equal(computeClampedBatchDeltaMs([400, 1200, 1800], -700, 3000), -400);
+  assert.equal(computeClampedBatchDeltaMs([400, 1200, 1800], 1500, 3000), 1200);
+  assert.equal(computeClampedBatchDeltaMs([400, 1200], 250, 3000), 250);
+
+  const proj = createInitialProject();
+  const baseClip = {
+    ...proj.clips[0],
+    durationMs: 4000,
+    keyframes: {
+      scale: [
+        { id: 'kf_s1', timeMs: 500, value: 1, easing: 'linear' as const },
+        { id: 'kf_s2', timeMs: 1500, value: 1.4, easing: 'easeOut' as const },
+        { id: 'kf_s3', timeMs: 3200, value: 1.1, easing: 'linear' as const },
+      ],
+      opacity: [
+        { id: 'kf_o1', timeMs: 500, value: 0, easing: 'easeIn' as const },
+        { id: 'kf_o2', timeMs: 2500, value: 1, easing: 'linear' as const },
+      ],
+    },
+  };
+
+  // Retiming shifts selected IDs across properties rigidly while leaving unselected IDs untouched
+  const retimed = retimeClipKeyframesBatch(
+    baseClip,
+    new Set(['kf_s1', 'kf_s2', 'kf_o1']),
+    1000
+  );
+  assert.deepEqual(
+    retimed.keyframes.scale?.map((k) => [k.id, k.timeMs]),
+    [
+      ['kf_s1', 1500],
+      ['kf_s2', 2500],
+      ['kf_s3', 3200],
+    ]
+  );
+  assert.deepEqual(
+    retimed.keyframes.opacity?.map((k) => [k.id, k.timeMs]),
+    [
+      ['kf_o1', 1500],
+      ['kf_o2', 2500],
+    ]
+  );
+
+  // Rigid clamping stops the whole batch at clip duration edge
+  const clampedHigh = retimeClipKeyframesBatch(
+    baseClip,
+    new Set(['kf_s1', 'kf_s2']),
+    5000
+  );
+  assert.deepEqual(
+    clampedHigh.keyframes.scale?.map((k) => [k.id, k.timeMs]),
+    [
+      ['kf_s1', 3000],
+      ['kf_s3', 3200],
+      ['kf_s2', 4000],
+    ]
+  );
+
+  // Batch delete removes only targeted IDs
+  const deleted = deleteClipKeyframesBatch(baseClip, new Set(['kf_s2', 'kf_o1']));
+  assert.deepEqual(
+    deleted.keyframes.scale?.map((k) => k.id),
+    ['kf_s1', 'kf_s3']
+  );
+  assert.deepEqual(
+    deleted.keyframes.opacity?.map((k) => k.id),
+    ['kf_o2']
+  );
+
+  // Marquee selection works regardless of drag direction
+  const items = [
+    { id: 'a', x: 10, y: 10 },
+    { id: 'b', x: 50, y: 40 },
+    { id: 'c', x: 90, y: 80 },
+  ];
+  assert.deepEqual(
+    selectItemsInRect(items, { x1: 60, y1: 50, x2: 5, y2: 5 }),
+    ['a', 'b']
+  );
+  assert.deepEqual(
+    selectItemsInRect(items, { x1: 45, y1: 35, x2: 95, y2: 85 }),
+    ['b', 'c']
+  );
+});
+
 
 

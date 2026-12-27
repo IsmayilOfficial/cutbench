@@ -20,6 +20,10 @@ import {
 } from 'lucide-react';
 import { clampClipFades, sampleClipWaveformBars } from '../core/audioMix';
 import {
+  computeClampedBatchDeltaMs,
+  selectItemsInRect,
+} from '../core/keyframes';
+import {
   formatTimecode,
   getProjectDurationMs,
   isTrackCompatibleForClip,
@@ -102,6 +106,12 @@ interface TimelinePanelProps {
     origTimeMs: number,
     nextTimeMs: number
   ) => void;
+  onPreviewBatchRetimeKeyframes?: (
+    clipId: string,
+    selectedIds: string[],
+    deltaMs: number
+  ) => void;
+  onDeleteKeyframesBatch?: (clipId: string, selectedIds: string[]) => void;
   onCommitKeyframeDrag?: (clipId: string) => void;
   onPreviewClipFade?: (
     clipId: string,
@@ -126,14 +136,19 @@ interface GroupedKeyframeMarker {
   timeMs: number;
   props: string[];
   count: number;
+  ids: string[];
 }
 
 function groupClipKeyframes(clip: TimelineClip): GroupedKeyframeMarker[] {
-  const flat: Array<{ timeMs: number; prop: string }> = [];
+  const flat: Array<{ id: string; timeMs: number; prop: string }> = [];
   for (const [prop, list] of Object.entries(clip.keyframes)) {
     if (!list || list.length === 0) continue;
     for (const kf of list) {
-      flat.push({ timeMs: Math.max(0, Math.min(clip.durationMs, kf.timeMs)), prop });
+      flat.push({
+        id: kf.id,
+        timeMs: Math.max(0, Math.min(clip.durationMs, kf.timeMs)),
+        prop,
+      });
     }
   }
   flat.sort((a, b) => a.timeMs - b.timeMs);
@@ -144,11 +159,13 @@ function groupClipKeyframes(clip: TimelineClip): GroupedKeyframeMarker[] {
       const label = KF_PROPERTY_LABELS[item.prop] ?? item.prop;
       if (!prev.props.includes(label)) prev.props.push(label);
       prev.count += 1;
+      prev.ids.push(item.id);
     } else {
       groups.push({
         timeMs: item.timeMs,
         props: [KF_PROPERTY_LABELS[item.prop] ?? item.prop],
         count: 1,
+        ids: [item.id],
       });
     }
   }
@@ -218,6 +235,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onSelectTransitionCut,
   onSplitClipDirect,
   onPreviewRetimeKeyframe,
+  onPreviewBatchRetimeKeyframes,
+  onDeleteKeyframesBatch,
   onCommitKeyframeDrag,
   onPreviewClipFade,
   onCommitClipFade,
@@ -236,6 +255,18 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [activeKfDrag, setActiveKfDrag] = React.useState<{
     clipId: string;
     localTimeMs: number;
+    groupIds?: string[];
+  } | null>(null);
+  const [selectedKfs, setSelectedKfs] = React.useState<{
+    clipId: string;
+    ids: string[];
+  } | null>(null);
+  const [kfMarquee, setKfMarquee] = React.useState<{
+    clipId: string;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
   } | null>(null);
   const [dropTargetTrackId, setDropTargetTrackId] = React.useState<string | null>(null);
 
@@ -245,13 +276,42 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const playheadRef = React.useRef(playheadMs);
   playheadRef.current = playheadMs;
 
+  // Prune stale selected keyframe IDs if clip/keyframes changed
+  React.useEffect(() => {
+    if (!selectedKfs) return;
+    const clip = project.clips.find((c) => c.id === selectedKfs.clipId);
+    if (!clip) {
+      setSelectedKfs(null);
+      return;
+    }
+    const existingIds = new Set<string>();
+    for (const list of Object.values(clip.keyframes)) {
+      if (!list) continue;
+      for (const kf of list) existingIds.add(kf.id);
+    }
+    const filtered = selectedKfs.ids.filter((id) => existingIds.has(id));
+    if (filtered.length !== selectedKfs.ids.length) {
+      setSelectedKfs(filtered.length > 0 ? { clipId: selectedKfs.clipId, ids: filtered } : null);
+    }
+  }, [project.clips, selectedKfs]);
+
   const durationMs = Math.max(15000, getProjectDurationMs(project.clips) + 4000);
   const timelineWidthPx = Math.max(820, Math.round((durationMs / 1000) * zoomPxPerSec));
 
   const dragStateRef = React.useRef<{
-    kind: 'move' | 'trim-left' | 'trim-right' | 'scrub' | 'slip-slide' | 'keyframe' | 'fade-in' | 'fade-out';
+    kind:
+      | 'move'
+      | 'trim-left'
+      | 'trim-right'
+      | 'scrub'
+      | 'slip-slide'
+      | 'keyframe'
+      | 'kf-marquee'
+      | 'fade-in'
+      | 'fade-out';
     clipId?: string;
     startX: number;
+    startY?: number;
     origStartMs?: number;
     origEndMs?: number;
     origTrackId?: string;
@@ -260,11 +320,22 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     lastAppliedDeltaMs?: number;
     origKfTimeMs?: number;
     currentKfTimeMs?: number;
+    groupIds?: string[];
+    clickedGroupIds?: string[];
+    origTimesMs?: number[];
+    isBatchKfDrag?: boolean;
     clipDurationMs?: number;
     origFadeMs?: number;
     maxFadeMs?: number;
     moved?: boolean;
     snapClips?: TimelineClip[];
+    clipRectLeft?: number;
+    clipRectTop?: number;
+    clipWidthPx?: number;
+    clipHeightPx?: number;
+    additive?: boolean;
+    baseSelectedIds?: string[];
+    kfPoints?: Array<{ id: string; x: number; y: number }>;
   } | null>(null);
 
   const msToPx = (ms: number) => (ms / 1000) * zoomPxPerSec;
@@ -459,6 +530,27 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           st.lastAppliedDeltaMs = deltaMs;
         }
       } else if (
+        st.kind === 'kf-marquee' &&
+        st.clipId &&
+        st.clipRectLeft !== undefined &&
+        st.clipRectTop !== undefined &&
+        st.clipWidthPx !== undefined &&
+        st.clipHeightPx !== undefined &&
+        st.startY !== undefined &&
+        st.kfPoints
+      ) {
+        const x1 = Math.max(0, Math.min(st.clipWidthPx, st.startX - st.clipRectLeft));
+        const y1 = Math.max(0, Math.min(st.clipHeightPx, st.startY - st.clipRectTop));
+        const x2 = Math.max(0, Math.min(st.clipWidthPx, e.clientX - st.clipRectLeft));
+        const y2 = Math.max(0, Math.min(st.clipHeightPx, e.clientY - st.clipRectTop));
+        if (Math.abs(x2 - x1) > 2 || Math.abs(y2 - y1) > 2) st.moved = true;
+        setKfMarquee({ clipId: st.clipId, x1, y1, x2, y2 });
+        const hitIds = selectItemsInRect(st.kfPoints, { x1, y1, x2, y2 });
+        const nextIds = st.additive
+          ? Array.from(new Set([...(st.baseSelectedIds ?? []), ...hitIds]))
+          : hitIds;
+        setSelectedKfs(nextIds.length > 0 ? { clipId: st.clipId, ids: nextIds } : null);
+      } else if (
         st.kind === 'keyframe' &&
         st.clipId &&
         st.origKfTimeMs !== undefined &&
@@ -504,35 +596,92 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           }
         }
 
-        nextLocalMs = Math.max(0, Math.min(st.clipDurationMs, Math.round(nextLocalMs)));
-        const prevTarget = st.currentKfTimeMs ?? st.origKfTimeMs;
-        if (nextLocalMs !== prevTarget) {
-          onPreviewRetimeKeyframe?.(st.clipId, st.origKfTimeMs, nextLocalMs);
-          st.currentKfTimeMs = nextLocalMs;
-        }
-
-        setActiveKfDrag({ clipId: st.clipId, localTimeMs: nextLocalMs });
-        if (snapTarget) {
-          setSnapGuide({
-            globalTimeMs: snapTarget.globalTimeMs,
-            source: snapTarget.source,
-            label: snapTarget.label,
-            context: 'keyframe',
-          });
-          setDragReadout({
+        if (
+          st.isBatchKfDrag &&
+          st.groupIds &&
+          st.groupIds.length > 0 &&
+          st.origTimesMs &&
+          st.origTimesMs.length > 0 &&
+          onPreviewBatchRetimeKeyframes
+        ) {
+          const requestedDelta = nextLocalMs - st.origKfTimeMs;
+          const clampedDelta = computeClampedBatchDeltaMs(
+            st.origTimesMs,
+            requestedDelta,
+            st.clipDurationMs
+          );
+          if (clampedDelta !== requestedDelta) {
+            snapTarget = null;
+          }
+          nextLocalMs = st.origKfTimeMs + clampedDelta;
+          if (clampedDelta !== st.lastAppliedDeltaMs) {
+            st.lastAppliedDeltaMs = clampedDelta;
+            onPreviewBatchRetimeKeyframes(st.clipId, st.groupIds, clampedDelta);
+            st.currentKfTimeMs = nextLocalMs;
+          }
+          const deltaLabel = `${clampedDelta >= 0 ? '+' : ''}${(clampedDelta / 1000).toFixed(2)}s`;
+          setActiveKfDrag({
             clipId: st.clipId,
-            label: `KF ${(nextLocalMs / 1000).toFixed(2)}s · ${snapTarget.label}`,
-            snapped: snapTarget.source,
+            localTimeMs: nextLocalMs,
+            groupIds: st.groupIds,
           });
+          if (snapTarget) {
+            setSnapGuide({
+              globalTimeMs: snapTarget.globalTimeMs,
+              source: snapTarget.source,
+              label: snapTarget.label,
+              context: 'keyframe',
+            });
+            setDragReadout({
+              clipId: st.clipId,
+              label: `${st.groupIds.length} KFs · ${deltaLabel} · ${snapTarget.label}`,
+              snapped: snapTarget.source,
+            });
+          } else {
+            setSnapGuide(null);
+            setDragReadout({
+              clipId: st.clipId,
+              label:
+                snapEnabled && bypassSnap
+                  ? `${st.groupIds.length} KFs · ${deltaLabel} · Free`
+                  : `${st.groupIds.length} KFs · ${deltaLabel}`,
+            });
+          }
         } else {
-          setSnapGuide(null);
-          setDragReadout({
+          nextLocalMs = Math.max(0, Math.min(st.clipDurationMs, Math.round(nextLocalMs)));
+          const prevTarget = st.currentKfTimeMs ?? st.origKfTimeMs;
+          if (nextLocalMs !== prevTarget) {
+            onPreviewRetimeKeyframe?.(st.clipId, st.origKfTimeMs, nextLocalMs);
+            st.currentKfTimeMs = nextLocalMs;
+          }
+
+          setActiveKfDrag({
             clipId: st.clipId,
-            label:
-              snapEnabled && bypassSnap
-                ? `KF ${(nextLocalMs / 1000).toFixed(2)}s · Free`
-                : `KF ${(nextLocalMs / 1000).toFixed(2)}s`,
+            localTimeMs: nextLocalMs,
+            groupIds: st.groupIds,
           });
+          if (snapTarget) {
+            setSnapGuide({
+              globalTimeMs: snapTarget.globalTimeMs,
+              source: snapTarget.source,
+              label: snapTarget.label,
+              context: 'keyframe',
+            });
+            setDragReadout({
+              clipId: st.clipId,
+              label: `KF ${(nextLocalMs / 1000).toFixed(2)}s · ${snapTarget.label}`,
+              snapped: snapTarget.source,
+            });
+          } else {
+            setSnapGuide(null);
+            setDragReadout({
+              clipId: st.clipId,
+              label:
+                snapEnabled && bypassSnap
+                  ? `KF ${(nextLocalMs / 1000).toFixed(2)}s · Free`
+                  : `KF ${(nextLocalMs / 1000).toFixed(2)}s`,
+            });
+          }
         }
       } else if (
         (st.kind === 'fade-in' || st.kind === 'fade-out') &&
@@ -564,9 +713,16 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       } else if (st?.kind === 'keyframe' && st.clipId) {
         if (st.moved) {
           onCommitKeyframeDrag?.(st.clipId);
-        } else if (st.origStartMs !== undefined && st.origKfTimeMs !== undefined) {
-          onSeek(st.origStartMs + st.origKfTimeMs);
+        } else {
+          if (st.clickedGroupIds && st.clickedGroupIds.length > 0) {
+            setSelectedKfs({ clipId: st.clipId, ids: st.clickedGroupIds });
+          }
+          if (st.origStartMs !== undefined && st.origKfTimeMs !== undefined) {
+            onSeek(st.origStartMs + st.origKfTimeMs);
+          }
         }
+      } else if (st?.kind === 'kf-marquee' && st.clipId && !st.moved && !st.additive) {
+        setSelectedKfs(null);
       } else if ((st?.kind === 'fade-in' || st?.kind === 'fade-out') && st.clipId) {
         onCommitClipFade?.(st.clipId);
       }
@@ -574,6 +730,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       setDragReadout(null);
       setSnapGuide(null);
       setActiveKfDrag(null);
+      setKfMarquee(null);
       setDropTargetTrackId(null);
     };
 
@@ -591,6 +748,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     onTrimClip,
     onSlipOrSlideClip,
     onPreviewRetimeKeyframe,
+    onPreviewBatchRetimeKeyframes,
     onCommitKeyframeDrag,
     onPreviewClipFade,
     onCommitClipFade,
@@ -763,6 +921,34 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {selectedKfs && selectedKfs.ids.length > 0 && (
+            <div
+              data-testid="timeline-kf-selection-bar"
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-sky-500/60 bg-sky-500/10 text-[10px] font-mono-tabular text-sky-400"
+            >
+              <span>{selectedKfs.ids.length} KF{selectedKfs.ids.length === 1 ? '' : 's'}</span>
+              {onDeleteKeyframesBatch && (
+                <button
+                  type="button"
+                  data-testid="timeline-kf-delete-selected"
+                  onClick={() => {
+                    onDeleteKeyframesBatch(selectedKfs.clipId, selectedKfs.ids);
+                    setSelectedKfs(null);
+                  }}
+                  className="px-1 rounded hover:bg-red-500/20 text-red-400 font-sans font-medium"
+                >
+                  Delete
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectedKfs(null)}
+                className="px-1 rounded hover:bg-zinc-700/40 text-zinc-400 hover:text-zinc-200 font-sans"
+              >
+                Clear
+              </button>
+            </div>
+          )}
           <button
             type="button"
             onClick={onAddMarker}
@@ -995,6 +1181,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   }}
                   data-testid={`track-lane-${track.id}`}
                   style={{ height: `${hPx}px` }}
+                  onMouseDown={(e) => {
+                    if (e.target === e.currentTarget) {
+                      setSelectedKfs(null);
+                    }
+                  }}
                   onDragOver={(e) => {
                     e.preventDefault();
                     if (
@@ -1218,6 +1409,46 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               e.clientX - rect.left + scrollRef.current.scrollLeft;
                             onSplitClipDirect(clip.id, pxToMs(relX));
                             return;
+                          }
+                          if (e.altKey && kfGroups.length > 0) {
+                            const clipRect = e.currentTarget.getBoundingClientRect();
+                            onSelectClip(clip.id, false);
+                            const kfPoints: Array<{ id: string; x: number; y: number }> = [];
+                            for (const g of kfGroups) {
+                              const rawLeft =
+                                clip.durationMs > 0
+                                  ? (g.timeMs / clip.durationMs) * clipRect.width
+                                  : 0;
+                              const cx = Math.max(
+                                8,
+                                Math.min(Math.max(8, clipRect.width - 8), rawLeft)
+                              );
+                              for (const id of g.ids) {
+                                kfPoints.push({ id, x: cx, y: clipRect.height - 6 });
+                              }
+                            }
+                            const baseSelectedIds =
+                              e.shiftKey && selectedKfs?.clipId === clip.id
+                                ? selectedKfs.ids
+                                : [];
+                            dragStateRef.current = {
+                              kind: 'kf-marquee',
+                              clipId: clip.id,
+                              startX: e.clientX,
+                              startY: e.clientY,
+                              clipRectLeft: clipRect.left,
+                              clipRectTop: clipRect.top,
+                              clipWidthPx: clipRect.width,
+                              clipHeightPx: clipRect.height,
+                              additive: e.shiftKey,
+                              baseSelectedIds,
+                              kfPoints,
+                              moved: false,
+                            };
+                            return;
+                          }
+                          if (selectedKfs && selectedKfs.clipId !== clip.id) {
+                            setSelectedKfs(null);
                           }
                           onSelectClip(clip.id, e.shiftKey);
                           if (editTool === 'slip' || editTool === 'slide') {
@@ -1495,9 +1726,67 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                           return null;
                         })()}
 
-                        {/* Draggable Keyframe Diamonds */}
+                        {/* Keyframe Marquee Box Overlay */}
+                        {kfMarquee && kfMarquee.clipId === clip.id && (
+                          <div
+                            data-testid={`clip-kf-marquee-${clip.id}`}
+                            style={{
+                              left: `${Math.min(kfMarquee.x1, kfMarquee.x2)}px`,
+                              top: `${Math.min(kfMarquee.y1, kfMarquee.y2)}px`,
+                              width: `${Math.abs(kfMarquee.x2 - kfMarquee.x1)}px`,
+                              height: `${Math.abs(kfMarquee.y2 - kfMarquee.y1)}px`,
+                            }}
+                            className="pointer-events-none absolute border border-dashed border-sky-400 bg-sky-400/20 rounded-[1px] z-30"
+                          />
+                        )}
+
+                        {/* Draggable Keyframe Diamonds + Marquee Strip */}
                         {kfGroups.length > 0 && widthPx >= 36 && (
-                          <div className="absolute left-0 right-0 bottom-0 h-3 pointer-events-none z-20">
+                          <div
+                            data-testid={`clip-kf-strip-${clip.id}`}
+                            onMouseDown={(e) => {
+                              if (track.locked) return;
+                              e.stopPropagation();
+                              const clipEl = e.currentTarget.parentElement;
+                              if (!clipEl) return;
+                              const clipRect = clipEl.getBoundingClientRect();
+                              onSelectClip(clip.id, false);
+                              const kfPoints: Array<{ id: string; x: number; y: number }> = [];
+                              for (const g of kfGroups) {
+                                const rawLeft =
+                                  clip.durationMs > 0
+                                    ? (g.timeMs / clip.durationMs) * clipRect.width
+                                    : 0;
+                                const cx = Math.max(
+                                  8,
+                                  Math.min(Math.max(8, clipRect.width - 8), rawLeft)
+                                );
+                                for (const id of g.ids) {
+                                  kfPoints.push({ id, x: cx, y: clipRect.height - 6 });
+                                }
+                              }
+                              const baseSelectedIds =
+                                e.shiftKey && selectedKfs?.clipId === clip.id
+                                  ? selectedKfs.ids
+                                  : [];
+                              dragStateRef.current = {
+                                kind: 'kf-marquee',
+                                clipId: clip.id,
+                                startX: e.clientX,
+                                startY: e.clientY,
+                                clipRectLeft: clipRect.left,
+                                clipRectTop: clipRect.top,
+                                clipWidthPx: clipRect.width,
+                                clipHeightPx: clipRect.height,
+                                additive: e.shiftKey,
+                                baseSelectedIds,
+                                kfPoints,
+                                moved: false,
+                              };
+                            }}
+                            title="Drag across strip (or Alt+drag clip) to box-select keyframes"
+                            className="absolute left-0 right-0 bottom-0 h-3.5 pointer-events-auto cursor-crosshair z-20"
+                          >
                             {kfGroups.map((kf, idx) => {
                               const rawLeft =
                                 clip.durationMs > 0
@@ -1509,9 +1798,15 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               );
                               const globalKfMs = clip.startMs + kf.timeMs;
                               const atPlayhead = Math.abs(playheadMs - globalKfMs) <= 45;
+                              const isKfSelected =
+                                selectedKfs?.clipId === clip.id &&
+                                kf.ids.some((id) => selectedKfs.ids.includes(id));
                               const isActiveDragged =
                                 activeKfDrag?.clipId === clip.id &&
-                                Math.abs(activeKfDrag.localTimeMs - kf.timeMs) <= 12;
+                                (Math.abs(activeKfDrag.localTimeMs - kf.timeMs) <= 12 ||
+                                  Boolean(
+                                    activeKfDrag.groupIds?.some((id) => kf.ids.includes(id))
+                                  ));
                               const isSnapAlignedTarget =
                                 Boolean(snapGuide) &&
                                 snapGuide?.context === 'keyframe' &&
@@ -1520,7 +1815,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               const isActiveSnapped =
                                 isActiveDragged &&
                                 Boolean(snapGuide) &&
-                                snapGuide?.context === 'keyframe';
+                                snapGuide?.context === 'keyframe' &&
+                                Math.abs((snapGuide?.globalTimeMs ?? -9999) - globalKfMs) <= 2;
                               const snapRingClass =
                                 snapGuide?.source === 'keyframe'
                                   ? 'ring-2 ring-sky-300'
@@ -1534,13 +1830,52 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                   key={`${clip.id}-kf-${idx}-${Math.round(kf.timeMs)}`}
                                   type="button"
                                   data-testid={`clip-kf-${clip.id}-${Math.round(kf.timeMs)}`}
+                                  data-selected={isKfSelected ? 'true' : 'false'}
                                   aria-label={`Keyframe at ${(kf.timeMs / 1000).toFixed(2)}s (${kf.props.join(', ')})`}
-                                  title={`${(kf.timeMs / 1000).toFixed(2)}s · ${kf.props.join(', ')} (click to jump, drag to retime, Shift bypasses snap)`}
+                                  title={`${(kf.timeMs / 1000).toFixed(2)}s · ${kf.props.join(', ')} (click to jump, Shift+click multi-select, drag to retime)`}
                                   style={{ left: `${clampedLeft}px` }}
                                   onMouseDown={(e) => {
                                     e.stopPropagation();
                                     if (track.locked) return;
                                     onSelectClip(clip.id, false);
+                                    const curSel =
+                                      selectedKfs?.clipId === clip.id ? selectedKfs.ids : [];
+                                    if (e.shiftKey) {
+                                      const allPresent = kf.ids.every((id) =>
+                                        curSel.includes(id)
+                                      );
+                                      const nextIds = allPresent
+                                        ? curSel.filter((id) => !kf.ids.includes(id))
+                                        : Array.from(new Set([...curSel, ...kf.ids]));
+                                      setSelectedKfs(
+                                        nextIds.length > 0
+                                          ? { clipId: clip.id, ids: nextIds }
+                                          : null
+                                      );
+                                      return;
+                                    }
+                                    const alreadySelectedInGroup =
+                                      curSel.length > 0 &&
+                                      kf.ids.some((id) => curSel.includes(id));
+                                    const activeGroupIds = alreadySelectedInGroup
+                                      ? curSel
+                                      : kf.ids;
+                                    if (!alreadySelectedInGroup) {
+                                      setSelectedKfs({ clipId: clip.id, ids: kf.ids });
+                                    }
+                                    const origTimesMs: number[] = [];
+                                    const idSet = new Set(activeGroupIds);
+                                    for (const list of Object.values(clip.keyframes)) {
+                                      if (!list) continue;
+                                      for (const item of list) {
+                                        if (idSet.has(item.id)) {
+                                          origTimesMs.push(item.timeMs);
+                                        }
+                                      }
+                                    }
+                                    const isBatch =
+                                      activeGroupIds.length > 1 &&
+                                      Boolean(onPreviewBatchRetimeKeyframes);
                                     dragStateRef.current = {
                                       kind: 'keyframe',
                                       clipId: clip.id,
@@ -1548,6 +1883,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                       origStartMs: clip.startMs,
                                       origKfTimeMs: kf.timeMs,
                                       currentKfTimeMs: kf.timeMs,
+                                      lastAppliedDeltaMs: 0,
+                                      groupIds: activeGroupIds,
+                                      clickedGroupIds: kf.ids,
+                                      origTimesMs,
+                                      isBatchKfDrag: isBatch,
                                       clipDurationMs: clip.durationMs,
                                       moved: false,
                                       snapClips: projectRef.current.clips,
@@ -1559,12 +1899,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                       : isSnapAlignedTarget
                                       ? `bg-sky-200 ${snapRingClass} scale-125`
                                       : isActiveDragged
-                                      ? 'bg-amber-200 ring-1 ring-white scale-115'
+                                      ? 'bg-amber-200 ring-2 ring-sky-400 scale-115'
+                                      : isKfSelected
+                                      ? 'bg-sky-300 ring-2 ring-sky-400 scale-115'
                                       : atPlayhead
                                       ? 'bg-amber-300 ring-1 ring-white scale-110'
                                       : isSelected
                                       ? 'bg-amber-400'
-                                      : 'bg-sky-300'
+                                      : 'bg-sky-300/80'
                                   }`}
                                 />
                               );

@@ -167,3 +167,107 @@ export function mapTimelineToSourceMs(
   }
   return clip.sourceInMs + mappedProgress * sourceSpan;
 }
+
+/**
+ * Clamps a horizontal batch delta so that every selected keyframe remains inside
+ * [0, clipDurationMs] while preserving the exact relative spacing between them.
+ */
+export function computeClampedBatchDeltaMs(
+  origTimesMs: number[],
+  requestedDeltaMs: number,
+  clipDurationMs: number
+): number {
+  if (origTimesMs.length === 0) return 0;
+  const safeDur = Math.max(0, clipDurationMs);
+  let minAllowed = -Infinity;
+  let maxAllowed = Infinity;
+  for (const t of origTimesMs) {
+    minAllowed = Math.max(minAllowed, -t);
+    maxAllowed = Math.min(maxAllowed, safeDur - t);
+  }
+  return Math.round(clamp(requestedDeltaMs, minAllowed, maxAllowed));
+}
+
+/**
+ * Retimes all keyframes on a clip whose IDs belong to selectedIds by deltaMs,
+ * clamping the group as a rigid block so relative spacing is preserved.
+ */
+export function retimeClipKeyframesBatch(
+  clip: TimelineClip,
+  selectedIds: Set<string>,
+  requestedDeltaMs: number
+): TimelineClip {
+  if (selectedIds.size === 0) return clip;
+  const origTimes: number[] = [];
+  for (const list of Object.values(clip.keyframes)) {
+    if (!list) continue;
+    for (const kf of list) {
+      if (selectedIds.has(kf.id)) {
+        origTimes.push(kf.timeMs);
+      }
+    }
+  }
+  if (origTimes.length === 0) return clip;
+  const clampedDelta = computeClampedBatchDeltaMs(
+    origTimes,
+    requestedDeltaMs,
+    clip.durationMs
+  );
+  if (clampedDelta === 0) return clip;
+
+  const nextKeyframes: TimelineClip['keyframes'] = { ...clip.keyframes };
+  for (const prop of Object.keys(nextKeyframes) as Array<keyof TimelineClip['keyframes']>) {
+    const list = nextKeyframes[prop];
+    if (!list || list.length === 0) continue;
+    nextKeyframes[prop] = list
+      .map((kf) =>
+        selectedIds.has(kf.id)
+          ? {
+              ...kf,
+              timeMs: Math.round(clamp(kf.timeMs + clampedDelta, 0, clip.durationMs)),
+            }
+          : kf
+      )
+      .sort((a, b) => a.timeMs - b.timeMs);
+  }
+  return { ...clip, keyframes: nextKeyframes };
+}
+
+/**
+ * Removes all keyframes whose IDs are in selectedIds from a clip.
+ */
+export function deleteClipKeyframesBatch(
+  clip: TimelineClip,
+  selectedIds: Set<string>
+): TimelineClip {
+  if (selectedIds.size === 0) return clip;
+  let changed = false;
+  const nextKeyframes: TimelineClip['keyframes'] = { ...clip.keyframes };
+  for (const prop of Object.keys(nextKeyframes) as Array<keyof TimelineClip['keyframes']>) {
+    const list = nextKeyframes[prop];
+    if (!list || list.length === 0) continue;
+    const filtered = list.filter((kf) => !selectedIds.has(kf.id));
+    if (filtered.length !== list.length) {
+      changed = true;
+      nextKeyframes[prop] = filtered;
+    }
+  }
+  return changed ? { ...clip, keyframes: nextKeyframes } : clip;
+}
+
+/**
+ * Returns the IDs of all points whose (x, y) coordinates fall within the normalized marquee box.
+ */
+export function selectItemsInRect(
+  items: Array<{ id: string; x: number; y: number }>,
+  rect: { x1: number; y1: number; x2: number; y2: number }
+): string[] {
+  const minX = Math.min(rect.x1, rect.x2);
+  const maxX = Math.max(rect.x1, rect.x2);
+  const minY = Math.min(rect.y1, rect.y2);
+  const maxY = Math.max(rect.y1, rect.y2);
+  return items
+    .filter((it) => it.x >= minX && it.x <= maxX && it.y >= minY && it.y <= maxY)
+    .map((it) => it.id);
+}
+
