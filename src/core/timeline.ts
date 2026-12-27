@@ -8,6 +8,8 @@ import type {
   KeyframeProperty,
   Marker,
   TimelineClip,
+  Track,
+  TrackKind,
 } from './types';
 
 export const MIN_CLIP_DURATION_MS = 100;
@@ -1167,5 +1169,159 @@ export function snapKeyframeTimeMs(params: {
     target: bestTarget,
   };
 }
+
+export type TimelineSnapSource = 'playhead' | 'marker' | 'keyframe' | 'clip-edge' | 'origin';
+
+export interface TimelineSnapGuide {
+  globalTimeMs: number;
+  source: TimelineSnapSource;
+  label: string;
+}
+
+const TL_SNAP_PRIORITY: Record<TimelineSnapSource, number> = {
+  playhead: 5,
+  marker: 4,
+  'clip-edge': 3,
+  keyframe: 2,
+  origin: 1,
+};
+
+/**
+ * Shared magnetic alignment solver for moving clips (testing both start and end edges)
+ * or trimming a single clip edge against playhead, markers, other clip edges, keyframes, and 00:00.
+ */
+export function snapClipEdgeOrMoveMs(params: {
+  mode: 'move' | 'trim-left' | 'trim-right';
+  candidateStartMs: number;
+  clipDurationMs: number;
+  ignoreClipId: string;
+  clips: TimelineClip[];
+  markers: Marker[];
+  playheadMs: number;
+  thresholdMs: number;
+}): {
+  snappedStartMs: number;
+  snappedEdgeMs: number;
+  guide: TimelineSnapGuide | null;
+} {
+  const {
+    mode,
+    candidateStartMs,
+    clipDurationMs,
+    ignoreClipId,
+    clips,
+    markers,
+    playheadMs,
+    thresholdMs,
+  } = params;
+
+  const targets: Array<{ timeMs: number; source: TimelineSnapSource; label: string }> = [
+    { timeMs: 0, source: 'origin', label: '00:00' },
+    { timeMs: playheadMs, source: 'playhead', label: 'Playhead' },
+  ];
+
+  for (const mk of markers) {
+    targets.push({
+      timeMs: mk.timeMs,
+      source: 'marker',
+      label: mk.label || 'Marker',
+    });
+  }
+
+  for (const c of clips) {
+    if (c.id === ignoreClipId) continue;
+    targets.push({
+      timeMs: c.startMs,
+      source: 'clip-edge',
+      label: `${c.label} Start`,
+    });
+    targets.push({
+      timeMs: c.startMs + c.durationMs,
+      source: 'clip-edge',
+      label: `${c.label} End`,
+    });
+    for (const list of Object.values(c.keyframes)) {
+      if (!list || list.length === 0) continue;
+      for (const kf of list) {
+        targets.push({
+          timeMs: c.startMs + kf.timeMs,
+          source: 'keyframe',
+          label: `KF · ${c.label}`,
+        });
+      }
+    }
+  }
+
+  const probePoints: Array<{ valueMs: number; offsetFromStart: number }> =
+    mode === 'move'
+      ? [
+          { valueMs: candidateStartMs, offsetFromStart: 0 },
+          { valueMs: candidateStartMs + clipDurationMs, offsetFromStart: clipDurationMs },
+        ]
+      : mode === 'trim-left'
+      ? [{ valueMs: candidateStartMs, offsetFromStart: 0 }]
+      : [{ valueMs: candidateStartMs + clipDurationMs, offsetFromStart: clipDurationMs }];
+
+  let bestDist = thresholdMs;
+  let bestTarget: { timeMs: number; source: TimelineSnapSource; label: string } | null = null;
+  let bestOffset = 0;
+
+  for (const probe of probePoints) {
+    for (const target of targets) {
+      const dist = Math.abs(target.timeMs - probe.valueMs);
+      if (dist > thresholdMs) continue;
+      if (
+        !bestTarget ||
+        dist < bestDist - 1 ||
+        (Math.abs(dist - bestDist) <= 1 &&
+          TL_SNAP_PRIORITY[target.source] > TL_SNAP_PRIORITY[bestTarget.source])
+      ) {
+        bestDist = dist;
+        bestTarget = target;
+        bestOffset = probe.offsetFromStart;
+      }
+    }
+  }
+
+  if (!bestTarget) {
+    const safeStart = Math.max(0, Math.round(candidateStartMs));
+    return {
+      snappedStartMs: safeStart,
+      snappedEdgeMs: mode === 'trim-right' ? safeStart + clipDurationMs : safeStart,
+      guide: null,
+    };
+  }
+
+  const rawStart = bestTarget.timeMs - bestOffset;
+  if (rawStart < 0 && mode === 'move') {
+    return {
+      snappedStartMs: 0,
+      snappedEdgeMs: 0,
+      guide: { globalTimeMs: 0, source: 'origin', label: '00:00' },
+    };
+  }
+
+  const snappedStartMs = Math.max(0, Math.round(rawStart));
+  return {
+    snappedStartMs,
+    snappedEdgeMs: Math.round(bestTarget.timeMs),
+    guide: {
+      globalTimeMs: Math.round(bestTarget.timeMs),
+      source: bestTarget.source,
+      label: bestTarget.label,
+    },
+  };
+}
+
+/**
+ * Checks whether a clip originating on sourceKind can be dropped onto targetTrack.
+ */
+export function isTrackCompatibleForClip(
+  sourceKind: TrackKind,
+  targetTrack: Track
+): boolean {
+  return !targetTrack.locked && targetTrack.kind === sourceKind;
+}
+
 
 

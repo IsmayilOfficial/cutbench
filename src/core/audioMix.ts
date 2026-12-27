@@ -48,6 +48,78 @@ export function computeFadeEnvelope(
 }
 
 /**
+ * Resamples an asset's waveformPeaks for a trimmed clip window [sourceInMs, sourceOutMs],
+ * accounting for clip reversal and linear fade-in/fade-out attenuation.
+ */
+export function sampleClipWaveformBars(params: {
+  peaks: number[];
+  assetDurationMs: number;
+  sourceInMs: number;
+  sourceOutMs: number;
+  clipDurationMs: number;
+  fadeInMs: number;
+  fadeOutMs: number;
+  reversed?: boolean;
+  barCount: number;
+}): number[] {
+  const {
+    peaks,
+    assetDurationMs,
+    sourceInMs,
+    sourceOutMs,
+    clipDurationMs,
+    fadeInMs,
+    fadeOutMs,
+    reversed = false,
+    barCount,
+  } = params;
+
+  const count = Math.max(1, Math.floor(barCount));
+  if (!peaks || peaks.length === 0 || clipDurationMs <= 0) {
+    return [];
+  }
+
+  const safeAssetDur = Math.max(1, assetDurationMs || clipDurationMs);
+  const inFrac = Math.max(0, Math.min(1, sourceInMs / safeAssetDur));
+  const outRaw = sourceOutMs > sourceInMs ? sourceOutMs : sourceInMs + clipDurationMs;
+  const outFrac = Math.max(inFrac, Math.min(1, outRaw / safeAssetDur));
+  const spanFrac = Math.max(1 / Math.max(1, peaks.length), outFrac - inFrac);
+
+  const clampedFades = clampClipFades(fadeInMs, fadeOutMs, clipDurationMs);
+  const out = new Array<number>(count);
+
+  for (let i = 0; i < count; i++) {
+    const t0 = i / count;
+    const t1 = (i + 1) / count;
+    const frac0 = reversed ? outFrac - t1 * spanFrac : inFrac + t0 * spanFrac;
+    const frac1 = reversed ? outFrac - t0 * spanFrac : inFrac + t1 * spanFrac;
+
+    const idxStart = Math.max(0, Math.min(peaks.length - 1, Math.floor(frac0 * peaks.length)));
+    const idxEnd = Math.max(
+      idxStart,
+      Math.min(peaks.length - 1, Math.ceil(frac1 * peaks.length) - 1)
+    );
+
+    let peak = 0;
+    for (let j = idxStart; j <= idxEnd; j++) {
+      const v = Math.abs(peaks[j] ?? 0);
+      if (v > peak) peak = v;
+    }
+
+    const midLocalMs = ((t0 + t1) * 0.5) * clipDurationMs;
+    const env = computeFadeEnvelope(
+      midLocalMs,
+      clipDurationMs,
+      clampedFades.fadeInMs,
+      clampedFades.fadeOutMs
+    );
+    out[i] = Math.max(0, Math.min(1, peak * env));
+  }
+
+  return out;
+}
+
+/**
  * Estimates integrated loudness (LUFS) using K-weighted stereo energy approximation
  * aligned with ITU-R BS.1770 / EBU R128 gating.
  */

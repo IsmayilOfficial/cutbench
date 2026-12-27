@@ -1823,14 +1823,14 @@ export default function App() {
             };
           })
         }
-        onMoveClip={(clipId, nextStartMs, nextTrackId) => {
+        onMoveClip={(clipId, nextStartMs, nextTrackId, alreadySnapped) => {
           setHistory((h) => {
             const p = h.present;
             if (!dragOrigClipsRef.current) {
               dragOrigClipsRef.current = p.clips;
             }
             let finalStart = nextStartMs;
-            if (p.settings.snapEnabled) {
+            if (p.settings.snapEnabled && !alreadySnapped) {
               finalStart = snapTimeMs(
                 nextStartMs,
                 p.clips,

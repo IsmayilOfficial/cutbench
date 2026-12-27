@@ -18,12 +18,17 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { clampClipFades } from '../core/audioMix';
+import { clampClipFades, sampleClipWaveformBars } from '../core/audioMix';
 import {
   formatTimecode,
   getProjectDurationMs,
+  isTrackCompatibleForClip,
   type KeyframeSnapSource,
+  MIN_CLIP_DURATION_MS,
+  snapClipEdgeOrMoveMs,
   snapKeyframeTimeMs,
+  type TimelineSnapGuide,
+  type TimelineSnapSource,
 } from '../core/timeline';
 import {
   findAdjacentClipPairs,
@@ -67,7 +72,12 @@ interface TimelinePanelProps {
   onToggleTrackFlag: (trackId: string, flag: 'muted' | 'solo' | 'locked') => void;
   onCycleTrackHeight: (trackId: string) => void;
   onAddTrack: (kind: TrackKind) => void;
-  onMoveClip: (clipId: string, nextStartMs: number, nextTrackId: string) => void;
+  onMoveClip: (
+    clipId: string,
+    nextStartMs: number,
+    nextTrackId: string,
+    alreadySnapped?: boolean
+  ) => void;
   onCommitClipMove: (clipId: string, origStartMs: number, origTrackId: string) => void;
   onTrimClip: (clipId: string, edge: 'left' | 'right', deltaMs: number) => void;
   onSlipOrSlideClip: (clipId: string, deltaMs: number) => void;
@@ -218,20 +228,18 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [dragReadout, setDragReadout] = React.useState<{
     clipId: string;
     label: string;
-    snapped?: KeyframeSnapSource;
+    snapped?: TimelineSnapSource;
   } | null>(null);
-  const [kfSnapGuide, setKfSnapGuide] = React.useState<{
-    globalTimeMs: number;
-    source: KeyframeSnapSource;
-    label: string;
-    clipId: string;
-    localTimeMs: number;
-  } | null>(null);
+  const [snapGuide, setSnapGuide] = React.useState<
+    (TimelineSnapGuide & { context: 'move' | 'trim-left' | 'trim-right' | 'keyframe' }) | null
+  >(null);
   const [activeKfDrag, setActiveKfDrag] = React.useState<{
     clipId: string;
     localTimeMs: number;
   } | null>(null);
+  const [dropTargetTrackId, setDropTargetTrackId] = React.useState<string | null>(null);
 
+  const trackLaneRefs = React.useRef<Record<string, HTMLDivElement | null>>({});
   const projectRef = React.useRef(project);
   projectRef.current = project;
   const playheadRef = React.useRef(playheadMs);
@@ -245,7 +253,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     clipId?: string;
     startX: number;
     origStartMs?: number;
+    origEndMs?: number;
     origTrackId?: string;
+    origTrackKind?: TrackKind;
+    currentTrackId?: string;
     lastAppliedDeltaMs?: number;
     origKfTimeMs?: number;
     currentKfTimeMs?: number;
@@ -274,17 +285,171 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       const dx = e.clientX - st.startX;
       const deltaMs = (dx / zoomPxPerSec) * 1000;
 
-      if (st.kind === 'move' && st.clipId && st.origStartMs !== undefined && st.origTrackId) {
-        onMoveClip(st.clipId, Math.max(0, st.origStartMs + deltaMs), st.origTrackId);
+      if (
+        st.kind === 'move' &&
+        st.clipId &&
+        st.origStartMs !== undefined &&
+        st.origTrackId &&
+        st.clipDurationMs !== undefined
+      ) {
+        const curProject = projectRef.current;
+        const snapEnabled = curProject.settings.snapEnabled;
+        const bypassSnap = e.shiftKey;
+        const rawStartMs = Math.max(0, st.origStartMs + deltaMs);
+        let nextStartMs = Math.round(rawStartMs);
+        let guide: TimelineSnapGuide | null = null;
+
+        if (snapEnabled && !bypassSnap) {
+          const thresholdMs = Math.max(45, Math.min(180, (10 / zoomPxPerSec) * 1000));
+          const snapped = snapClipEdgeOrMoveMs({
+            mode: 'move',
+            candidateStartMs: rawStartMs,
+            clipDurationMs: st.clipDurationMs,
+            ignoreClipId: st.clipId,
+            clips: st.snapClips ?? curProject.clips,
+            markers: curProject.markers,
+            playheadMs: playheadRef.current,
+            thresholdMs,
+          });
+          nextStartMs = snapped.snappedStartMs;
+          guide = snapped.guide;
+        }
+
+        // Resolve vertical cross-track drop target among compatible unlocked tracks
+        let targetTrackId = st.currentTrackId ?? st.origTrackId;
+        if (st.origTrackKind) {
+          for (const tr of curProject.tracks) {
+            if (!isTrackCompatibleForClip(st.origTrackKind, tr)) continue;
+            const laneEl = trackLaneRefs.current[tr.id];
+            if (!laneEl) continue;
+            const rect = laneEl.getBoundingClientRect();
+            if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+              targetTrackId = tr.id;
+              break;
+            }
+          }
+        }
+        st.currentTrackId = targetTrackId;
+        setDropTargetTrackId(targetTrackId !== st.origTrackId ? targetTrackId : null);
+
+        onMoveClip(st.clipId, nextStartMs, targetTrackId, true);
+
+        const targetTrackName =
+          targetTrackId !== st.origTrackId
+            ? curProject.tracks.find((t) => t.id === targetTrackId)?.name
+            : undefined;
+        const timePart = `${(nextStartMs / 1000).toFixed(2)}s`;
+        const trackPart = targetTrackName ? ` → ${targetTrackName}` : '';
+        if (guide) {
+          setSnapGuide({ ...guide, context: 'move' });
+          setDragReadout({
+            clipId: st.clipId,
+            label: `${timePart}${trackPart} · ${guide.label}`,
+            snapped: guide.source,
+          });
+        } else {
+          setSnapGuide(null);
+          setDragReadout({
+            clipId: st.clipId,
+            label: `${timePart}${trackPart}${snapEnabled && bypassSnap ? ' · Free' : ''}`,
+          });
+        }
       } else if (
         (st.kind === 'trim-left' || st.kind === 'trim-right') &&
-        st.clipId
+        st.clipId &&
+        st.origStartMs !== undefined &&
+        st.origEndMs !== undefined
       ) {
+        const curProject = projectRef.current;
+        const snapEnabled = curProject.settings.snapEnabled;
+        const bypassSnap = e.shiftKey;
         const prevDelta = st.lastAppliedDeltaMs ?? 0;
-        const stepDelta = deltaMs - prevDelta;
-        if (Math.abs(stepDelta) >= 20) {
+
+        let targetTotalDelta = deltaMs;
+        let guide: TimelineSnapGuide | null = null;
+        let nextDurMs =
+          st.kind === 'trim-left'
+            ? st.origEndMs - (st.origStartMs + deltaMs)
+            : st.origEndMs + deltaMs - st.origStartMs;
+
+        if (st.kind === 'trim-left') {
+          const minDelta = -st.origStartMs;
+          const maxDelta = st.origEndMs - st.origStartMs - MIN_CLIP_DURATION_MS;
+          const rawStart = st.origStartMs + Math.max(minDelta, Math.min(maxDelta, deltaMs));
+          if (snapEnabled && !bypassSnap) {
+            const thresholdMs = Math.max(45, Math.min(180, (10 / zoomPxPerSec) * 1000));
+            const snapped = snapClipEdgeOrMoveMs({
+              mode: 'trim-left',
+              candidateStartMs: rawStart,
+              clipDurationMs: st.origEndMs - rawStart,
+              ignoreClipId: st.clipId,
+              clips: st.snapClips ?? curProject.clips,
+              markers: curProject.markers,
+              playheadMs: playheadRef.current,
+              thresholdMs,
+            });
+            const clampedStart = Math.max(
+              0,
+              Math.min(st.origEndMs - MIN_CLIP_DURATION_MS, snapped.snappedStartMs)
+            );
+            targetTotalDelta = clampedStart - st.origStartMs;
+            if (snapped.guide && Math.abs(clampedStart - snapped.snappedStartMs) <= 1) {
+              guide = snapped.guide;
+            }
+          } else {
+            targetTotalDelta = rawStart - st.origStartMs;
+          }
+          nextDurMs = st.origEndMs - (st.origStartMs + targetTotalDelta);
+        } else {
+          const minDelta = -(st.origEndMs - st.origStartMs - MIN_CLIP_DURATION_MS);
+          const rawEnd = st.origEndMs + Math.max(minDelta, deltaMs);
+          if (snapEnabled && !bypassSnap) {
+            const thresholdMs = Math.max(45, Math.min(180, (10 / zoomPxPerSec) * 1000));
+            const snapped = snapClipEdgeOrMoveMs({
+              mode: 'trim-right',
+              candidateStartMs: st.origStartMs,
+              clipDurationMs: rawEnd - st.origStartMs,
+              ignoreClipId: st.clipId,
+              clips: st.snapClips ?? curProject.clips,
+              markers: curProject.markers,
+              playheadMs: playheadRef.current,
+              thresholdMs,
+            });
+            const clampedEnd = Math.max(
+              st.origStartMs + MIN_CLIP_DURATION_MS,
+              snapped.snappedEdgeMs
+            );
+            targetTotalDelta = clampedEnd - st.origEndMs;
+            if (snapped.guide && Math.abs(clampedEnd - snapped.snappedEdgeMs) <= 1) {
+              guide = snapped.guide;
+            }
+          } else {
+            targetTotalDelta = rawEnd - st.origEndMs;
+          }
+          nextDurMs = st.origEndMs + targetTotalDelta - st.origStartMs;
+        }
+
+        const stepDelta = targetTotalDelta - prevDelta;
+        if (Math.abs(stepDelta) >= (guide ? 1 : 12)) {
           onTrimClip(st.clipId, st.kind === 'trim-left' ? 'left' : 'right', stepDelta);
-          st.lastAppliedDeltaMs = deltaMs;
+          st.lastAppliedDeltaMs = targetTotalDelta;
+        }
+
+        if (guide) {
+          setSnapGuide({ ...guide, context: st.kind });
+          setDragReadout({
+            clipId: st.clipId,
+            label: `Dur ${(Math.max(0, nextDurMs) / 1000).toFixed(2)}s · ${guide.label}`,
+            snapped: guide.source,
+          });
+        } else {
+          setSnapGuide(null);
+          setDragReadout({
+            clipId: st.clipId,
+            label: `Dur ${(Math.max(0, nextDurMs) / 1000).toFixed(2)}s${
+              snapEnabled && bypassSnap ? ' · Free' : ''
+            }`,
+          });
         }
       } else if (st.kind === 'slip-slide' && st.clipId) {
         const prevDelta = st.lastAppliedDeltaMs ?? 0;
@@ -348,12 +513,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
 
         setActiveKfDrag({ clipId: st.clipId, localTimeMs: nextLocalMs });
         if (snapTarget) {
-          setKfSnapGuide({
+          setSnapGuide({
             globalTimeMs: snapTarget.globalTimeMs,
             source: snapTarget.source,
             label: snapTarget.label,
-            clipId: st.clipId,
-            localTimeMs: nextLocalMs,
+            context: 'keyframe',
           });
           setDragReadout({
             clipId: st.clipId,
@@ -361,7 +525,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             snapped: snapTarget.source,
           });
         } else {
-          setKfSnapGuide(null);
+          setSnapGuide(null);
           setDragReadout({
             clipId: st.clipId,
             label:
@@ -408,8 +572,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       }
       dragStateRef.current = null;
       setDragReadout(null);
-      setKfSnapGuide(null);
+      setSnapGuide(null);
       setActiveKfDrag(null);
+      setDropTargetTrackId(null);
     };
 
     window.addEventListener('mousemove', onMouseMove);
@@ -825,6 +990,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               return (
                 <div
                   key={track.id}
+                  ref={(el) => {
+                    trackLaneRefs.current[track.id] = el;
+                  }}
                   data-testid={`track-lane-${track.id}`}
                   style={{ height: `${hPx}px` }}
                   onDragOver={(e) => {
@@ -890,8 +1058,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     const relX = e.clientX - rect.left + scrollRef.current.scrollLeft;
                     onDropAssetOnTrack(assetId, track.id, pxToMs(relX));
                   }}
-                  className={`relative border-b border-zinc-800/80 ${
-                    track.locked ? 'opacity-60' : ''
+                  className={`relative border-b border-zinc-800/80 transition-colors ${
+                    track.locked
+                      ? 'opacity-60'
+                      : dropTargetTrackId === track.id
+                      ? 'bg-amber-500/12 ring-1 ring-inset ring-amber-400/70'
+                      : ''
                   }`}
                 >
                   {trackClips.map((clip: TimelineClip) => {
@@ -1062,6 +1234,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               startX: e.clientX,
                               origStartMs: clip.startMs,
                               origTrackId: clip.trackId,
+                              origTrackKind: track.kind,
+                              currentTrackId: clip.trackId,
+                              clipDurationMs: clip.durationMs,
+                              snapClips: projectRef.current.clips,
                             };
                           }
                         }}
@@ -1081,7 +1257,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               kind: 'trim-left',
                               clipId: clip.id,
                               startX: e.clientX,
+                              origStartMs: clip.startMs,
+                              origEndMs: clip.startMs + clip.durationMs,
+                              clipDurationMs: clip.durationMs,
                               lastAppliedDeltaMs: 0,
+                              snapClips: projectRef.current.clips,
                             };
                           }}
                           className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-amber-400/80 z-10"
@@ -1243,27 +1423,77 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                           </span>
                         </div>
 
-                        {/* Visual Thumbnail Strip / Waveform Preview */}
-                        {track.heightMode !== 'compact' && (
-                          <div className="h-4 w-full flex items-end gap-[2px] overflow-hidden opacity-60 pointer-events-none">
-                            {track.kind === 'audio' && asset && asset.waveformPeaks.length > 0 ? (
-                              asset.waveformPeaks.slice(0, 32).map((p, idx) => (
-                                <div
-                                  key={idx}
-                                  style={{ height: `${Math.max(15, p * 100)}%` }}
-                                  className="flex-1 bg-emerald-300 rounded-t-[1px]"
-                                />
-                              ))
-                            ) : (asset?.thumbnailUrl || asset?.sourceUrl) && track.kind === 'video' ? (
-                              <img
-                                src={asset.thumbnailUrl || asset.sourceUrl}
-                                alt=""
-                                referrerPolicy="no-referrer"
-                                className="h-full w-full object-cover rounded-[2px] opacity-55"
-                              />
-                            ) : null}
-                          </div>
-                        )}
+                        {/* Visual Thumbnail Strip / Trimmed & Fade-Shaped Waveform Preview */}
+                        {track.heightMode !== 'compact' && (() => {
+                          const hasWave =
+                            supportsAudioFade &&
+                            asset &&
+                            asset.waveformPeaks.length > 0;
+                          const waveBars = hasWave
+                            ? sampleClipWaveformBars({
+                                peaks: asset.waveformPeaks,
+                                assetDurationMs: asset.durationMs,
+                                sourceInMs: clip.sourceInMs,
+                                sourceOutMs: clip.sourceOutMs,
+                                clipDurationMs: clip.durationMs,
+                                fadeInMs: clampedFades.fadeInMs,
+                                fadeOutMs: clampedFades.fadeOutMs,
+                                reversed: clip.reversed,
+                                barCount: Math.max(8, Math.min(84, Math.round(widthPx / 4))),
+                              })
+                            : [];
+                          if (track.kind === 'audio' && waveBars.length > 0) {
+                            return (
+                              <div
+                                data-testid={`clip-waveform-${clip.id}`}
+                                className="h-4 w-full flex items-end gap-[1.5px] overflow-hidden opacity-75 pointer-events-none"
+                              >
+                                {waveBars.map((p, idx) => (
+                                  <div
+                                    key={idx}
+                                    style={{
+                                      height: `${Math.max(4, p * 100).toFixed(1)}%`,
+                                      opacity: p <= 0.02 ? 0.3 : 1,
+                                    }}
+                                    className="flex-1 bg-emerald-300 rounded-t-[1px]"
+                                  />
+                                ))}
+                              </div>
+                            );
+                          }
+                          if (track.kind === 'video' && (asset?.thumbnailUrl || asset?.sourceUrl || waveBars.length > 0)) {
+                            return (
+                              <div className="relative h-5 w-full overflow-hidden rounded-[2px] pointer-events-none">
+                                {(asset?.thumbnailUrl || asset?.sourceUrl) && (
+                                  <img
+                                    src={asset.thumbnailUrl || asset.sourceUrl}
+                                    alt=""
+                                    referrerPolicy="no-referrer"
+                                    className="h-full w-full object-cover opacity-55"
+                                  />
+                                )}
+                                {waveBars.length > 0 && (
+                                  <div
+                                    data-testid={`clip-waveform-${clip.id}`}
+                                    className="absolute left-0 right-0 bottom-0 h-2.5 px-[1px] flex items-end gap-[1px] bg-gradient-to-t from-zinc-950/75 via-zinc-950/35 to-transparent"
+                                  >
+                                    {waveBars.map((p, idx) => (
+                                      <div
+                                        key={idx}
+                                        style={{
+                                          height: `${Math.max(6, p * 100).toFixed(1)}%`,
+                                          opacity: p <= 0.02 ? 0.25 : 0.85,
+                                        }}
+                                        className="flex-1 bg-sky-300/90 rounded-t-[0.5px]"
+                                      />
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+                          return null;
+                        })()}
 
                         {/* Draggable Keyframe Diamonds */}
                         {kfGroups.length > 0 && widthPx >= 36 && (
@@ -1283,16 +1513,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 activeKfDrag?.clipId === clip.id &&
                                 Math.abs(activeKfDrag.localTimeMs - kf.timeMs) <= 12;
                               const isSnapAlignedTarget =
-                                Boolean(kfSnapGuide) &&
+                                Boolean(snapGuide) &&
+                                snapGuide?.context === 'keyframe' &&
                                 !isActiveDragged &&
-                                Math.abs((kfSnapGuide?.globalTimeMs ?? -9999) - globalKfMs) <= 2;
-                              const isActiveSnapped = isActiveDragged && Boolean(kfSnapGuide);
+                                Math.abs((snapGuide?.globalTimeMs ?? -9999) - globalKfMs) <= 2;
+                              const isActiveSnapped =
+                                isActiveDragged &&
+                                Boolean(snapGuide) &&
+                                snapGuide?.context === 'keyframe';
                               const snapRingClass =
-                                kfSnapGuide?.source === 'keyframe'
+                                snapGuide?.source === 'keyframe'
                                   ? 'ring-2 ring-sky-300'
-                                  : kfSnapGuide?.source === 'clip-edge'
+                                  : snapGuide?.source === 'clip-edge'
                                   ? 'ring-2 ring-emerald-300'
-                                  : kfSnapGuide?.source === 'marker'
+                                  : snapGuide?.source === 'marker'
                                   ? 'ring-2 ring-fuchsia-300'
                                   : 'ring-2 ring-amber-200';
                               return (
@@ -1379,7 +1613,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               kind: 'trim-right',
                               clipId: clip.id,
                               startX: e.clientX,
+                              origStartMs: clip.startMs,
+                              origEndMs: clip.startMs + clip.durationMs,
+                              clipDurationMs: clip.durationMs,
                               lastAppliedDeltaMs: 0,
+                              snapClips: projectRef.current.clips,
                             };
                           }}
                           className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-amber-400/80 z-10"
@@ -1487,38 +1725,43 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               );
             })}
 
-            {/* Magnetic Keyframe Alignment Guideline & Snap Indicator */}
-            {kfSnapGuide && (
+            {/* Shared Magnetic Alignment Guideline & Snap Indicator (Moves, Trims, Keyframes) */}
+            {snapGuide && (
               <div
-                data-testid="kf-snap-guideline"
-                data-snap-source={kfSnapGuide.source}
-                style={{ left: `${msToPx(kfSnapGuide.globalTimeMs)}px` }}
+                data-testid="timeline-snap-guideline"
+                data-snap-source={snapGuide.source}
+                data-snap-context={snapGuide.context}
+                style={{ left: `${msToPx(snapGuide.globalTimeMs)}px` }}
                 className="absolute top-0 bottom-0 w-px -translate-x-1/2 pointer-events-none z-30"
               >
                 <div
                   className={`absolute top-0 bottom-0 left-0 w-[1.5px] ${
-                    kfSnapGuide.source === 'keyframe'
+                    snapGuide.source === 'keyframe'
                       ? 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.9)]'
-                      : kfSnapGuide.source === 'clip-edge'
+                      : snapGuide.source === 'clip-edge'
                       ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
-                      : kfSnapGuide.source === 'marker'
+                      : snapGuide.source === 'marker'
                       ? 'bg-fuchsia-400 shadow-[0_0_8px_rgba(232,121,249,0.9)]'
+                      : snapGuide.source === 'origin'
+                      ? 'bg-zinc-200 shadow-[0_0_6px_rgba(244,244,245,0.85)]'
                       : 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.95)]'
                   }`}
                 />
                 <div
                   className={`absolute top-0.5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded text-[9px] font-semibold font-mono-tabular whitespace-nowrap shadow-md flex items-center gap-1 border border-zinc-950/60 ${
-                    kfSnapGuide.source === 'keyframe'
+                    snapGuide.source === 'keyframe'
                       ? 'bg-sky-400 text-zinc-950'
-                      : kfSnapGuide.source === 'clip-edge'
+                      : snapGuide.source === 'clip-edge'
                       ? 'bg-emerald-400 text-zinc-950'
-                      : kfSnapGuide.source === 'marker'
+                      : snapGuide.source === 'marker'
                       ? 'bg-fuchsia-400 text-zinc-950'
+                      : snapGuide.source === 'origin'
+                      ? 'bg-zinc-200 text-zinc-950'
                       : 'bg-amber-400 text-zinc-950'
                   }`}
                 >
                   <span className="inline-block w-1.5 h-1.5 rotate-45 bg-zinc-950/80" />
-                  <span>{kfSnapGuide.label}</span>
+                  <span>{snapGuide.label}</span>
                 </div>
               </div>
             )}
@@ -1530,7 +1773,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             >
               <div
                 className={`w-3 h-3 -ml-[5px] bg-amber-500 rounded-b-sm transition-shadow ${
-                  kfSnapGuide?.source === 'playhead'
+                  snapGuide?.source === 'playhead'
                     ? 'ring-2 ring-white shadow-[0_0_10px_rgba(251,191,36,0.95)]'
                     : ''
                 }`}

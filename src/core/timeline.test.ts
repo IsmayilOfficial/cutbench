@@ -12,10 +12,12 @@ import {
   generateVttFromProject,
   getAspectDimensions,
   isSafeMediaUrl,
+  isTrackCompatibleForClip,
   parseCubeLut,
   parseSrtToTextClips,
   slideClip,
   slipClip,
+  snapClipEdgeOrMoveMs,
   snapKeyframeTimeMs,
   snapTimeMs,
   splitClipAtTime,
@@ -59,6 +61,7 @@ import {
   computeIntegratedLufs,
   encodeWavFromStereoPcm,
   mixProjectAudioBuffers,
+  sampleClipWaveformBars,
 } from './audioMix';
 import { encodeGif89a } from './gifEncoder';
 import {
@@ -1133,4 +1136,104 @@ test('snapKeyframeTimeMs snaps magnetically to playhead, markers, other keyframe
   });
   assert.equal(selfSkip.target, null);
 });
+
+test('snapClipEdgeOrMoveMs handles dual-edge move snaps, trim snaps, and track compatibility', () => {
+  const proj = createInitialProject();
+  const anchor = {
+    ...proj.clips[0],
+    id: 'clip_anchor',
+    label: 'Intro',
+    startMs: 4000,
+    durationMs: 2000,
+    keyframes: {},
+  };
+  const moving = {
+    ...proj.clips[1],
+    id: 'clip_moving',
+    label: 'Main',
+    startMs: 1000,
+    durationMs: 1500,
+    keyframes: {},
+  };
+
+  // Moving clip's END edge (2440 + 1500 = 3940) snaps to anchor's START edge (4000)
+  const endEdgeSnap = snapClipEdgeOrMoveMs({
+    mode: 'move',
+    candidateStartMs: 2440,
+    clipDurationMs: moving.durationMs,
+    ignoreClipId: moving.id,
+    clips: [anchor, moving],
+    markers: [],
+    playheadMs: 9000,
+    thresholdMs: 100,
+  });
+  assert.equal(endEdgeSnap.snappedStartMs, 2500);
+  assert.equal(endEdgeSnap.snappedEdgeMs, 4000);
+  assert.equal(endEdgeSnap.guide?.source, 'clip-edge');
+
+  // Trim-right snaps end edge to playhead at 3000ms
+  const trimRightSnap = snapClipEdgeOrMoveMs({
+    mode: 'trim-right',
+    candidateStartMs: 1000,
+    clipDurationMs: 2060,
+    ignoreClipId: moving.id,
+    clips: [anchor, moving],
+    markers: [],
+    playheadMs: 3000,
+    thresholdMs: 100,
+  });
+  assert.equal(trimRightSnap.snappedEdgeMs, 3000);
+  assert.equal(trimRightSnap.guide?.source, 'playhead');
+
+  // Cross-track compatibility enforces matching kind and unlocked state
+  const videoTrack = { ...proj.tracks.find((t) => t.kind === 'video')!, locked: false };
+  const audioTrack = { ...proj.tracks.find((t) => t.kind === 'audio')!, locked: false };
+  assert.equal(isTrackCompatibleForClip('video', videoTrack), true);
+  assert.equal(isTrackCompatibleForClip('video', { ...videoTrack, locked: true }), false);
+  assert.equal(isTrackCompatibleForClip('video', audioTrack), false);
+});
+
+test('sampleClipWaveformBars trims to source window, reverses, and applies fade envelopes', () => {
+  const peaks = [0.2, 0.4, 0.6, 0.8, 1.0, 0.8, 0.6, 0.4];
+  const trimmed = sampleClipWaveformBars({
+    peaks,
+    assetDurationMs: 8000,
+    sourceInMs: 2000,
+    sourceOutMs: 6000,
+    clipDurationMs: 4000,
+    fadeInMs: 0,
+    fadeOutMs: 0,
+    barCount: 4,
+  });
+  assert.deepEqual(trimmed, [0.6, 0.8, 1.0, 0.8]);
+
+  const reversed = sampleClipWaveformBars({
+    peaks,
+    assetDurationMs: 8000,
+    sourceInMs: 2000,
+    sourceOutMs: 6000,
+    clipDurationMs: 4000,
+    fadeInMs: 0,
+    fadeOutMs: 0,
+    reversed: true,
+    barCount: 4,
+  });
+  assert.deepEqual(reversed, [0.8, 1.0, 0.8, 0.6]);
+
+  const faded = sampleClipWaveformBars({
+    peaks: [1, 1, 1, 1],
+    assetDurationMs: 4000,
+    sourceInMs: 0,
+    sourceOutMs: 4000,
+    clipDurationMs: 4000,
+    fadeInMs: 2000,
+    fadeOutMs: 2000,
+    barCount: 4,
+  });
+  assert.ok(faded[0] < faded[1]);
+  assert.ok(faded[3] < faded[2]);
+  assert.ok(Math.abs(faded[0] - 0.25) < 0.01);
+  assert.ok(Math.abs(faded[3] - 0.25) < 0.01);
+});
+
 
