@@ -1,5 +1,7 @@
 import {
   applyLufsNormalization,
+  clampClipFades,
+  computeFadeEnvelope,
   type DecodedChannelPair,
   encodeWavFromStereoPcm,
   mixProjectAudioBuffers,
@@ -229,6 +231,15 @@ export class CutbenchAudioEngine {
     }
   }
 
+  public syncMasterMix(volumeDb: number, muted: boolean): void {
+    this.masterVolumeDb = Math.max(-48, Math.min(12, Number.isFinite(volumeDb) ? volumeDb : 0));
+    this.masterMuted = Boolean(muted);
+    if (this.ctx && this.masterGain) {
+      const target = this.masterMuted ? 0 : Math.min(4, dbToGain(this.masterVolumeDb));
+      this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.015);
+    }
+  }
+
   public getMasterState(): { volumeDb: number; muted: boolean } {
     return { volumeDb: this.masterVolumeDb, muted: this.masterMuted };
   }
@@ -339,7 +350,13 @@ export class CutbenchAudioEngine {
         );
         const raw = Math.max(0, asset.waveformPeaks[peakIdx] ?? 0);
         const duckScale = project.settings.autoDucking && clip.audio.duckTarget ? 0.45 : 1;
-        const clipLin = raw * dbToGain(clip.audio.volumeDb + tr.volumeDb) * duckScale;
+        const fadeEnv = computeFadeEnvelope(
+          playheadMs - clip.startMs,
+          clip.durationMs,
+          clip.audio.fadeInMs,
+          clip.audio.fadeOutMs
+        );
+        const clipLin = raw * dbToGain(clip.audio.volumeDb + tr.volumeDb) * duckScale * fadeEnv;
         if (clipLin > trPeak) trPeak = clipLin;
       }
 
@@ -361,7 +378,9 @@ export class CutbenchAudioEngine {
       };
     }
 
-    const masterGainLin = this.masterMuted ? 0 : dbToGain(this.masterVolumeDb);
+    const effectiveMasterMuted = project.settings.masterMuted ?? this.masterMuted;
+    const effectiveMasterDb = project.settings.masterVolumeDb ?? this.masterVolumeDb;
+    const masterGainLin = effectiveMasterMuted ? 0 : dbToGain(effectiveMasterDb);
     const mL = Math.sqrt(masterSumSqL) * masterGainLin;
     const mR = Math.sqrt(masterSumSqR) * masterGainLin;
     const mMax = Math.max(mL, mR);
@@ -480,6 +499,10 @@ export class CutbenchAudioEngine {
         this.ensureTrackBus(ctx, tr);
       }
     }
+    this.syncMasterMix(
+      project.settings.masterVolumeDb ?? this.masterVolumeDb,
+      project.settings.masterMuted ?? this.masterMuted
+    );
     this.syncTrackMix(project.tracks);
 
     for (const clip of project.clips) {
@@ -502,13 +525,14 @@ export class CutbenchAudioEngine {
 
       const clipGain = ctx.createGain();
       const duckScale = project.settings.autoDucking && clip.audio.duckTarget ? 0.45 : 1;
-      clipGain.gain.value = Math.max(0, Math.min(4, dbToGain(clip.audio.volumeDb) * duckScale));
+      const baseGain = Math.max(0, Math.min(4, dbToGain(clip.audio.volumeDb) * duckScale));
 
       source.connect(clipGain);
       clipGain.connect(trackBus.gain);
 
       const whenOffsetSec = Math.max(0, (clip.startMs - startTimeMs) / 1000);
-      const offsetIntoClipSec = Math.max(0, (startTimeMs - clip.startMs) / 1000);
+      const offsetIntoClipMs = Math.max(0, startTimeMs - clip.startMs);
+      const offsetIntoClipSec = offsetIntoClipMs / 1000;
       const sourceOffsetSec = Math.min(
         Math.max(0, buffer.duration - 0.05),
         clip.sourceInMs / 1000 + offsetIntoClipSec
@@ -518,7 +542,43 @@ export class CutbenchAudioEngine {
         (clipEnd - Math.max(startTimeMs, clip.startMs)) / 1000
       );
 
-      source.start(ctx.currentTime + whenOffsetSec, sourceOffsetSec, playDurationSec);
+      const clipPlayStartAt = ctx.currentTime + whenOffsetSec;
+      const clipPlayEndAt = clipPlayStartAt + playDurationSec;
+      const clampedFades = clampClipFades(
+        clip.audio.fadeInMs,
+        clip.audio.fadeOutMs,
+        clip.durationMs
+      );
+
+      if (clampedFades.fadeInMs <= 0 && clampedFades.fadeOutMs <= 0) {
+        clipGain.gain.setValueAtTime(baseGain, clipPlayStartAt);
+      } else {
+        const startEnv = computeFadeEnvelope(
+          offsetIntoClipMs,
+          clip.durationMs,
+          clampedFades.fadeInMs,
+          clampedFades.fadeOutMs
+        );
+        clipGain.gain.setValueAtTime(baseGain * startEnv, clipPlayStartAt);
+
+        if (clampedFades.fadeInMs > 0 && offsetIntoClipMs < clampedFades.fadeInMs) {
+          const fadeInEndAt =
+            clipPlayStartAt + (clampedFades.fadeInMs - offsetIntoClipMs) / 1000;
+          clipGain.gain.linearRampToValueAtTime(baseGain, fadeInEndAt);
+        }
+
+        if (clampedFades.fadeOutMs > 0) {
+          const fadeOutStartMs = clip.durationMs - clampedFades.fadeOutMs;
+          if (offsetIntoClipMs < fadeOutStartMs) {
+            const fadeOutStartAt =
+              clipPlayStartAt + (fadeOutStartMs - offsetIntoClipMs) / 1000;
+            clipGain.gain.setValueAtTime(baseGain, fadeOutStartAt);
+          }
+          clipGain.gain.linearRampToValueAtTime(0, clipPlayEndAt);
+        }
+      }
+
+      source.start(clipPlayStartAt, sourceOffsetSec, playDurationSec);
       this.activeSources.push(source, clipGain);
     }
   }

@@ -40,6 +40,8 @@ export const CUTBENCH_PROJECT_JSON_SCHEMA = {
         magneticTimeline: { type: 'boolean' },
         snapEnabled: { type: 'boolean' },
         autoDucking: { type: 'boolean' },
+        masterVolumeDb: { type: 'number', minimum: -48, maximum: 12 },
+        masterMuted: { type: 'boolean' },
       },
     },
     mediaBin: {

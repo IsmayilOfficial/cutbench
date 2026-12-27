@@ -13,6 +13,12 @@ interface AudioMixerPanelProps {
   isPlaying: boolean;
   audioEngine: CutbenchAudioEngine | null;
   variant?: 'console' | 'compact';
+  masterVolumeDb?: number;
+  masterMuted?: boolean;
+  heightPx?: number;
+  onResizeHeight?: (heightPx: number) => void;
+  onChangeMasterVolume?: (db: number) => void;
+  onToggleMasterMute?: () => void;
   onUpdateTrack: (trackId: string, updater: (track: Track) => Track) => void;
   onResetAllTracks: () => void;
   onToggleAutoDucking?: () => void;
@@ -183,6 +189,12 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   isPlaying,
   audioEngine,
   variant = 'console',
+  masterVolumeDb: masterVolumeDbProp,
+  masterMuted: masterMutedProp,
+  heightPx = 240,
+  onResizeHeight,
+  onChangeMasterVolume,
+  onToggleMasterMute,
   onUpdateTrack,
   onResetAllTracks,
   onToggleAutoDucking,
@@ -198,12 +210,35 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   );
 
   const hasSolo = mixerTracks.some((t) => t.solo);
-  const [masterVolumeDb, setMasterVolumeDb] = React.useState(
-    () => audioEngine?.getMasterState().volumeDb ?? 0
+  const [localMasterVolumeDb, setLocalMasterVolumeDb] = React.useState(
+    () => project.settings.masterVolumeDb ?? audioEngine?.getMasterState().volumeDb ?? 0
   );
-  const [masterMuted, setMasterMuted] = React.useState(
-    () => audioEngine?.getMasterState().muted ?? false
+  const [localMasterMuted, setLocalMasterMuted] = React.useState(
+    () => project.settings.masterMuted ?? audioEngine?.getMasterState().muted ?? false
   );
+  const masterVolumeDb = masterVolumeDbProp ?? project.settings.masterVolumeDb ?? localMasterVolumeDb;
+  const masterMuted = masterMutedProp ?? project.settings.masterMuted ?? localMasterMuted;
+  const resizeDragRef = React.useRef<{ startY: number; startHeight: number } | null>(null);
+
+  React.useEffect(() => {
+    if (!onResizeHeight) return;
+    const onMouseMove = (e: MouseEvent) => {
+      const st = resizeDragRef.current;
+      if (!st) return;
+      const dy = st.startY - e.clientY;
+      const next = Math.max(168, Math.min(420, Math.round(st.startHeight + dy)));
+      onResizeHeight(next);
+    };
+    const onMouseUp = () => {
+      resizeDragRef.current = null;
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [onResizeHeight]);
 
   const [meters, setMeters] = React.useState<{
     tracks: Record<string, MeterDisplayState>;
@@ -338,22 +373,29 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   };
 
   const handleMasterVolume = (db: number) => {
-    setMasterVolumeDb(db);
-    audioEngine?.setMasterVolumeDb(db);
+    const clamped = Math.max(-48, Math.min(12, db));
+    setLocalMasterVolumeDb(clamped);
+    audioEngine?.setMasterVolumeDb(clamped);
+    onChangeMasterVolume?.(clamped);
   };
 
   const handleMasterMute = () => {
     const next = !masterMuted;
-    setMasterMuted(next);
+    setLocalMasterMuted(next);
     audioEngine?.setMasterMuted(next);
+    onToggleMasterMute?.();
   };
 
   const handleResetMix = () => {
     onResetAllTracks();
-    setMasterVolumeDb(0);
-    setMasterMuted(false);
-    audioEngine?.setMasterVolumeDb(0);
-    audioEngine?.setMasterMuted(false);
+    setLocalMasterVolumeDb(0);
+    setLocalMasterMuted(false);
+    audioEngine?.syncMasterMix(0, false);
+    if (!onChangeMasterVolume) return;
+    onChangeMasterVolume(0);
+    if (masterMuted && onToggleMasterMute) {
+      onToggleMasterMute();
+    }
   };
 
   if (variant === 'compact') {
@@ -546,12 +588,36 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   }
 
   // Full Bottom-Docked Console View
+  const clampedHeight = Math.max(168, Math.min(420, heightPx));
   return (
     <section
       aria-label="Multi-track audio mixer console"
       data-testid="audio-mixer-console"
-      className="h-60 shrink-0 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 flex flex-col select-none hc-surface hc-border"
+      style={{ height: `${clampedHeight}px` }}
+      className="relative shrink-0 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 flex flex-col select-none hc-surface hc-border"
     >
+      {/* Draggable Top Resize Handle */}
+      {onResizeHeight && (
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize audio mixer height"
+          data-testid="audio-mixer-resize-handle"
+          title="Drag to resize mixer height (double-click to reset)"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            resizeDragRef.current = {
+              startY: e.clientY,
+              startHeight: clampedHeight,
+            };
+          }}
+          onDoubleClick={() => onResizeHeight(240)}
+          className="absolute -top-1 left-0 right-0 h-2 cursor-row-resize z-20 group flex items-center justify-center"
+        >
+          <span className="h-[2px] w-16 rounded-full bg-transparent group-hover:bg-amber-500/80 transition-colors" />
+        </div>
+      )}
+
       {/* Console Header */}
       <div className="h-9 px-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-3 shrink-0 bg-white dark:bg-zinc-900/70 hc-border">
         <div className="flex items-center gap-2 min-w-0">

@@ -195,6 +195,8 @@ export function createInitialProject(): CutbenchProject {
       magneticTimeline: true,
       snapEnabled: true,
       autoDucking: false,
+      masterVolumeDb: 0,
+      masterMuted: false,
     },
     mediaBin: [
       {
@@ -453,6 +455,8 @@ export function createBlankProject(name = 'Untitled Sequence'): CutbenchProject 
       magneticTimeline: true,
       snapEnabled: true,
       autoDucking: false,
+      masterVolumeDb: 0,
+      masterMuted: false,
     },
     mediaBin: [],
     tracks: [

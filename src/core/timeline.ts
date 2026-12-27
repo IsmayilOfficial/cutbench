@@ -1001,6 +1001,11 @@ export function validateAndSanitizeProject(raw: unknown): CutbenchProject {
       magneticTimeline: Boolean(rawSettings.magneticTimeline ?? true),
       snapEnabled: Boolean(rawSettings.snapEnabled ?? true),
       autoDucking: Boolean(rawSettings.autoDucking ?? false),
+      masterVolumeDb:
+        typeof rawSettings.masterVolumeDb === 'number' && Number.isFinite(rawSettings.masterVolumeDb)
+          ? Math.max(-48, Math.min(12, rawSettings.masterVolumeDb))
+          : 0,
+      masterMuted: Boolean(rawSettings.masterMuted ?? false),
     },
     mediaBin: sanitizedMediaBin,
     tracks: obj.tracks as CutbenchProject['tracks'],

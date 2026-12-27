@@ -268,6 +268,8 @@ export interface ProjectSettings {
   magneticTimeline: boolean;
   snapEnabled: boolean;
   autoDucking: boolean;
+  masterVolumeDb?: number;
+  masterMuted?: boolean;
 }
 
 export interface CutbenchProject {

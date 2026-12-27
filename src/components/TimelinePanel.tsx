@@ -18,6 +18,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { clampClipFades } from '../core/audioMix';
 import { formatTimecode, getProjectDurationMs } from '../core/timeline';
 import {
   findAdjacentClipPairs,
@@ -81,6 +82,62 @@ interface TimelinePanelProps {
   ) => void;
   onSelectTransitionCut: (toClipId: string, seekTimeMs: number) => void;
   onSplitClipDirect: (clipId: string, splitMs: number) => void;
+  onPreviewRetimeKeyframe?: (
+    clipId: string,
+    origTimeMs: number,
+    nextTimeMs: number
+  ) => void;
+  onCommitKeyframeDrag?: (clipId: string) => void;
+  onPreviewClipFade?: (
+    clipId: string,
+    edge: 'in' | 'out',
+    fadeMs: number
+  ) => void;
+  onCommitClipFade?: (clipId: string) => void;
+}
+
+const KF_PROPERTY_LABELS: Record<string, string> = {
+  x: 'Pos X',
+  y: 'Pos Y',
+  scale: 'Scale',
+  rotationDeg: 'Rotation',
+  opacity: 'Opacity',
+  volumeDb: 'Volume',
+  blur: 'Blur',
+  vignette: 'Vignette',
+};
+
+interface GroupedKeyframeMarker {
+  timeMs: number;
+  props: string[];
+  count: number;
+}
+
+function groupClipKeyframes(clip: TimelineClip): GroupedKeyframeMarker[] {
+  const flat: Array<{ timeMs: number; prop: string }> = [];
+  for (const [prop, list] of Object.entries(clip.keyframes)) {
+    if (!list || list.length === 0) continue;
+    for (const kf of list) {
+      flat.push({ timeMs: Math.max(0, Math.min(clip.durationMs, kf.timeMs)), prop });
+    }
+  }
+  flat.sort((a, b) => a.timeMs - b.timeMs);
+  const groups: GroupedKeyframeMarker[] = [];
+  for (const item of flat) {
+    const prev = groups[groups.length - 1];
+    if (prev && Math.abs(prev.timeMs - item.timeMs) <= 12) {
+      const label = KF_PROPERTY_LABELS[item.prop] ?? item.prop;
+      if (!prev.props.includes(label)) prev.props.push(label);
+      prev.count += 1;
+    } else {
+      groups.push({
+        timeMs: item.timeMs,
+        props: [KF_PROPERTY_LABELS[item.prop] ?? item.prop],
+        count: 1,
+      });
+    }
+  }
+  return groups;
 }
 
 function getTransitionShortCode(kind: TransitionKind): string {
@@ -145,20 +202,34 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onDropTransitionBetweenClips,
   onSelectTransitionCut,
   onSplitClipDirect,
+  onPreviewRetimeKeyframe,
+  onCommitKeyframeDrag,
+  onPreviewClipFade,
+  onCommitClipFade,
 }) => {
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const [dropTargetClipId, setDropTargetClipId] = React.useState<string | null>(null);
   const [dropTargetSeamKey, setDropTargetSeamKey] = React.useState<string | null>(null);
+  const [dragReadout, setDragReadout] = React.useState<{
+    clipId: string;
+    label: string;
+  } | null>(null);
   const durationMs = Math.max(15000, getProjectDurationMs(project.clips) + 4000);
   const timelineWidthPx = Math.max(820, Math.round((durationMs / 1000) * zoomPxPerSec));
 
   const dragStateRef = React.useRef<{
-    kind: 'move' | 'trim-left' | 'trim-right' | 'scrub' | 'slip-slide';
+    kind: 'move' | 'trim-left' | 'trim-right' | 'scrub' | 'slip-slide' | 'keyframe' | 'fade-in' | 'fade-out';
     clipId?: string;
     startX: number;
     origStartMs?: number;
     origTrackId?: string;
     lastAppliedDeltaMs?: number;
+    origKfTimeMs?: number;
+    currentKfTimeMs?: number;
+    clipDurationMs?: number;
+    origFadeMs?: number;
+    maxFadeMs?: number;
+    moved?: boolean;
   } | null>(null);
 
   const msToPx = (ms: number) => (ms / 1000) * zoomPxPerSec;
@@ -198,6 +269,54 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           onSlipOrSlideClip(st.clipId, stepDelta);
           st.lastAppliedDeltaMs = deltaMs;
         }
+      } else if (
+        st.kind === 'keyframe' &&
+        st.clipId &&
+        st.origKfTimeMs !== undefined &&
+        st.clipDurationMs !== undefined
+      ) {
+        if (Math.abs(dx) > 2) st.moved = true;
+        if (!st.moved) return;
+        let nextLocalMs = Math.max(0, Math.min(st.clipDurationMs, st.origKfTimeMs + deltaMs));
+        if (project.settings.snapEnabled && !e.shiftKey) {
+          const playheadLocal =
+            st.origStartMs !== undefined ? playheadMs - st.origStartMs : -9999;
+          if (Math.abs(nextLocalMs - playheadLocal) < 90) {
+            nextLocalMs = Math.max(0, Math.min(st.clipDurationMs, playheadLocal));
+          } else {
+            nextLocalMs = Math.round(nextLocalMs / 50) * 50;
+          }
+        }
+        nextLocalMs = Math.round(nextLocalMs);
+        const prevTarget = st.currentKfTimeMs ?? st.origKfTimeMs;
+        if (nextLocalMs !== prevTarget) {
+          onPreviewRetimeKeyframe?.(st.clipId, st.origKfTimeMs, nextLocalMs);
+          st.currentKfTimeMs = nextLocalMs;
+          setDragReadout({
+            clipId: st.clipId,
+            label: `KF ${(nextLocalMs / 1000).toFixed(2)}s`,
+          });
+        }
+      } else if (
+        (st.kind === 'fade-in' || st.kind === 'fade-out') &&
+        st.clipId &&
+        st.origFadeMs !== undefined &&
+        st.maxFadeMs !== undefined
+      ) {
+        const signedDelta = st.kind === 'fade-in' ? deltaMs : -deltaMs;
+        let nextFadeMs = Math.max(0, Math.min(st.maxFadeMs, st.origFadeMs + signedDelta));
+        if (project.settings.snapEnabled && !e.shiftKey) {
+          nextFadeMs = nextFadeMs < 35 ? 0 : Math.round(nextFadeMs / 25) * 25;
+        }
+        nextFadeMs = Math.round(nextFadeMs);
+        if (nextFadeMs !== st.lastAppliedDeltaMs) {
+          st.lastAppliedDeltaMs = nextFadeMs;
+          onPreviewClipFade?.(st.clipId, st.kind === 'fade-in' ? 'in' : 'out', nextFadeMs);
+          setDragReadout({
+            clipId: st.clipId,
+            label: `${st.kind === 'fade-in' ? 'Fade In' : 'Fade Out'} ${(nextFadeMs / 1000).toFixed(2)}s`,
+          });
+        }
       }
     };
 
@@ -205,8 +324,17 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       const st = dragStateRef.current;
       if (st?.kind === 'move' && st.clipId && st.origStartMs !== undefined && st.origTrackId) {
         onCommitClipMove(st.clipId, st.origStartMs, st.origTrackId);
+      } else if (st?.kind === 'keyframe' && st.clipId) {
+        if (st.moved) {
+          onCommitKeyframeDrag?.(st.clipId);
+        } else if (st.origStartMs !== undefined && st.origKfTimeMs !== undefined) {
+          onSeek(st.origStartMs + st.origKfTimeMs);
+        }
+      } else if ((st?.kind === 'fade-in' || st?.kind === 'fade-out') && st.clipId) {
+        onCommitClipFade?.(st.clipId);
       }
       dragStateRef.current = null;
+      setDragReadout(null);
     };
 
     window.addEventListener('mousemove', onMouseMove);
@@ -215,7 +343,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
     };
-  }, [zoomPxPerSec, onSeek, onMoveClip, onCommitClipMove, onTrimClip, onSlipOrSlideClip]);
+  }, [
+    zoomPxPerSec,
+    playheadMs,
+    project.settings.snapEnabled,
+    onSeek,
+    onMoveClip,
+    onCommitClipMove,
+    onTrimClip,
+    onSlipOrSlideClip,
+    onPreviewRetimeKeyframe,
+    onCommitKeyframeDrag,
+    onPreviewClipFade,
+    onCommitClipFade,
+  ]);
 
   const orderedTracks = [...project.tracks].sort((a, b) => a.order - b.order);
 
@@ -687,11 +828,33 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       (sum, arr) => sum + (arr?.length ?? 0),
                       0
                     );
+                    const kfGroups = kfCount > 0 ? groupClipKeyframes(clip) : [];
                     const leftPx = msToPx(clip.startMs);
                     const widthPx = Math.max(26, msToPx(clip.durationMs));
                     const isFxDropTarget = dropTargetClipId === clip.id;
                     const activeFxCount = clip.effects.filter((fx) => fx.enabled).length;
                     const hasLut = Boolean(clip.color.lutId);
+                    const supportsAudioFade =
+                      track.kind === 'audio' || Boolean(asset?.hasAudio);
+                    const clampedFades = supportsAudioFade
+                      ? clampClipFades(
+                          clip.audio.fadeInMs,
+                          clip.audio.fadeOutMs,
+                          clip.durationMs
+                        )
+                      : { fadeInMs: 0, fadeOutMs: 0 };
+                    const fadeInPct =
+                      clip.durationMs > 0
+                        ? (clampedFades.fadeInMs / clip.durationMs) * 100
+                        : 0;
+                    const fadeOutPct =
+                      clip.durationMs > 0
+                        ? (clampedFades.fadeOutMs / clip.durationMs) * 100
+                        : 0;
+                    const fadeInPx = (fadeInPct / 100) * widthPx;
+                    const fadeOutPx = (fadeOutPct / 100) * widthPx;
+                    const activeReadout =
+                      dragReadout?.clipId === clip.id ? dragReadout.label : null;
 
                     const hasEffectPayload = (dt: DataTransfer) =>
                       dt.types.includes('application/x-cutbench-effect-chain') ||
@@ -829,7 +992,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             };
                           }
                         }}
-                        className={`absolute top-1 bottom-1 rounded border overflow-hidden cursor-grab active:cursor-grabbing flex flex-col justify-between px-1.5 py-0.5 transition-shadow ${
+                        className={`group/clip absolute top-1 bottom-1 rounded border overflow-visible cursor-grab active:cursor-grabbing flex flex-col justify-between px-1.5 py-0.5 transition-shadow ${
                           isFxDropTarget
                             ? 'border-amber-400 bg-amber-500/35 ring-2 ring-amber-400 shadow-lg z-10'
                             : getClipColorClasses(track.kind, isSelected)
@@ -851,8 +1014,137 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                           className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-amber-400/80 z-10"
                         />
 
+                        {/* Audio Fade Envelope Shading */}
+                        {supportsAudioFade && (clampedFades.fadeInMs > 0 || clampedFades.fadeOutMs > 0) && (
+                          <svg
+                            viewBox="0 0 100 100"
+                            preserveAspectRatio="none"
+                            aria-hidden="true"
+                            className="absolute inset-0 w-full h-full pointer-events-none rounded overflow-hidden z-[5]"
+                          >
+                            {fadeInPct > 0.2 && (
+                              <>
+                                <polygon
+                                  points={`0,0 ${fadeInPct.toFixed(2)},0 0,100`}
+                                  fill="rgba(0,0,0,0.44)"
+                                />
+                                <line
+                                  x1="0"
+                                  y1="100"
+                                  x2={fadeInPct.toFixed(2)}
+                                  y2="0"
+                                  stroke={track.kind === 'audio' ? '#6ee7b7' : '#fcd34d'}
+                                  strokeWidth="1.5"
+                                  vectorEffect="non-scaling-stroke"
+                                />
+                              </>
+                            )}
+                            {fadeOutPct > 0.2 && (
+                              <>
+                                <polygon
+                                  points={`${(100 - fadeOutPct).toFixed(2)},0 100,0 100,100`}
+                                  fill="rgba(0,0,0,0.44)"
+                                />
+                                <line
+                                  x1={(100 - fadeOutPct).toFixed(2)}
+                                  y1="0"
+                                  x2="100"
+                                  y2="100"
+                                  stroke={track.kind === 'audio' ? '#6ee7b7' : '#fcd34d'}
+                                  strokeWidth="1.5"
+                                  vectorEffect="non-scaling-stroke"
+                                />
+                              </>
+                            )}
+                          </svg>
+                        )}
+
+                        {/* Draggable Audio Fade-In / Fade-Out Corner Handles */}
+                        {supportsAudioFade && !track.locked && widthPx >= 42 && (
+                          <>
+                            <button
+                              type="button"
+                              aria-label={`Adjust fade in for ${clip.label}`}
+                              data-testid={`clip-fade-in-${clip.id}`}
+                              title={`Fade in: ${(clampedFades.fadeInMs / 1000).toFixed(2)}s (drag to adjust, double-click to reset)`}
+                              style={{
+                                left: `${Math.max(7, Math.min(widthPx - 14, fadeInPx))}px`,
+                              }}
+                              onMouseDown={(e) => {
+                                e.stopPropagation();
+                                onSelectClip(clip.id, false);
+                                dragStateRef.current = {
+                                  kind: 'fade-in',
+                                  clipId: clip.id,
+                                  startX: e.clientX,
+                                  origFadeMs: clampedFades.fadeInMs,
+                                  maxFadeMs: Math.max(0, clip.durationMs - clampedFades.fadeOutMs),
+                                  lastAppliedDeltaMs: clampedFades.fadeInMs,
+                                };
+                                setDragReadout({
+                                  clipId: clip.id,
+                                  label: `Fade In ${(clampedFades.fadeInMs / 1000).toFixed(2)}s`,
+                                });
+                              }}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                onPreviewClipFade?.(clip.id, 'in', 0);
+                                onCommitClipFade?.(clip.id);
+                              }}
+                              className={`absolute -top-1 -translate-x-1/2 w-2.5 h-2.5 rounded-full border border-zinc-950 shadow z-20 cursor-ew-resize transition-opacity ${
+                                track.kind === 'audio'
+                                  ? 'bg-emerald-300 hover:bg-emerald-200'
+                                  : 'bg-amber-300 hover:bg-amber-200'
+                              } ${
+                                clampedFades.fadeInMs > 0 || isSelected
+                                  ? 'opacity-100'
+                                  : 'opacity-0 group-hover/clip:opacity-100'
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              aria-label={`Adjust fade out for ${clip.label}`}
+                              data-testid={`clip-fade-out-${clip.id}`}
+                              title={`Fade out: ${(clampedFades.fadeOutMs / 1000).toFixed(2)}s (drag to adjust, double-click to reset)`}
+                              style={{
+                                right: `${Math.max(7, Math.min(widthPx - 14, fadeOutPx))}px`,
+                              }}
+                              onMouseDown={(e) => {
+                                e.stopPropagation();
+                                onSelectClip(clip.id, false);
+                                dragStateRef.current = {
+                                  kind: 'fade-out',
+                                  clipId: clip.id,
+                                  startX: e.clientX,
+                                  origFadeMs: clampedFades.fadeOutMs,
+                                  maxFadeMs: Math.max(0, clip.durationMs - clampedFades.fadeInMs),
+                                  lastAppliedDeltaMs: clampedFades.fadeOutMs,
+                                };
+                                setDragReadout({
+                                  clipId: clip.id,
+                                  label: `Fade Out ${(clampedFades.fadeOutMs / 1000).toFixed(2)}s`,
+                                });
+                              }}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                onPreviewClipFade?.(clip.id, 'out', 0);
+                                onCommitClipFade?.(clip.id);
+                              }}
+                              className={`absolute -top-1 translate-x-1/2 w-2.5 h-2.5 rounded-full border border-zinc-950 shadow z-20 cursor-ew-resize transition-opacity ${
+                                track.kind === 'audio'
+                                  ? 'bg-emerald-300 hover:bg-emerald-200'
+                                  : 'bg-amber-300 hover:bg-amber-200'
+                              } ${
+                                clampedFades.fadeOutMs > 0 || isSelected
+                                  ? 'opacity-100'
+                                  : 'opacity-0 group-hover/clip:opacity-100'
+                              }`}
+                            />
+                          </>
+                        )}
+
                         {/* Clip Label + Indicators */}
-                        <div className="flex items-center justify-between gap-1 text-[11px] font-medium leading-none pointer-events-none">
+                        <div className="relative z-10 flex items-center justify-between gap-1 text-[11px] font-medium leading-none pointer-events-none">
                           <span className="truncate">
                             {clip.reversed ? '◀ ' : ''}
                             {clip.freezeFrameMs !== null ? '❄ ' : ''}
@@ -874,7 +1166,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               </span>
                             )}
                             {clip.speed.rate !== 1 ? `${clip.speed.rate}x ` : ''}
-                            {kfCount > 0 ? `◆${kfCount}` : ''}
+                            {kfCount > 0 && widthPx < 48 ? `◆${kfCount}` : ''}
                           </span>
                         </div>
 
@@ -897,6 +1189,63 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 className="h-full w-full object-cover rounded-[2px] opacity-55"
                               />
                             ) : null}
+                          </div>
+                        )}
+
+                        {/* Draggable Keyframe Diamonds */}
+                        {kfGroups.length > 0 && widthPx >= 36 && (
+                          <div className="absolute left-0 right-0 bottom-0 h-3 pointer-events-none z-20">
+                            {kfGroups.map((kf, idx) => {
+                              const rawLeft =
+                                clip.durationMs > 0
+                                  ? (kf.timeMs / clip.durationMs) * widthPx
+                                  : 0;
+                              const clampedLeft = Math.max(
+                                8,
+                                Math.min(Math.max(8, widthPx - 8), rawLeft)
+                              );
+                              const atPlayhead =
+                                Math.abs(playheadMs - (clip.startMs + kf.timeMs)) <= 45;
+                              return (
+                                <button
+                                  key={`${clip.id}-kf-${idx}-${Math.round(kf.timeMs)}`}
+                                  type="button"
+                                  data-testid={`clip-kf-${clip.id}-${Math.round(kf.timeMs)}`}
+                                  aria-label={`Keyframe at ${(kf.timeMs / 1000).toFixed(2)}s (${kf.props.join(', ')})`}
+                                  title={`${(kf.timeMs / 1000).toFixed(2)}s · ${kf.props.join(', ')} (click to jump, drag to retime)`}
+                                  style={{ left: `${clampedLeft}px` }}
+                                  onMouseDown={(e) => {
+                                    e.stopPropagation();
+                                    if (track.locked) return;
+                                    onSelectClip(clip.id, false);
+                                    dragStateRef.current = {
+                                      kind: 'keyframe',
+                                      clipId: clip.id,
+                                      startX: e.clientX,
+                                      origStartMs: clip.startMs,
+                                      origKfTimeMs: kf.timeMs,
+                                      currentKfTimeMs: kf.timeMs,
+                                      clipDurationMs: clip.durationMs,
+                                      moved: false,
+                                    };
+                                  }}
+                                  className={`pointer-events-auto absolute bottom-[2px] -translate-x-1/2 w-2 h-2 rotate-45 border border-zinc-950 transition-transform cursor-ew-resize hover:scale-125 ${
+                                    atPlayhead
+                                      ? 'bg-amber-300 ring-1 ring-white scale-110'
+                                      : isSelected
+                                      ? 'bg-amber-400'
+                                      : 'bg-sky-300'
+                                  }`}
+                                />
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* Live Drag Readout for Keyframes / Fades */}
+                        {activeReadout && (
+                          <div className="pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-zinc-950 border border-amber-500/70 text-[9px] font-mono-tabular text-amber-300 whitespace-nowrap shadow-md z-30">
+                            {activeReadout}
                           </div>
                         )}
 

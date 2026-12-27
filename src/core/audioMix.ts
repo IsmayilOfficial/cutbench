@@ -1,7 +1,50 @@
 import type { CutbenchProject } from './types';
 
 function dbToGain(db: number): number {
+  if (db <= -47.5) return 0;
   return Math.pow(10, db / 20);
+}
+
+/**
+ * Proportionally clamps fade-in and fade-out durations so they never exceed the clip duration.
+ */
+export function clampClipFades(
+  fadeInMs: number,
+  fadeOutMs: number,
+  durationMs: number
+): { fadeInMs: number; fadeOutMs: number } {
+  const safeDur = Math.max(0, durationMs);
+  let fi = Math.max(0, Math.min(safeDur, Number.isFinite(fadeInMs) ? fadeInMs : 0));
+  let fo = Math.max(0, Math.min(safeDur, Number.isFinite(fadeOutMs) ? fadeOutMs : 0));
+  if (fi + fo > safeDur && safeDur > 0) {
+    const scale = safeDur / (fi + fo);
+    fi *= scale;
+    fo *= scale;
+  }
+  return { fadeInMs: fi, fadeOutMs: fo };
+}
+
+/**
+ * Linear fade-in/fade-out gain envelope (0..1) evaluated at localMs within a clip.
+ */
+export function computeFadeEnvelope(
+  localMs: number,
+  durationMs: number,
+  fadeInMs: number,
+  fadeOutMs: number
+): number {
+  if (durationMs <= 0) return 1;
+  const clamped = clampClipFades(fadeInMs, fadeOutMs, durationMs);
+  const t = Math.max(0, Math.min(durationMs, localMs));
+  let env = 1;
+  if (clamped.fadeInMs > 0 && t < clamped.fadeInMs) {
+    env *= t / clamped.fadeInMs;
+  }
+  const rem = durationMs - t;
+  if (clamped.fadeOutMs > 0 && rem < clamped.fadeOutMs) {
+    env *= Math.max(0, rem / clamped.fadeOutMs);
+  }
+  return Math.max(0, Math.min(1, env));
 }
 
 /**
@@ -120,6 +163,15 @@ export function mixProjectAudioBuffers(
   const left = new Float32Array(totalSamples);
   const right = new Float32Array(totalSamples);
 
+  if (project.settings.masterMuted) {
+    return { left, right, sampleRate };
+  }
+  const masterDb = Math.max(-48, Math.min(12, project.settings.masterVolumeDb ?? 0));
+  const masterGain = Math.min(4, dbToGain(masterDb));
+  if (masterGain <= 0) {
+    return { left, right, sampleRate };
+  }
+
   const soloTracks = project.tracks.filter((t) => t.solo);
   const hasSolo = soloTracks.length > 0;
 
@@ -153,8 +205,13 @@ export function mixProjectAudioBuffers(
     const speedRate = Math.max(0.25, Math.min(4, clip.speed.rate || 1));
     const srcRatio = (buf.sampleRate / sampleRate) * speedRate;
     const srcStart = Math.max(0, (clip.sourceInMs / 1000) * buf.sampleRate);
-    const fadeInSamples = Math.max(1, Math.floor((clip.audio.fadeInMs / 1000) * sampleRate));
-    const fadeOutSamples = Math.max(1, Math.floor((clip.audio.fadeOutMs / 1000) * sampleRate));
+    const clampedFades = clampClipFades(
+      clip.audio.fadeInMs,
+      clip.audio.fadeOutMs,
+      clip.durationMs
+    );
+    const fadeInSamples = Math.max(1, Math.floor((clampedFades.fadeInMs / 1000) * sampleRate));
+    const fadeOutSamples = Math.max(1, Math.floor((clampedFades.fadeOutMs / 1000) * sampleRate));
     const clipSampleLen = endSample - startSample;
 
     for (let i = 0; i < clipSampleLen; i++) {
@@ -170,15 +227,22 @@ export function mixProjectAudioBuffers(
       const sR = buf.right[idx0] * (1 - frac) + buf.right[idx1] * frac;
 
       let env = 1;
-      if (clip.audio.fadeInMs > 0 && i < fadeInSamples) {
+      if (clampedFades.fadeInMs > 0 && i < fadeInSamples) {
         env *= i / fadeInSamples;
       }
-      if (clip.audio.fadeOutMs > 0 && clipSampleLen - i < fadeOutSamples) {
+      if (clampedFades.fadeOutMs > 0 && clipSampleLen - i < fadeOutSamples) {
         env *= Math.max(0, (clipSampleLen - i) / fadeOutSamples);
       }
 
       left[outIdx] += sL * gain * panL * env;
       right[outIdx] += sR * gain * panR * env;
+    }
+  }
+
+  if (Math.abs(masterGain - 1) > 0.0001) {
+    for (let i = 0; i < totalSamples; i++) {
+      left[i] *= masterGain;
+      right[i] *= masterGain;
     }
   }
 

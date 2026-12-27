@@ -159,11 +159,15 @@ export default function App() {
   const [isMaskEditing, setIsMaskEditing] = React.useState(false);
   const [stageCompareEnabled, setStageCompareEnabled] = React.useState(false);
   const [showAudioMixer, setShowAudioMixer] = React.useState(false);
+  const [inspectorWidthPx, setInspectorWidthPx] = React.useState(320);
+  const [mixerHeightPx, setMixerHeightPx] = React.useState(240);
   const [previewFrameTick, setPreviewFrameTick] = React.useState(0);
 
   const dragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const maskDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const transformDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
+  const kfDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
+  const fadeDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const previewCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const rawThumbCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const handlePreviewFrameRendered = React.useCallback(() => {
@@ -180,10 +184,14 @@ export default function App() {
     audioEngineRef.current = new CutbenchAudioEngine();
   }
 
-  // Smoothly push track fader, stereo pan, mute & solo changes directly into active Web Audio buses
+  // Smoothly push track fader, stereo pan, mute, solo & master bus changes directly into active Web Audio buses
   React.useEffect(() => {
     audioEngineRef.current?.syncTrackMix(project.tracks);
-  }, [project.tracks]);
+    audioEngineRef.current?.syncMasterMix(
+      project.settings.masterVolumeDb ?? 0,
+      project.settings.masterMuted ?? false
+    );
+  }, [project.tracks, project.settings.masterVolumeDb, project.settings.masterMuted]);
 
   const showNotice = React.useCallback((msg: string) => {
     setStatusNotice(msg);
@@ -301,6 +309,8 @@ export default function App() {
           theme?: ThemeMode;
           shortcutPreset?: ShortcutPreset;
           shortcuts?: ShortcutMap;
+          inspectorWidthPx?: number;
+          mixerHeightPx?: number;
         };
         if (prefs.theme) setTheme(prefs.theme);
         if (prefs.shortcutPreset) setShortcutPreset(prefs.shortcutPreset);
@@ -309,6 +319,12 @@ export default function App() {
             ...SHORTCUT_PRESETS[prefs.shortcutPreset ?? 'capcut'],
             ...prefs.shortcuts,
           });
+        }
+        if (typeof prefs.inspectorWidthPx === 'number' && Number.isFinite(prefs.inspectorWidthPx)) {
+          setInspectorWidthPx(Math.max(280, Math.min(520, Math.round(prefs.inspectorWidthPx))));
+        }
+        if (typeof prefs.mixerHeightPx === 'number' && Number.isFinite(prefs.mixerHeightPx)) {
+          setMixerHeightPx(Math.max(168, Math.min(420, Math.round(prefs.mixerHeightPx))));
         }
       }
     } catch {
@@ -344,12 +360,18 @@ export default function App() {
     try {
       localStorage.setItem(
         PREFS_KEY,
-        JSON.stringify({ theme, shortcutPreset, shortcuts })
+        JSON.stringify({
+          theme,
+          shortcutPreset,
+          shortcuts,
+          inspectorWidthPx,
+          mixerHeightPx,
+        })
       );
     } catch {
       // Ignore storage quota errors
     }
-  }, [theme, shortcutPreset, shortcuts]);
+  }, [theme, shortcutPreset, shortcuts, inspectorWidthPx, mixerHeightPx]);
 
   // 30-second Autosave interval to IndexedDB (+ localStorage backup)
   React.useEffect(() => {
@@ -1574,6 +1596,8 @@ export default function App() {
           isPlaying={isPlaying}
           audioEngine={audioEngineRef.current}
           onOpenAudioMixer={() => setShowAudioMixer(true)}
+          widthPx={inspectorWidthPx}
+          onResizeWidth={setInspectorWidthPx}
           onUpdateClip={(clipId, updater) =>
             commitProject((p) => ({
               ...p,
@@ -1625,6 +1649,25 @@ export default function App() {
           isPlaying={isPlaying}
           audioEngine={audioEngineRef.current}
           variant="console"
+          heightPx={mixerHeightPx}
+          onResizeHeight={setMixerHeightPx}
+          masterVolumeDb={project.settings.masterVolumeDb ?? 0}
+          masterMuted={project.settings.masterMuted ?? false}
+          onChangeMasterVolume={(db) =>
+            commitProject((p) => ({
+              ...p,
+              settings: { ...p.settings, masterVolumeDb: db },
+            }), 'Set Master Volume')
+          }
+          onToggleMasterMute={() =>
+            commitProject((p) => ({
+              ...p,
+              settings: {
+                ...p.settings,
+                masterMuted: !(p.settings.masterMuted ?? false),
+              },
+            }), 'Toggle Master Mute')
+          }
           onUpdateTrack={(trackId, updater) =>
             commitProject((p) => ({
               ...p,
@@ -1634,13 +1677,14 @@ export default function App() {
           onResetAllTracks={() => {
             commitProject((p) => ({
               ...p,
+              settings: { ...p.settings, masterVolumeDb: 0, masterMuted: false },
               tracks: p.tracks.map((t) =>
                 t.kind === 'audio' || t.kind === 'video'
                   ? { ...t, volumeDb: 0, pan: 0, muted: false, solo: false }
                   : t
               ),
-            }));
-            showNotice('Reset all track volume faders, pan, mute, and solo');
+            }), 'Reset Audio Mix');
+            showNotice('Reset all track volume faders, pan, mute, solo, and master bus');
           }}
           onToggleAutoDucking={() =>
             commitProject((p) => ({
@@ -1924,6 +1968,96 @@ export default function App() {
             ...p,
             clips: splitClipAtTime(p.clips, clipId, splitMs),
           }));
+        }}
+        onPreviewRetimeKeyframe={(clipId, origTimeMs, nextTimeMs) => {
+          if (!kfDragOrigClipsRef.current) {
+            kfDragOrigClipsRef.current = project.clips;
+          }
+          const origClipsSnapshot = kfDragOrigClipsRef.current;
+          setHistory((h) => {
+            const origClip = origClipsSnapshot.find((c) => c.id === clipId);
+            if (!origClip) return h;
+            const clampedNext = Math.max(
+              0,
+              Math.min(origClip.durationMs, Math.round(nextTimeMs))
+            );
+            const nextKeyframes = { ...origClip.keyframes };
+            for (const key of Object.keys(nextKeyframes) as Array<keyof typeof nextKeyframes>) {
+              const list = nextKeyframes[key];
+              if (!list || list.length === 0) continue;
+              nextKeyframes[key] = list
+                .map((kf) =>
+                  Math.abs(kf.timeMs - origTimeMs) <= 12
+                    ? { ...kf, timeMs: clampedNext }
+                    : kf
+                )
+                .sort((a, b) => a.timeMs - b.timeMs);
+            }
+            return {
+              ...h,
+              present: {
+                ...h.present,
+                clips: h.present.clips.map((c) =>
+                  c.id === clipId ? { ...c, keyframes: nextKeyframes } : c
+                ),
+              },
+            };
+          });
+        }}
+        onCommitKeyframeDrag={() => {
+          const origClips = kfDragOrigClipsRef.current;
+          kfDragOrigClipsRef.current = null;
+          if (!origClips) return;
+          setHistory((h) => {
+            if (origClips === h.present.clips) return h;
+            const prevProj = { ...h.present, clips: origClips };
+            const cmd = createPatchCommand('Retime Clip Keyframe', prevProj, h.present);
+            return {
+              past: [...h.past, cmd],
+              present: h.present,
+              future: [],
+            };
+          });
+        }}
+        onPreviewClipFade={(clipId, edge, fadeMs) => {
+          if (!fadeDragOrigClipsRef.current) {
+            fadeDragOrigClipsRef.current = project.clips;
+          }
+          setHistory((h) => ({
+            ...h,
+            present: {
+              ...h.present,
+              clips: h.present.clips.map((c) => {
+                if (c.id !== clipId) return c;
+                const otherFade = edge === 'in' ? c.audio.fadeOutMs : c.audio.fadeInMs;
+                const maxAllowed = Math.max(0, c.durationMs - otherFade);
+                const clamped = Math.max(0, Math.min(maxAllowed, Math.round(fadeMs)));
+                return {
+                  ...c,
+                  audio: {
+                    ...c.audio,
+                    fadeInMs: edge === 'in' ? clamped : c.audio.fadeInMs,
+                    fadeOutMs: edge === 'out' ? clamped : c.audio.fadeOutMs,
+                  },
+                };
+              }),
+            },
+          }));
+        }}
+        onCommitClipFade={() => {
+          const origClips = fadeDragOrigClipsRef.current;
+          fadeDragOrigClipsRef.current = null;
+          if (!origClips) return;
+          setHistory((h) => {
+            if (origClips === h.present.clips) return h;
+            const prevProj = { ...h.present, clips: origClips };
+            const cmd = createPatchCommand('Adjust Audio Fade', prevProj, h.present);
+            return {
+              past: [...h.past, cmd],
+              present: h.present,
+              future: [],
+            };
+          });
         }}
       />
 

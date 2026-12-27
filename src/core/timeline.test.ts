@@ -53,6 +53,8 @@ import {
 import { buildRenderGraph } from './renderGraph';
 import {
   applyLufsNormalization,
+  clampClipFades,
+  computeFadeEnvelope,
   computeIntegratedLufs,
   encodeWavFromStereoPcm,
   mixProjectAudioBuffers,
@@ -962,6 +964,63 @@ test('transformGizmo computes clip bounds, center/safe-zone snapping, cardinal/1
   assert.equal(updatedKeyframed.keyframes.x, undefined);
 });
 
+test('audio fade envelopes clamp overlap and mixProjectAudioBuffers applies master bus gain and mute', () => {
+  const clamped = clampClipFades(3000, 3000, 2000);
+  assert.equal(clamped.fadeInMs, 1000);
+  assert.equal(clamped.fadeOutMs, 1000);
+  assert.equal(computeFadeEnvelope(0, 2000, 1000, 1000), 0);
+  assert.equal(computeFadeEnvelope(500, 2000, 1000, 1000), 0.5);
+  assert.equal(computeFadeEnvelope(1000, 2000, 1000, 1000), 1);
+  assert.equal(computeFadeEnvelope(1500, 2000, 1000, 1000), 0.5);
+  assert.equal(computeFadeEnvelope(2000, 2000, 1000, 1000), 0);
 
+  const sampleRate = 8000;
+  const proj = createInitialProject();
+  const audioClip = proj.clips.find((c) => {
+    const tr = proj.tracks.find((t) => t.id === c.trackId);
+    const asset = proj.mediaBin.find((m) => m.id === c.mediaId);
+    return tr && tr.kind === 'audio' && asset?.hasAudio;
+  });
+  assert.ok(audioClip);
+  proj.clips = [
+    {
+      ...audioClip,
+      startMs: 0,
+      durationMs: 1000,
+      sourceInMs: 0,
+      sourceOutMs: 1000,
+      audio: { ...audioClip.audio, volumeDb: 0, fadeInMs: 0, fadeOutMs: 0, duckTarget: false },
+    },
+  ];
+  proj.tracks = proj.tracks.map((t) =>
+    t.id === audioClip.trackId ? { ...t, volumeDb: 0, pan: 0, muted: false, solo: false } : t
+  );
 
+  const tone = new Float32Array(sampleRate).fill(0.5);
+  const decoded = new Map([
+    [audioClip.mediaId, { left: tone, right: tone, sampleRate }],
+  ]);
 
+  proj.settings.masterVolumeDb = 0;
+  proj.settings.masterMuted = false;
+  const unity = mixProjectAudioBuffers(proj, 1000, decoded, sampleRate);
+  const midIdx = Math.floor(sampleRate / 2);
+  assert.ok(unity.left[midIdx] > 0.45);
+
+  proj.settings.masterVolumeDb = -6;
+  const atten = mixProjectAudioBuffers(proj, 1000, decoded, sampleRate);
+  const ratio = atten.left[midIdx] / unity.left[midIdx];
+  assert.ok(Math.abs(ratio - Math.pow(10, -6 / 20)) < 0.02);
+
+  proj.settings.masterMuted = true;
+  const muted = mixProjectAudioBuffers(proj, 1000, decoded, sampleRate);
+  assert.equal(muted.left[midIdx], 0);
+  assert.equal(muted.right[midIdx], 0);
+
+  const sanitized = validateAndSanitizeProject({
+    ...proj,
+    settings: { ...proj.settings, masterVolumeDb: 18, masterMuted: true },
+  });
+  assert.equal(sanitized.settings.masterVolumeDb, 12);
+  assert.equal(sanitized.settings.masterMuted, true);
+});
