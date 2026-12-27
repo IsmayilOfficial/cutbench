@@ -31,6 +31,7 @@ import { applyTransformKeyframedUpdate } from '../core/transformGizmo';
 import type { CutbenchAudioEngine } from '../engine/audioEngine';
 import { AudioMixerPanel } from './AudioMixerPanel';
 import { ColorWheelsInspector } from './ColorWheelsInspector';
+import { KeyframeGraphEditor } from './KeyframeGraphEditor';
 import { LutGridInspector } from './LutGridInspector';
 import { VectorscopeInspector } from './VectorscopeInspector';
 import type {
@@ -133,7 +134,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   const tabs: Array<{ id: InspectorTab; label: string; icon: React.ReactNode; advancedOnly?: boolean }> = [
     { id: 'basic', label: 'Basic', icon: <Sliders className="w-3 h-3" /> },
-    { id: 'keyframes', label: 'Graph', icon: <Diamond className="w-3 h-3" />, advancedOnly: true },
+    { id: 'keyframes', label: 'Graph', icon: <Diamond className="w-3 h-3" /> },
     { id: 'color', label: 'Color', icon: <Palette className="w-3 h-3" /> },
     { id: 'mask', label: 'Mask', icon: <PenTool className="w-3 h-3" /> },
     { id: 'keying', label: 'Key/FX', icon: <Wand2 className="w-3 h-3" /> },
@@ -143,12 +144,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const visibleTabs = tabs.filter(
     (t) => workspaceMode === 'advanced' || !t.advancedOnly
   );
-
-  React.useEffect(() => {
-    if (workspaceMode === 'beginner' && activeTab === 'keyframes') {
-      setActiveTab('basic');
-    }
-  }, [workspaceMode, activeTab]);
 
   React.useEffect(() => {
     if (activeTab !== 'mask' && isMaskEditing) {
@@ -797,134 +792,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </>
         )}
 
-        {activeTab === 'keyframes' && workspaceMode === 'advanced' && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold">Bezier Keyframe Graph</h3>
-              <button
-                type="button"
-                onClick={addKeyframeAtPlayhead}
-                className="px-2 py-1 rounded bg-amber-500 text-zinc-950 font-semibold text-[11px] flex items-center gap-1"
-              >
-                <Diamond className="w-3 h-3" />
-                <span>Add Keyframe</span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <select
-                aria-label="Keyframe property"
-                value={kfProperty}
-                onChange={(e) => setKfProperty(e.target.value as KeyframeProperty)}
-                className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-[11px]"
-              >
-                <option value="scale">Scale</option>
-                <option value="x">Position X</option>
-                <option value="y">Position Y</option>
-                <option value="rotationDeg">Rotation</option>
-                <option value="opacity">Opacity</option>
-                <option value="blur">Blur FX</option>
-              </select>
-
-              <select
-                aria-label="Keyframe easing preset"
-                value={kfEasing}
-                onChange={(e) => setKfEasing(e.target.value as EasingType)}
-                className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-[11px]"
-              >
-                <option value="linear">Linear</option>
-                <option value="easeIn">Ease In</option>
-                <option value="easeOut">Ease Out</option>
-                <option value="easeInOut">Ease In-Out</option>
-                <option value="bezier">Custom Bezier</option>
-                <option value="hold">Hold</option>
-              </select>
-            </div>
-
-            {/* Interactive SVG Cubic Bezier Curve Preview */}
-            <div className="rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-950 p-2">
-              <svg viewBox="0 0 120 80" className="w-full h-24">
-                <line x1="10" y1="70" x2="110" y2="10" stroke="rgba(255,255,255,0.12)" strokeDasharray="3 3" />
-                <path
-                  d={`M 10 70 C ${10 + bezierCtrl[0] * 100} ${70 - bezierCtrl[1] * 60}, ${
-                    10 + bezierCtrl[2] * 100
-                  } ${70 - bezierCtrl[3] * 60}, 110 10`}
-                  fill="none"
-                  stroke="#f59e0b"
-                  strokeWidth="2.5"
-                />
-                <circle cx={10 + bezierCtrl[0] * 100} cy={70 - bezierCtrl[1] * 60} r="3.5" fill="#38bdf8" />
-                <circle cx={10 + bezierCtrl[2] * 100} cy={70 - bezierCtrl[3] * 60} r="3.5" fill="#38bdf8" />
-              </svg>
-              {kfEasing === 'bezier' && (
-                <div className="grid grid-cols-2 gap-2 mt-1">
-                  <label className="text-[10px] text-zinc-400">
-                    Handle In X
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={bezierCtrl[0]}
-                      onChange={(e) =>
-                        setBezierCtrl([Number(e.target.value), bezierCtrl[1], bezierCtrl[2], bezierCtrl[3]])
-                      }
-                      className="w-full accent-sky-400"
-                    />
-                  </label>
-                  <label className="text-[10px] text-zinc-400">
-                    Handle Out X
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={bezierCtrl[2]}
-                      onChange={(e) =>
-                        setBezierCtrl([bezierCtrl[0], bezierCtrl[1], Number(e.target.value), bezierCtrl[3]])
-                      }
-                      className="w-full accent-sky-400"
-                    />
-                  </label>
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-1">
-              {currentKfs.length === 0 ? (
-                <p className="text-[11px] text-zinc-500">
-                  No keyframes on {kfProperty}. Scrub playhead and click Add Keyframe.
-                </p>
-              ) : (
-                currentKfs.map((kf) => (
-                  <div
-                    key={kf.id}
-                    className="px-2 py-1.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex items-center justify-between"
-                  >
-                    <span className="font-mono-tabular text-[11px]">
-                      {(kf.timeMs / 1000).toFixed(2)}s → {kf.value.toFixed(2)} ({kf.easing})
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="Delete keyframe"
-                      onClick={() =>
-                        onUpdateClip(selectedClip.id, (c) => ({
-                          ...c,
-                          keyframes: {
-                            ...c.keyframes,
-                            [kfProperty]: (c.keyframes[kfProperty] ?? []).filter((x) => x.id !== kf.id),
-                          },
-                        }))
-                      }
-                      className="text-zinc-400 hover:text-red-500"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
+        {activeTab === 'keyframes' && (
+          <KeyframeGraphEditor
+            selectedClip={selectedClip}
+            playheadMs={playheadMs}
+            kfProperty={kfProperty}
+            onChangeProperty={setKfProperty}
+            kfEasing={kfEasing}
+            onChangeEasing={setKfEasing}
+            bezierCtrl={bezierCtrl}
+            onChangeBezier={setBezierCtrl}
+            onJumpToTime={onJumpToTime}
+            onUpdateClip={onUpdateClip}
+            onShowNotice={onShowNotice}
+          />
         )}
 
         {activeTab === 'color' && (
