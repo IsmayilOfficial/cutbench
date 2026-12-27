@@ -1,6 +1,7 @@
 import { applyChromaKeyToRgba } from '../core/chromaKey';
 import { applyPixelColorGrade, hasPixelColorGrade } from '../core/colorGrade';
 import { evaluateKeyframes, mapTimelineToSourceMs } from '../core/keyframes';
+import { renderKineticTextToCanvas } from '../core/kineticText';
 import { resolveClipMask, traceMaskSubpath } from '../core/mask';
 import { computeKeyframeMotionVector } from '../core/motionBlur';
 import { shouldUseProxyPlayback } from '../core/proxy';
@@ -471,49 +472,7 @@ function renderClipVisual(
   }
 
   if (clip.text) {
-    // Rich Text & Animated Captions
-    const t = clip.text;
-    let animOffsetY = 0;
-    let animScale = 1;
-    let animAlpha = 1;
-    if (localTimeMs < 320) {
-      const p = localTimeMs / 320;
-      if (t.animationIn === 'slide-up') animOffsetY = (1 - p) * 28;
-      else if (t.animationIn === 'pop') animScale = 0.75 + p * 0.25;
-      else if (t.animationIn === 'fade') animAlpha = p;
-    }
-    ctx.globalAlpha *= animAlpha;
-    ctx.scale(animScale, animScale);
-    ctx.translate(0, animOffsetY);
-
-    const fontPx = Math.round(t.fontSize * (width / 1920));
-    ctx.font = `${t.fontWeight} ${Math.max(18, fontPx)}px "${t.fontFamily}", sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-
-    const metrics = ctx.measureText(t.content);
-    const boxW = Math.min(width * 0.88, metrics.width + 44);
-    const boxH = Math.max(36, fontPx * 1.55);
-
-    if (t.backgroundBox) {
-      ctx.fillStyle = t.backgroundColor;
-      ctx.beginPath();
-      ctx.roundRect(-boxW / 2, -boxH / 2, boxW, boxH, 10);
-      ctx.fill();
-    }
-    if (t.shadow) {
-      ctx.shadowColor = 'rgba(0,0,0,0.65)';
-      ctx.shadowBlur = 12;
-      ctx.shadowOffsetY = 3;
-    }
-    if (t.strokeWidth > 0) {
-      ctx.strokeStyle = t.strokeColor;
-      ctx.lineWidth = t.strokeWidth;
-      ctx.lineJoin = 'round';
-      ctx.strokeText(t.content, 0, 0, width * 0.86);
-    }
-    ctx.fillStyle = t.fill;
-    ctx.fillText(t.content, 0, 0, width * 0.86);
+    renderKineticTextToCanvas(ctx, clip.text, localTimeMs, clip.durationMs, width);
     ctx.restore();
     return;
   }

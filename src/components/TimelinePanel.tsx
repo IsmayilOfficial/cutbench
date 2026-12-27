@@ -16,7 +16,9 @@ import {
   Scissors,
   SlidersHorizontal,
   Snowflake,
+  Sparkles,
   Trash2,
+  Type,
   Unlock,
   Volume2,
   VolumeX,
@@ -24,6 +26,11 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { clampClipFades, sampleClipWaveformBars } from '../core/audioMix';
+import {
+  KARAOKE_MODE_LABELS,
+  resolveWordTimings,
+  TEXT_ANIMATION_IN_LABELS,
+} from '../core/kineticText';
 import { findAdjacentMarker, formatYouTubeTimestamp } from '../core/markers';
 import { MarkersManagerPopover } from './MarkersManagerPopover';
 import {
@@ -147,6 +154,8 @@ interface TimelinePanelProps {
   onDuplicateClip?: (clipId: string) => void;
   onSetClipSpeedRate?: (clipId: string, rate: number) => void;
   onEditClipSpeedRamp?: (clipId: string) => void;
+  onEditClipText?: (clipId: string) => void;
+  onToggleClipKaraoke?: (clipId: string) => void;
   onCopyClipAttributes?: (clipId: string) => void;
   onPasteClipAttributes?: (clipId: string) => void;
   onResetClipFades?: (clipId: string) => void;
@@ -285,6 +294,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onDuplicateClip,
   onSetClipSpeedRate,
   onEditClipSpeedRamp,
+  onEditClipText,
+  onToggleClipKaraoke,
   onCopyClipAttributes,
   onPasteClipAttributes,
   onResetClipFades,
@@ -2128,6 +2139,23 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 Drop FX
                               </span>
                             )}
+                            {clip.text && !isFxDropTarget && widthPx >= 76 && (
+                              <>
+                                {clip.text.karaokeMode && clip.text.karaokeMode !== 'none' && (
+                                  <span
+                                    data-testid={`clip-karaoke-badge-${clip.id}`}
+                                    className="px-1 rounded bg-amber-500/25 text-amber-200 border border-amber-400/30"
+                                  >
+                                    {KARAOKE_MODE_LABELS[clip.text.karaokeMode]}
+                                  </span>
+                                )}
+                                {clip.text.animationIn !== 'none' && widthPx >= 120 && (
+                                  <span className="px-1 rounded bg-black/35 text-zinc-200">
+                                    {TEXT_ANIMATION_IN_LABELS[clip.text.animationIn]}
+                                  </span>
+                                )}
+                              </>
+                            )}
                             {(activeFxCount > 0 || hasLut) && !isFxDropTarget && (
                               <span className="px-1 rounded bg-black/35 text-amber-300">
                                 {hasLut && activeFxCount > 0
@@ -2218,6 +2246,56 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 )}
                               </div>
                             );
+                          }
+                          if (track.kind === 'text' && clip.text && widthPx >= 64) {
+                            const timings = resolveWordTimings(clip.text, clip.durationMs);
+                            if (timings.length > 0) {
+                              const clipLocalMs = playheadMs - clip.startMs;
+                              const playheadInClip =
+                                clipLocalMs >= 0 && clipLocalMs <= clip.durationMs;
+                              const hasKaraoke =
+                                Boolean(clip.text.karaokeMode) &&
+                                clip.text.karaokeMode !== 'none';
+                              return (
+                                <div
+                                  data-testid={`clip-karaoke-strip-${clip.id}`}
+                                  className="relative h-3.5 w-full rounded-[2px] bg-black/30 overflow-hidden pointer-events-none border border-white/10"
+                                >
+                                  {timings.map((wt, idx) => {
+                                    const leftPct = (wt.startOffsetMs / clip.durationMs) * 100;
+                                    const widthPct = Math.max(
+                                      2,
+                                      ((wt.endOffsetMs - wt.startOffsetMs) / clip.durationMs) * 100
+                                    );
+                                    const isWordActive =
+                                      playheadInClip &&
+                                      clipLocalMs >= wt.startOffsetMs &&
+                                      clipLocalMs <= wt.endOffsetMs;
+                                    return (
+                                      <div
+                                        key={`${idx}-${wt.text}`}
+                                        style={{
+                                          left: `${leftPct}%`,
+                                          width: `${widthPct}%`,
+                                          backgroundColor: isWordActive
+                                            ? clip.text?.highlightColor ?? '#f59e0b'
+                                            : undefined,
+                                        }}
+                                        className={`absolute top-0 bottom-0 border-r border-black/35 px-1 flex items-center text-[8px] font-mono-tabular truncate ${
+                                          isWordActive
+                                            ? 'text-zinc-950 font-bold'
+                                            : hasKaraoke
+                                            ? 'bg-amber-400/15 text-amber-100/90'
+                                            : 'bg-white/5 text-zinc-200/80'
+                                        }`}
+                                      >
+                                        {wt.text}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              );
+                            }
                           }
                           return null;
                         })()}
@@ -2844,6 +2922,50 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               <Snowflake className="w-3 h-3 text-zinc-400" />
               <span>Freeze Frame (2s)</span>
             </button>
+
+            {ctxClip.text && (onEditClipText || onToggleClipKaraoke) && (
+              <>
+                <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
+                {onEditClipText && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="ctx-edit-kinetic-text"
+                    onClick={() => {
+                      onEditClipText(ctxClip.id);
+                      setClipContextMenu(null);
+                    }}
+                    className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5"
+                  >
+                    <Type className="w-3 h-3 text-amber-500" />
+                    <span>Edit Title & Karaoke...</span>
+                  </button>
+                )}
+                {onToggleClipKaraoke && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={isLocked}
+                    data-testid="ctx-toggle-karaoke"
+                    onClick={() => {
+                      onToggleClipKaraoke(ctxClip.id);
+                      setClipContextMenu(null);
+                    }}
+                    className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center justify-between"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Sparkles className="w-3 h-3 text-amber-500" />
+                      <span>Karaoke Highlight</span>
+                    </span>
+                    <span className="text-[9px] font-mono-tabular text-amber-500">
+                      {ctxClip.text.karaokeMode && ctxClip.text.karaokeMode !== 'none'
+                        ? KARAOKE_MODE_LABELS[ctxClip.text.karaokeMode]
+                        : 'Off'}
+                    </span>
+                  </button>
+                )}
+              </>
+            )}
 
             <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
 

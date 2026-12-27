@@ -729,7 +729,7 @@ export function parseSrtToTextClips(
       text: {
         content,
         fontFamily: 'Plus Jakarta Sans',
-        fontSize: 42,
+        fontSize: 46,
         fontWeight: '700',
         fill: '#ffffff',
         strokeColor: '#09090b',
@@ -737,8 +737,139 @@ export function parseSrtToTextClips(
         shadow: true,
         backgroundBox: true,
         backgroundColor: 'rgba(9,9,11,0.72)',
-        animationIn: 'pop',
+        animationIn: 'word-pop',
         animationOut: 'fade',
+        animDurationMs: 280,
+        karaokeMode: 'pill',
+        highlightColor: '#f59e0b',
+        highlightTextColor: '#09090b',
+        boxRadiusPx: 10,
+        presetId: 'viral-karaoke',
+        isCaption: true,
+      },
+    });
+  }
+
+  return clips;
+}
+
+/**
+ * Generates word-synced karaoke caption clips directly from transcript words,
+ * preserving exact per-word start/end offsets relative to each caption chunk.
+ */
+export function generateCaptionClipsFromTranscript(
+  project: CutbenchProject,
+  trackId: string,
+  mediaId: string,
+  wordsPerClip = 4
+): TimelineClip[] {
+  const activeWords = project.transcript.words
+    .filter((w) => !w.deleted && w.text.trim().length > 0)
+    .sort((a, b) => a.startMs - b.startMs);
+
+  if (activeWords.length === 0) {
+    return parseSrtToTextClips(generateSrtFromProject(project), trackId, mediaId);
+  }
+
+  const step = Math.max(1, Math.round(wordsPerClip));
+  const clips: TimelineClip[] = [];
+  for (let i = 0; i < activeWords.length; i += step) {
+    const slice = activeWords.slice(i, i + step);
+    if (slice.length === 0) continue;
+    const startMs = Math.max(0, Math.round(slice[0].startMs));
+    const endMs = Math.max(
+      startMs + MIN_CLIP_DURATION_MS,
+      Math.round(slice[slice.length - 1].endMs)
+    );
+    const durationMs = endMs - startMs;
+    const content = slice.map((w) => w.text.trim()).join(' ');
+
+    clips.push({
+      id: makeId('cap'),
+      trackId,
+      mediaId,
+      label: content.slice(0, 22),
+      startMs,
+      durationMs,
+      sourceInMs: 0,
+      sourceOutMs: durationMs,
+      reversed: false,
+      freezeFrameMs: null,
+      transitionIn: 'none',
+      transitionDurationMs: 250,
+      speed: { rate: 1, pitchCorrection: true, interpolation: 'blend', curvePoints: [] },
+      transform: {
+        x: 0,
+        y: 0.32,
+        scale: 1,
+        rotationDeg: 0,
+        opacity: 1,
+        blendMode: 'normal',
+        cropTop: 0,
+        cropRight: 0,
+        cropBottom: 0,
+        cropLeft: 0,
+        maskShape: 'none',
+        maskFeather: 0,
+        mask: createDefaultMask(),
+      },
+      keyframes: {},
+      color: {
+        exposure: 0,
+        contrast: 0,
+        saturation: 0,
+        temperature: 0,
+        tint: 0,
+        highlights: 0,
+        shadows: 0,
+        lutId: null,
+        lutIntensity: 0.8,
+      },
+      keying: {
+        mode: 'none',
+        chromaColor: '#22c55e',
+        tolerance: 42,
+        spillSuppression: 0.5,
+        edgeFeather: 2,
+      },
+      effects: [],
+      audio: {
+        volumeDb: 0,
+        fadeInMs: 0,
+        fadeOutMs: 0,
+        noiseReduction: 0,
+        enhanceSpeech: false,
+        duckTarget: false,
+      },
+      text: {
+        content,
+        fontFamily: 'Plus Jakarta Sans',
+        fontSize: 48,
+        fontWeight: '700',
+        fill: '#ffffff',
+        strokeColor: '#09090b',
+        strokeWidth: 4,
+        shadow: true,
+        backgroundBox: false,
+        backgroundColor: 'rgba(9,9,11,0.72)',
+        animationIn: 'word-pop',
+        animationOut: 'fade',
+        animDurationMs: 260,
+        karaokeMode: 'pill',
+        highlightColor: '#f59e0b',
+        highlightTextColor: '#09090b',
+        uppercase: true,
+        letterSpacingPx: 1,
+        boxRadiusPx: 10,
+        presetId: 'viral-karaoke',
+        wordTimings: slice.map((w) => ({
+          text: w.text.trim(),
+          startOffsetMs: Math.max(0, Math.round(w.startMs) - startMs),
+          endOffsetMs: Math.max(
+            Math.max(0, Math.round(w.startMs) - startMs) + 40,
+            Math.round(w.endMs) - startMs
+          ),
+        })),
         isCaption: true,
       },
     });
@@ -912,7 +1043,12 @@ export function duplicateClipAtTime(
     keying: { ...clip.keying },
     effects: clip.effects.map((fx) => ({ ...fx, id: makeId('fx') })),
     audio: { ...clip.audio },
-    text: clip.text ? { ...clip.text } : undefined,
+    text: clip.text
+      ? {
+          ...clip.text,
+          wordTimings: clip.text.wordTimings?.map((wt) => ({ ...wt })),
+        }
+      : undefined,
   };
 }
 

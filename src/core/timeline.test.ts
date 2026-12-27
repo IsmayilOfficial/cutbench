@@ -8,6 +8,7 @@ import {
   deleteTranscriptWords,
   duplicateClipAtTime,
   formatTimecode,
+  generateCaptionClipsFromTranscript,
   generateSrtFromProject,
   generateVttFromProject,
   getAspectDimensions,
@@ -122,6 +123,12 @@ import {
   snapClipRotation,
   snapClipTranslation,
 } from './transformGizmo';
+import {
+  applyKineticPresetToText,
+  evaluateKineticText,
+  KINETIC_TEXT_PRESETS,
+  resolveWordTimings,
+} from './kineticText';
 
 test('formatTimecode formats hours, minutes, seconds, and frames accurately', () => {
   assert.equal(formatTimecode(0, 30), '00:00:00:00');
@@ -1684,10 +1691,13 @@ test('marker & chapter helpers: sorting, filtering, Prev/Next jump, YouTube/CSV/
   assert.equal(findAdjacentMarker(sampleMarkers, 0, 'prev'), null);
   assert.equal(findAdjacentMarker(sampleMarkers, 4_000_000, 'next'), null);
 
-  // Search & kind filter
+  // Search, kind, and color filters
   assert.equal(filterMarkers(sampleMarkers, '', 'chapter').length, 3);
   assert.equal(filterMarkers(sampleMarkers, 'beat', 'all').length, 1);
   assert.equal(filterMarkers(sampleMarkers, '1:01:05', 'all')[0]?.id, 'm3');
+  assert.equal(filterMarkers(sampleMarkers, '', 'all', '#F59E0B')[0]?.id, 'm2');
+  assert.equal(filterMarkers(sampleMarkers, '', 'chapter', '#10b981').length, 3);
+  assert.equal(filterMarkers(sampleMarkers, '', 'user', '#10b981').length, 0);
 
   // YouTube timestamp formatting (<1h and >=1h)
   assert.equal(formatYouTubeTimestamp(0), '0:00');
@@ -1736,4 +1746,110 @@ test('marker & chapter helpers: sorting, filtering, Prev/Next jump, YouTube/CSV/
   assert.equal(sanitized.markers[1].timeMs, 2501);
   assert.equal(sanitized.markers[1].kind, 'chapter');
 });
+
+test('kineticText presets, word timing resolution, entrance/exit envelopes, karaoke active words, and transcript captions', () => {
+  const proj = createInitialProject();
+  const baseTitle = proj.clips.find((c) => c.id === 'clip_title_1')!.text!;
+
+  // 1. Applying a preset preserves content & isCaption while updating kinetic style
+  const originalCaptionText = {
+    ...baseTitle,
+    content: 'Golden hour cuts clean',
+    isCaption: true,
+  };
+  const viral = applyKineticPresetToText(originalCaptionText, 'viral-karaoke');
+  assert.equal(viral.content, 'Golden hour cuts clean');
+  assert.equal(viral.isCaption, true);
+  assert.equal(viral.karaokeMode, 'pill');
+  assert.equal(viral.animationIn, 'word-pop');
+  assert.equal(viral.uppercase, true);
+  assert.equal(viral.presetId, 'viral-karaoke');
+  assert.ok(KINETIC_TEXT_PRESETS.length >= 6);
+
+  // 2. resolveWordTimings respects explicit wordTimings when tokens match (including uppercase)
+  const explicitText = {
+    ...viral,
+    content: 'Fast cuts win',
+    uppercase: true,
+    wordTimings: [
+      { text: 'Fast', startOffsetMs: 0, endOffsetMs: 400 },
+      { text: 'cuts', startOffsetMs: 400, endOffsetMs: 950 },
+      { text: 'win', startOffsetMs: 950, endOffsetMs: 1800 },
+    ],
+  };
+  const explicitResolved = resolveWordTimings(explicitText, 1800);
+  assert.equal(explicitResolved.length, 3);
+  assert.equal(explicitResolved[0].text, 'FAST');
+  assert.equal(explicitResolved[1].startOffsetMs, 400);
+  assert.equal(explicitResolved[1].endOffsetMs, 950);
+
+  // Editing text content falls back to clean proportional timing redistribution
+  const editedResolved = resolveWordTimings(
+    { ...explicitText, content: 'One completely new phrase here' },
+    2000
+  );
+  assert.equal(editedResolved.length, 5);
+  assert.equal(editedResolved[0].startOffsetMs, 0);
+  assert.equal(editedResolved[4].endOffsetMs, 2000);
+
+  // 3. evaluateKineticText evaluates slide-up/pop entrances, exit fade, typewriter chars, and active karaoke words
+  const earlySlide = evaluateKineticText(
+    { ...baseTitle, animationIn: 'slide-up', animDurationMs: 400, animationOut: 'fade' },
+    0,
+    2000
+  );
+  const settledSlide = evaluateKineticText(
+    { ...baseTitle, animationIn: 'slide-up', animDurationMs: 400, animationOut: 'fade' },
+    500,
+    2000
+  );
+  const endingFade = evaluateKineticText(
+    { ...baseTitle, animationIn: 'slide-up', animDurationMs: 400, animationOut: 'fade' },
+    1985,
+    2000
+  );
+  assert.ok(earlySlide.offsetY > 20);
+  assert.equal(settledSlide.offsetY, 0);
+  assert.equal(settledSlide.alpha, 1);
+  assert.ok(endingFade.alpha < 0.2);
+
+  // Typewriter reveals characters progressively
+  const twStart = evaluateKineticText(
+    { ...baseTitle, content: 'Hello Cutbench', animationIn: 'typewriter', animDurationMs: 600 },
+    40,
+    2000
+  );
+  const twEnd = evaluateKineticText(
+    { ...baseTitle, content: 'Hello Cutbench', animationIn: 'typewriter', animDurationMs: 600 },
+    1500,
+    2000
+  );
+  assert.ok(twStart.words[0].visibleChars + twStart.words[1].visibleChars < 13);
+  assert.equal(twEnd.words[0].visibleChars, 5);
+  assert.equal(twEnd.words[1].visibleChars, 8);
+
+  // Karaoke word tracking identifies active & already-spoken words
+  const karaokeMid = evaluateKineticText(explicitText, 650, 1800);
+  assert.equal(karaokeMid.activeWordIndex, 1);
+  assert.equal(karaokeMid.words[0].isSpoken, true);
+  assert.equal(karaokeMid.words[1].isActive, true);
+  assert.equal(karaokeMid.words[2].isSpoken, false);
+
+  // 4. generateCaptionClipsFromTranscript skips deleted transcript words and attaches wordTimings
+  const editedProj = deleteTranscriptWords(proj, ['w4', 'w12']);
+  const captionClips = generateCaptionClipsFromTranscript(
+    editedProj,
+    'track_t1',
+    'media_city',
+    4
+  );
+  assert.ok(captionClips.length >= 2);
+  for (const cc of captionClips) {
+    assert.equal(cc.text?.isCaption, true);
+    assert.equal(cc.text?.karaokeMode, 'pill');
+    assert.ok((cc.text?.wordTimings?.length ?? 0) > 0);
+    assert.ok(!/\b(um|uh)\b/i.test(cc.text?.content ?? ''));
+  }
+});
+
 

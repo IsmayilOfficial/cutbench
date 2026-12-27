@@ -1,4 +1,5 @@
 import { applyPixelColorGrade, hasPixelColorGrade } from '../core/colorGrade';
+import { renderKineticTextToCanvas } from '../core/kineticText';
 import { resolveClipMask, traceMaskSubpath } from '../core/mask';
 import type { RenderClipNode, RenderFrameGraph } from '../core/renderGraph';
 import { computeTransitionCompositing } from '../core/transitions';
@@ -320,28 +321,7 @@ function drawNode(
   }
 
   if (node.text) {
-    const t = node.text;
-    const fontPx = Math.max(16, Math.round(t.fontSize * (w / 1920)));
-    ctx.font = `${t.fontWeight} ${fontPx}px "${t.fontFamily}", sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    const m = ctx.measureText(t.content);
-    const boxW = Math.min(w * 0.88, m.width + 40);
-    const boxH = Math.max(32, fontPx * 1.55);
-    if (t.backgroundBox) {
-      ctx.fillStyle = t.backgroundColor;
-      ctx.beginPath();
-      ctx.roundRect(-boxW / 2, -boxH / 2, boxW, boxH, 10);
-      ctx.fill();
-    }
-    if (t.strokeWidth > 0) {
-      ctx.strokeStyle = t.strokeColor;
-      ctx.lineWidth = t.strokeWidth;
-      ctx.lineJoin = 'round';
-      ctx.strokeText(t.content, 0, 0, w * 0.86);
-    }
-    ctx.fillStyle = t.fill;
-    ctx.fillText(t.content, 0, 0, w * 0.86);
+    renderKineticTextToCanvas(ctx, node.text, node.localTimeMs, node.durationMs, w);
     ctx.restore();
     return;
   }

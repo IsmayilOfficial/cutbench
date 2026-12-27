@@ -99,11 +99,14 @@ export function findAdjacentMarker(
 export function filterMarkers(
   markers: readonly Marker[],
   query: string,
-  kindFilter: 'all' | Marker['kind']
+  kindFilter: 'all' | Marker['kind'],
+  colorFilter: string | 'all' = 'all'
 ): Marker[] {
   const q = query.trim().toLowerCase();
+  const c = colorFilter.trim().toLowerCase();
   return sortMarkers(markers).filter((m) => {
     if (kindFilter !== 'all' && m.kind !== kindFilter) return false;
+    if (c !== 'all' && m.color.toLowerCase() !== c) return false;
     if (!q) return true;
     return (
       m.label.toLowerCase().includes(q) ||

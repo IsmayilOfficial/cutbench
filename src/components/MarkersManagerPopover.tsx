@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Activity,
   Bookmark,
   Check,
   Copy,
@@ -226,27 +227,40 @@ export const MarkersManagerPopover: React.FC<MarkersManagerPopoverProps> = ({
 }) => {
   const [query, setQuery] = React.useState('');
   const [kindFilter, setKindFilter] = React.useState<'all' | Marker['kind']>('all');
+  const [colorFilter, setColorFilter] = React.useState<string | 'all'>('all');
   const [paletteMarkerId, setPaletteMarkerId] = React.useState<string | null>(null);
   const [ytScope, setYtScope] = React.useState<'chapters' | 'all'>('chapters');
   const [copiedYt, setCopiedYt] = React.useState(false);
 
   const sortedMarkers = React.useMemo(() => sortMarkers(markers), [markers]);
   const filteredMarkers = React.useMemo(
-    () => filterMarkers(sortedMarkers, query, kindFilter),
-    [sortedMarkers, query, kindFilter]
+    () => filterMarkers(sortedMarkers, query, kindFilter, colorFilter),
+    [sortedMarkers, query, kindFilter, colorFilter]
   );
 
   const counts = React.useMemo(() => {
     let chapter = 0;
     let user = 0;
     let beat = 0;
+    const byColor = new Map<string, number>();
     for (const m of sortedMarkers) {
       if (m.kind === 'chapter') chapter++;
       else if (m.kind === 'beat') beat++;
       else user++;
+      const hex = m.color.toLowerCase();
+      byColor.set(hex, (byColor.get(hex) ?? 0) + 1);
     }
-    return { all: sortedMarkers.length, chapter, user, beat };
+    return { all: sortedMarkers.length, chapter, user, beat, byColor };
   }, [sortedMarkers]);
+
+  const hasActiveFilters =
+    query.trim().length > 0 || kindFilter !== 'all' || colorFilter !== 'all';
+
+  const resetFilters = () => {
+    setQuery('');
+    setKindFilter('all');
+    setColorFilter('all');
+  };
 
   React.useEffect(() => {
     if (!isOpen) return;
@@ -285,7 +299,7 @@ export const MarkersManagerPopover: React.FC<MarkersManagerPopoverProps> = ({
       aria-label="Markers and Chapters Manager"
       data-testid="markers-manager-popover"
       onMouseDown={(e) => e.stopPropagation()}
-      className="absolute bottom-[calc(100%+6px)] right-3 z-50 w-[440px] max-w-[calc(100vw-1.5rem)] rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-2xl flex flex-col overflow-hidden hc-surface hc-border"
+      className="absolute bottom-[calc(100%+6px)] right-3 z-50 w-[476px] max-w-[calc(100vw-1.5rem)] rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-2xl flex flex-col overflow-hidden hc-surface hc-border"
     >
       {/* Header */}
       <div className="px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950/80 flex items-center justify-between gap-2">
@@ -340,52 +354,191 @@ export const MarkersManagerPopover: React.FC<MarkersManagerPopoverProps> = ({
         </div>
       </div>
 
-      {/* Search & Kind Tabs */}
-      <div className="px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 flex items-center gap-2">
-        <div className="relative flex-1 min-w-0">
-          <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            aria-label="Filter markers"
-            placeholder="Filter by label or time..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            className="w-full h-6 pl-6 pr-2 rounded border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-[11px] outline-none focus:border-amber-500"
-          />
+      {/* Search, Category Chips & Color Filters */}
+      <div className="px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 space-y-2">
+        <div className="flex items-center gap-1.5">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-3 h-3 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              aria-label="Filter markers"
+              placeholder="Filter by label, note, or time..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="w-full h-6 pl-6 pr-6 rounded border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-[11px] outline-none focus:border-amber-500"
+            />
+            {query && (
+              <button
+                type="button"
+                aria-label="Clear search query"
+                onClick={() => setQuery('')}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              data-testid="markers-reset-filters-btn"
+              onClick={resetFilters}
+              className="h-6 px-2 rounded border border-zinc-200 dark:border-zinc-700 hover:border-amber-500 text-[10px] font-medium text-zinc-500 hover:text-amber-500 shrink-0"
+            >
+              Reset
+            </button>
+          )}
         </div>
 
-        <div className="flex items-center rounded border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-950 p-0.5 text-[10px] shrink-0">
-          {(
-            [
-              ['all', `All ${counts.all}`],
-              ['chapter', `Chap ${counts.chapter}`],
-              ['user', `User ${counts.user}`],
-              ['beat', `Beat ${counts.beat}`],
-            ] as const
-          ).map(([id, label]) => (
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          {/* Category Filter Chips */}
+          <div
+            role="group"
+            aria-label="Filter markers by category"
+            className="flex items-center gap-1 flex-wrap"
+          >
             <button
-              key={id}
               type="button"
-              onClick={() => setKindFilter(id)}
-              className={`px-1.5 py-0.5 rounded font-medium ${
-                kindFilter === id
-                  ? 'bg-white dark:bg-zinc-800 text-amber-600 dark:text-amber-400 shadow-xs'
-                  : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+              data-testid="marker-category-chip-all"
+              aria-pressed={kindFilter === 'all'}
+              onClick={() => setKindFilter('all')}
+              className={`px-2 py-0.5 rounded border text-[10px] font-medium flex items-center gap-1 ${
+                kindFilter === 'all'
+                  ? 'border-amber-500 bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                  : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 hover:border-zinc-400 dark:hover:border-zinc-600'
               }`}
             >
-              {label}
+              <span>All</span>
+              <span className="font-mono-tabular opacity-75">{counts.all}</span>
             </button>
-          ))}
+
+            <button
+              type="button"
+              data-testid="marker-category-chip-chapter"
+              aria-pressed={kindFilter === 'chapter'}
+              onClick={() =>
+                setKindFilter((curr) => (curr === 'chapter' ? 'all' : 'chapter'))
+              }
+              className={`px-2 py-0.5 rounded border text-[10px] font-medium flex items-center gap-1 ${
+                kindFilter === 'chapter'
+                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                  : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 hover:border-emerald-500/60'
+              }`}
+            >
+              <Flag className="w-2.5 h-2.5 text-emerald-500" />
+              <span>Chapters</span>
+              <span className="font-mono-tabular opacity-75">{counts.chapter}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="marker-category-chip-user"
+              aria-pressed={kindFilter === 'user'}
+              onClick={() =>
+                setKindFilter((curr) => (curr === 'user' ? 'all' : 'user'))
+              }
+              className={`px-2 py-0.5 rounded border text-[10px] font-medium flex items-center gap-1 ${
+                kindFilter === 'user'
+                  ? 'border-amber-500 bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                  : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 hover:border-amber-500/60'
+              }`}
+            >
+              <Bookmark className="w-2.5 h-2.5 text-amber-500" />
+              <span>User Notes</span>
+              <span className="font-mono-tabular opacity-75">{counts.user}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="marker-category-chip-beat"
+              aria-pressed={kindFilter === 'beat'}
+              onClick={() =>
+                setKindFilter((curr) => (curr === 'beat' ? 'all' : 'beat'))
+              }
+              className={`px-2 py-0.5 rounded border text-[10px] font-medium flex items-center gap-1 ${
+                kindFilter === 'beat'
+                  ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                  : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400 hover:border-sky-500/60'
+              }`}
+            >
+              <Activity className="w-2.5 h-2.5 text-sky-500" />
+              <span>Beats</span>
+              <span className="font-mono-tabular opacity-75">{counts.beat}</span>
+            </button>
+          </div>
+
+          {/* Color Filter Swatches */}
+          <div
+            role="group"
+            aria-label="Filter markers by color"
+            className="flex items-center gap-1 shrink-0"
+          >
+            <button
+              type="button"
+              data-testid="marker-color-filter-all"
+              aria-pressed={colorFilter === 'all'}
+              title="Show all marker colors"
+              onClick={() => setColorFilter('all')}
+              className={`px-1.5 py-0.5 rounded border text-[9px] font-medium ${
+                colorFilter === 'all'
+                  ? 'border-amber-500 bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                  : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+              }`}
+            >
+              Any
+            </button>
+            {MARKER_COLOR_PALETTE.map((swatch) => {
+              const isSelected = colorFilter.toLowerCase() === swatch.hex.toLowerCase();
+              const colorCount = counts.byColor.get(swatch.hex.toLowerCase()) ?? 0;
+              return (
+                <button
+                  key={swatch.hex}
+                  type="button"
+                  data-testid={`marker-color-filter-${swatch.name.toLowerCase()}`}
+                  aria-label={`Filter by ${swatch.name} color (${colorCount})`}
+                  aria-pressed={isSelected}
+                  title={`${swatch.name} (${colorCount})`}
+                  onClick={() =>
+                    setColorFilter((curr) =>
+                      curr.toLowerCase() === swatch.hex.toLowerCase() ? 'all' : swatch.hex
+                    )
+                  }
+                  style={{ backgroundColor: swatch.hex }}
+                  className={`w-3.5 h-3.5 rounded-[2px] border border-black/30 dark:border-white/30 flex items-center justify-center transition-transform ${
+                    isSelected
+                      ? 'ring-2 ring-amber-400 ring-offset-1 ring-offset-white dark:ring-offset-zinc-900 scale-110'
+                      : colorCount === 0
+                      ? 'opacity-30 hover:opacity-75'
+                      : 'opacity-85 hover:opacity-100'
+                  }`}
+                >
+                  {isSelected && <Check className="w-2.5 h-2.5 text-zinc-950 stroke-[3]" />}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 
       {/* Marker List */}
       <div className="max-h-56 overflow-y-auto divide-y-0">
         {filteredMarkers.length === 0 ? (
-          <div className="px-4 py-6 text-center text-[11px] text-zinc-500">
-            {sortedMarkers.length === 0
-              ? 'No markers yet. Press M for a marker or Shift+M for a chapter at the playhead.'
-              : 'No markers match the current filter.'}
+          <div className="px-4 py-6 text-center text-[11px] text-zinc-500 space-y-2">
+            <p>
+              {sortedMarkers.length === 0
+                ? 'No markers yet. Press M for a marker or Shift+M for a chapter at the playhead.'
+                : 'No markers match the active category, color, or search filter.'}
+            </p>
+            {sortedMarkers.length > 0 && hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="px-2.5 py-1 rounded border border-zinc-200 dark:border-zinc-700 hover:border-amber-500 text-[10px] font-medium text-zinc-700 dark:text-zinc-300"
+              >
+                Clear Filters
+              </button>
+            )}
           </div>
         ) : (
           filteredMarkers.map((mk) => (

@@ -41,6 +41,7 @@ import {
   deleteGapsOnTrack,
   deleteTranscriptWords,
   duplicateClipAtTime,
+  generateCaptionClipsFromTranscript,
   generateSrtFromProject,
   generateVttFromProject,
   getAspectDimensions,
@@ -58,6 +59,7 @@ import {
   unnestCompoundClip,
   validateAndSanitizeProject,
 } from './core/timeline';
+import { applyKineticPresetToText } from './core/kineticText';
 import {
   computeProxyDimensions,
   isHighBitrateOr4KAsset,
@@ -1435,6 +1437,44 @@ export default function App() {
             commitProject((p) => {
               const textTrack =
                 p.tracks.find((t) => t.kind === 'text') ?? p.tracks[0];
+              const baseText = {
+                content,
+                fontFamily:
+                  style === 'brand'
+                    ? p.brandKit.headingFont
+                    : 'Plus Jakarta Sans',
+                fontSize: style === 'hook' ? 68 : style === 'caption' ? 48 : 44,
+                fontWeight: '700' as const,
+                fill: style === 'brand' ? p.brandKit.accentColor : '#ffffff',
+                strokeColor: '#09090b',
+                strokeWidth: style === 'hook' ? 7 : style === 'caption' ? 5 : 2,
+                shadow: true,
+                backgroundBox: style === 'lower-third' || style === 'caption',
+                backgroundColor: 'rgba(9,9,11,0.74)',
+                animationIn:
+                  style === 'hook'
+                    ? ('pop' as const)
+                    : style === 'caption'
+                    ? ('word-pop' as const)
+                    : ('slide-up' as const),
+                animationOut: 'fade' as const,
+                animDurationMs: style === 'caption' ? 320 : 380,
+                karaokeMode: style === 'caption' ? ('pill' as const) : ('none' as const),
+                highlightColor: p.brandKit.accentColor || '#f59e0b',
+                highlightTextColor: '#09090b',
+                uppercase: style === 'hook' || style === 'caption',
+                letterSpacingPx: style === 'hook' ? 2 : 0,
+                boxRadiusPx: 10,
+                isCaption: style === 'caption',
+              };
+              const styledText =
+                style === 'caption'
+                  ? applyKineticPresetToText(baseText, 'viral-karaoke')
+                  : style === 'hook'
+                  ? applyKineticPresetToText(baseText, 'bold-hook')
+                  : style === 'lower-third'
+                  ? applyKineticPresetToText(baseText, 'editorial-lower')
+                  : baseText;
               const clip = createClipFromDefaults({
                 id: makeId('txt'),
                 trackId: textTrack.id,
@@ -1446,28 +1486,11 @@ export default function App() {
                   ...createDefaultTransform(),
                   y: style === 'lower-third' || style === 'caption' ? 0.3 : 0,
                 },
-                text: {
-                  content,
-                  fontFamily:
-                    style === 'brand'
-                      ? p.brandKit.headingFont
-                      : 'Plus Jakarta Sans',
-                  fontSize: style === 'hook' ? 68 : style === 'caption' ? 42 : 48,
-                  fontWeight: '700',
-                  fill: style === 'brand' ? p.brandKit.accentColor : '#ffffff',
-                  strokeColor: '#09090b',
-                  strokeWidth: style === 'hook' ? 6 : 3,
-                  shadow: true,
-                  backgroundBox: style === 'lower-third' || style === 'caption',
-                  backgroundColor: 'rgba(9,9,11,0.72)',
-                  animationIn: style === 'hook' ? 'pop' : 'slide-up',
-                  animationOut: 'fade',
-                  isCaption: style === 'caption',
-                },
+                text: styledText,
               });
               setSelectedClipIds([clip.id]);
               return { ...p, clips: [...p.clips, clip] };
-            });
+            }, `Add ${title}`);
           }}
           onAddSticker={(emoji) => {
             commitProject((p) => {
@@ -1487,23 +1510,38 @@ export default function App() {
             });
           }}
           onAutoGenerateCaptions={() => {
-            const srt = generateSrtFromProject(project);
             const textTrack =
               project.tracks.find((t) => t.kind === 'text') ?? project.tracks[0];
-            const clips = parseSrtToTextClips(
-              srt,
+            const mediaId = project.mediaBin[0]?.id ?? 'media_city';
+            const transcriptClips = generateCaptionClipsFromTranscript(
+              project,
               textTrack.id,
-              project.mediaBin[0]?.id ?? 'media_city'
+              mediaId,
+              4
             );
+            const clips =
+              transcriptClips.length > 0
+                ? transcriptClips
+                : parseSrtToTextClips(
+                    generateSrtFromProject(project),
+                    textTrack.id,
+                    mediaId
+                  );
             if (clips.length > 0) {
-              commitProject((p) => ({
-                ...p,
-                clips: [
-                  ...p.clips.filter((c) => !c.text?.isCaption),
-                  ...clips,
-                ],
-              }));
-              showNotice(`Generated ${clips.length} caption clip(s) on ${textTrack.name}`);
+              commitProject(
+                (p) => ({
+                  ...p,
+                  clips: [
+                    ...p.clips.filter((c) => !c.text?.isCaption),
+                    ...clips,
+                  ],
+                }),
+                'Generate Karaoke Captions'
+              );
+              setSelectedClipIds([clips[0].id]);
+              showNotice(
+                `Generated ${clips.length} word-synced karaoke caption(s) on ${textTrack.name}`
+              );
             }
           }}
           onExportSrt={() =>
@@ -2423,6 +2461,49 @@ export default function App() {
             tab: 'basic',
             nonce: (prev?.nonce ?? 0) + 1,
           }));
+        }}
+        onEditClipText={(clipId) => {
+          setSelectedClipIds([clipId]);
+          setRequestedInspectorTab((prev) => ({
+            tab: 'basic',
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        }}
+        onToggleClipKaraoke={(clipId) => {
+          const target = project.clips.find((c) => c.id === clipId);
+          if (!target?.text) return;
+          const nextMode =
+            target.text.karaokeMode && target.text.karaokeMode !== 'none'
+              ? ('none' as const)
+              : ('pill' as const);
+          commitProject(
+            (p) => ({
+              ...p,
+              clips: p.clips.map((c) =>
+                c.id === clipId && c.text
+                  ? {
+                      ...c,
+                      text: {
+                        ...c.text,
+                        karaokeMode: nextMode,
+                        highlightColor: c.text.highlightColor ?? '#f59e0b',
+                        highlightTextColor: c.text.highlightTextColor ?? '#09090b',
+                        animationIn:
+                          nextMode === 'pill' && c.text.animationIn === 'none'
+                            ? 'word-pop'
+                            : c.text.animationIn,
+                      },
+                    }
+                  : c
+              ),
+            }),
+            nextMode === 'pill' ? 'Enable Karaoke Highlight' : 'Disable Karaoke Highlight'
+          );
+          showNotice(
+            nextMode === 'pill'
+              ? `Enabled Karaoke Pill on "${target.label}"`
+              : `Disabled Karaoke Highlight on "${target.label}"`
+          );
         }}
         onCopyClipAttributes={(clipId) => {
           const src = project.clips.find((c) => c.id === clipId);

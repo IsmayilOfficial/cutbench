@@ -25,6 +25,15 @@ import { CHROMA_KEY_PRESETS } from '../core/chromaKey';
 import { BUILTIN_LUTS, createDefaultKeying } from '../core/defaults';
 import { evaluateKeyframes } from '../core/keyframes';
 import {
+  applyKineticPresetToText,
+  KARAOKE_MODE_LABELS,
+  KINETIC_FONT_OPTIONS,
+  KINETIC_TEXT_PRESETS,
+  resolveWordTimings,
+  TEXT_ANIMATION_IN_LABELS,
+  TEXT_ANIMATION_OUT_LABELS,
+} from '../core/kineticText';
+import {
   clampNormalized,
   createDefaultMask,
   createDefaultMaskPoints,
@@ -46,8 +55,11 @@ import type {
   ClipMask,
   CutbenchProject,
   EasingType,
+  KaraokeHighlightMode,
   KeyframeProperty,
   MaskShape,
+  TextAnimationIn,
+  TextAnimationOut,
   TimelineClip,
   WorkspaceMode,
 } from '../core/types';
@@ -416,58 +428,562 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
         {activeTab === 'basic' && (
           <>
-            {selectedClip.text && (
-              <div className="space-y-2 pb-3 border-b border-zinc-200 dark:border-zinc-800">
-                <h3 className="font-semibold text-zinc-800 dark:text-zinc-200">
-                  Text Content
-                </h3>
-                <textarea
-                  rows={2}
-                  aria-label="Text clip content"
-                  value={selectedClip.text.content}
-                  onChange={(e) =>
-                    onUpdateClip(selectedClip.id, (c) => ({
-                      ...c,
-                      label: e.target.value.slice(0, 24) || 'Text',
-                      text: c.text ? { ...c.text, content: e.target.value } : undefined,
-                    }))
-                  }
-                  className="w-full p-2 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs outline-none focus:border-amber-500"
-                />
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-zinc-500">Size</span>
-                    <input
-                      type="number"
-                      min={16}
-                      max={160}
-                      value={selectedClip.text.fontSize}
+            {selectedClip.text && (() => {
+              const t = selectedClip.text;
+              const karaokeMode = t.karaokeMode ?? 'none';
+              const animDurationMs = t.animDurationMs ?? 360;
+              const wordTimings = resolveWordTimings(t, selectedClip.durationMs);
+              const activeWordIdx = wordTimings.findIndex(
+                (w) => localTimeMs >= w.startOffsetMs && localTimeMs <= w.endOffsetMs
+              );
+              const captionCount = project.clips.filter((c) => c.text?.isCaption).length;
+
+              return (
+                <div
+                  data-testid="inspector-kinetic-text"
+                  className="space-y-3 pb-3 border-b border-zinc-200 dark:border-zinc-800"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                      <h3 className="font-semibold text-zinc-800 dark:text-zinc-200">
+                        Kinetic Title & Captions
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      aria-pressed={Boolean(t.isCaption)}
+                      onClick={() =>
+                        onUpdateClip(selectedClip.id, (c) => ({
+                          ...c,
+                          text: c.text ? { ...c.text, isCaption: !c.text.isCaption } : undefined,
+                        }))
+                      }
+                      className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                        t.isCaption
+                          ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                          : 'border-zinc-200 dark:border-zinc-700 text-zinc-500'
+                      }`}
+                    >
+                      {t.isCaption ? 'Caption' : 'Title'}
+                    </button>
+                  </div>
+
+                  {/* Kinetic Presets */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Presets
+                      </span>
+                      {captionCount > 1 && t.isCaption && (
+                        <button
+                          type="button"
+                          data-testid="apply-caption-style-all"
+                          onClick={() => {
+                            onUpdateProjectSettings((p) => ({
+                              ...p,
+                              clips: p.clips.map((c) =>
+                                c.text?.isCaption
+                                  ? {
+                                      ...c,
+                                      text: {
+                                        ...c.text,
+                                        fontFamily: t.fontFamily,
+                                        fontSize: t.fontSize,
+                                        fontWeight: t.fontWeight,
+                                        fill: t.fill,
+                                        strokeColor: t.strokeColor,
+                                        strokeWidth: t.strokeWidth,
+                                        shadow: t.shadow,
+                                        backgroundBox: t.backgroundBox,
+                                        backgroundColor: t.backgroundColor,
+                                        animationIn: t.animationIn,
+                                        animationOut: t.animationOut,
+                                        animDurationMs: t.animDurationMs,
+                                        karaokeMode: t.karaokeMode,
+                                        highlightColor: t.highlightColor,
+                                        highlightTextColor: t.highlightTextColor,
+                                        letterSpacingPx: t.letterSpacingPx,
+                                        uppercase: t.uppercase,
+                                        boxRadiusPx: t.boxRadiusPx,
+                                        presetId: t.presetId,
+                                      },
+                                    }
+                                  : c
+                              ),
+                            }));
+                            onShowNotice?.(`Applied caption style to all ${captionCount} captions`);
+                          }}
+                          className="text-[10px] font-medium text-amber-500 hover:underline"
+                        >
+                          Sync All Captions ({captionCount})
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {KINETIC_TEXT_PRESETS.map((preset) => {
+                        const isActivePreset = t.presetId === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            data-testid={`kinetic-preset-${preset.id}`}
+                            title={preset.subtitle}
+                            onClick={() =>
+                              onUpdateClip(selectedClip.id, (c) => ({
+                                ...c,
+                                text: c.text ? applyKineticPresetToText(c.text, preset.id) : undefined,
+                              }))
+                            }
+                            className={`px-1.5 py-1 rounded border text-left transition-colors ${
+                              isActivePreset
+                                ? 'border-amber-500 bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                                : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-700 dark:text-zinc-300 hover:border-amber-500/60'
+                            }`}
+                          >
+                            <div className="text-[10px] font-semibold truncate">{preset.name}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Text Content & Case */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-zinc-500">Content</span>
+                      <button
+                        type="button"
+                        aria-pressed={Boolean(t.uppercase)}
+                        title="Toggle UPPERCASE display"
+                        onClick={() =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            text: c.text ? { ...c.text, uppercase: !c.text.uppercase } : undefined,
+                          }))
+                        }
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-tabular font-semibold ${
+                          t.uppercase
+                            ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                            : 'border-zinc-200 dark:border-zinc-800 text-zinc-500'
+                        }`}
+                      >
+                        AA
+                      </button>
+                    </div>
+                    <textarea
+                      rows={2}
+                      aria-label="Text clip content"
+                      value={t.content}
                       onChange={(e) =>
                         onUpdateClip(selectedClip.id, (c) => ({
                           ...c,
-                          text: c.text ? { ...c.text, fontSize: Number(e.target.value) } : undefined,
+                          label: e.target.value.slice(0, 24) || 'Text',
+                          text: c.text ? { ...c.text, content: e.target.value } : undefined,
                         }))
                       }
-                      className="w-full px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 font-mono-tabular"
+                      className="w-full p-2 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs outline-none focus:border-amber-500"
                     />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-zinc-500">Color</span>
+                  </div>
+
+                  {/* Typography */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-zinc-500">Font</span>
+                      <select
+                        aria-label="Text font family"
+                        value={t.fontFamily}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            text: c.text ? { ...c.text, fontFamily: e.target.value } : undefined,
+                          }))
+                        }
+                        className="w-full h-7 px-1.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-[11px]"
+                      >
+                        {KINETIC_FONT_OPTIONS.map((font) => (
+                          <option key={font} value={font}>
+                            {font}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-zinc-500">Weight</span>
+                      <select
+                        aria-label="Text font weight"
+                        value={t.fontWeight}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            text: c.text
+                              ? { ...c.text, fontWeight: e.target.value as '500' | '600' | '700' }
+                              : undefined,
+                          }))
+                        }
+                        className="w-full h-7 px-1.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-[11px]"
+                      >
+                        <option value="500">Medium (500)</option>
+                        <option value="600">Semibold (600)</option>
+                        <option value="700">Bold (700)</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <div className="flex justify-between text-[10px] text-zinc-500">
+                        <span>Size</span>
+                        <span className="font-mono-tabular">{t.fontSize}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Text font size"
+                        min={18}
+                        max={140}
+                        step={1}
+                        value={t.fontSize}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            text: c.text ? { ...c.text, fontSize: Number(e.target.value) } : undefined,
+                          }))
+                        }
+                        className="w-full accent-amber-500"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <div className="flex justify-between text-[10px] text-zinc-500">
+                        <span>Tracking</span>
+                        <span className="font-mono-tabular">{t.letterSpacingPx ?? 0}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Text letter spacing"
+                        min={-2}
+                        max={16}
+                        step={1}
+                        value={t.letterSpacingPx ?? 0}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            text: c.text
+                              ? { ...c.text, letterSpacingPx: Number(e.target.value) }
+                              : undefined,
+                          }))
+                        }
+                        className="w-full accent-amber-500"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Fill, Stroke & Backdrop */}
+                  <div className="grid grid-cols-3 gap-2 items-end">
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-zinc-500">Fill</span>
+                      <input
+                        type="color"
+                        aria-label="Text fill color"
+                        value={t.fill}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            text: c.text ? { ...c.text, fill: e.target.value } : undefined,
+                          }))
+                        }
+                        className="w-full h-7 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-zinc-500">Stroke</span>
+                      <input
+                        type="color"
+                        aria-label="Text stroke color"
+                        value={t.strokeColor}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            text: c.text ? { ...c.text, strokeColor: e.target.value } : undefined,
+                          }))
+                        }
+                        className="w-full h-7 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <div className="flex justify-between text-[10px] text-zinc-500">
+                        <span>Outline</span>
+                        <span className="font-mono-tabular">{t.strokeWidth}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Text stroke width"
+                        min={0}
+                        max={12}
+                        step={1}
+                        value={t.strokeWidth}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            text: c.text ? { ...c.text, strokeWidth: Number(e.target.value) } : undefined,
+                          }))
+                        }
+                        className="w-full accent-amber-500"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <label className="flex items-center gap-1.5 text-zinc-600 dark:text-zinc-300">
+                      <input
+                        type="checkbox"
+                        checked={t.shadow}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            text: c.text ? { ...c.text, shadow: e.target.checked } : undefined,
+                          }))
+                        }
+                        className="accent-amber-500"
+                      />
+                      <span>Drop Shadow</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-zinc-600 dark:text-zinc-300">
+                      <input
+                        type="checkbox"
+                        checked={t.backgroundBox}
+                        onChange={(e) =>
+                          onUpdateClip(selectedClip.id, (c) => ({
+                            ...c,
+                            text: c.text ? { ...c.text, backgroundBox: e.target.checked } : undefined,
+                          }))
+                        }
+                        className="accent-amber-500"
+                      />
+                      <span>Plate Box</span>
+                    </label>
+                    {t.backgroundBox && (
+                      <div className="flex items-center gap-1">
+                        <span className="text-[10px] text-zinc-500">Radius</span>
+                        <input
+                          type="number"
+                          aria-label="Plate box corner radius"
+                          min={0}
+                          max={28}
+                          value={t.boxRadiusPx ?? 10}
+                          onChange={(e) =>
+                            onUpdateClip(selectedClip.id, (c) => ({
+                              ...c,
+                              text: c.text
+                                ? { ...c.text, boxRadiusPx: Number(e.target.value) }
+                                : undefined,
+                            }))
+                          }
+                          className="w-12 px-1 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 font-mono-tabular text-[10px]"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Kinetic Motion Controls */}
+                  <div className="pt-2 border-t border-zinc-200/80 dark:border-zinc-800/80 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Kinetic Motion
+                      </span>
+                      <span className="text-[10px] font-mono-tabular text-amber-500">
+                        {animDurationMs}ms
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="space-y-1">
+                        <span className="text-[10px] text-zinc-500">Entrance</span>
+                        <select
+                          aria-label="Text entrance animation"
+                          data-testid="text-animation-in-select"
+                          value={t.animationIn}
+                          onChange={(e) =>
+                            onUpdateClip(selectedClip.id, (c) => ({
+                              ...c,
+                              text: c.text
+                                ? {
+                                    ...c.text,
+                                    animationIn: e.target.value as TextAnimationIn,
+                                    presetId: undefined,
+                                  }
+                                : undefined,
+                            }))
+                          }
+                          className="w-full h-7 px-1.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-[11px]"
+                        >
+                          {(Object.keys(TEXT_ANIMATION_IN_LABELS) as TextAnimationIn[]).map(
+                            (key) => (
+                              <option key={key} value={key}>
+                                {TEXT_ANIMATION_IN_LABELS[key]}
+                              </option>
+                            )
+                          )}
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[10px] text-zinc-500">Exit</span>
+                        <select
+                          aria-label="Text exit animation"
+                          data-testid="text-animation-out-select"
+                          value={t.animationOut}
+                          onChange={(e) =>
+                            onUpdateClip(selectedClip.id, (c) => ({
+                              ...c,
+                              text: c.text
+                                ? {
+                                    ...c.text,
+                                    animationOut: e.target.value as TextAnimationOut,
+                                    presetId: undefined,
+                                  }
+                                : undefined,
+                            }))
+                          }
+                          className="w-full h-7 px-1.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-[11px]"
+                        >
+                          {(Object.keys(TEXT_ANIMATION_OUT_LABELS) as TextAnimationOut[]).map(
+                            (key) => (
+                              <option key={key} value={key}>
+                                {TEXT_ANIMATION_OUT_LABELS[key]}
+                              </option>
+                            )
+                          )}
+                        </select>
+                      </label>
+                    </div>
                     <input
-                      type="color"
-                      value={selectedClip.text.fill}
+                      type="range"
+                      aria-label="Kinetic animation duration"
+                      min={120}
+                      max={1000}
+                      step={20}
+                      value={animDurationMs}
                       onChange={(e) =>
                         onUpdateClip(selectedClip.id, (c) => ({
                           ...c,
-                          text: c.text ? { ...c.text, fill: e.target.value } : undefined,
+                          text: c.text
+                            ? { ...c.text, animDurationMs: Number(e.target.value) }
+                            : undefined,
                         }))
                       }
-                      className="w-full h-7 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                      className="w-full accent-amber-500"
                     />
-                  </label>
+                  </div>
+
+                  {/* Karaoke Word Highlighting */}
+                  <div className="pt-2 border-t border-zinc-200/80 dark:border-zinc-800/80 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Karaoke Word Sync
+                      </span>
+                      <span className="text-[10px] font-mono-tabular text-zinc-400">
+                        {wordTimings.length} word{wordTimings.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-5 gap-1">
+                      {(Object.keys(KARAOKE_MODE_LABELS) as KaraokeHighlightMode[]).map(
+                        (mode) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            data-testid={`karaoke-mode-${mode}`}
+                            aria-pressed={karaokeMode === mode}
+                            onClick={() =>
+                              onUpdateClip(selectedClip.id, (c) => ({
+                                ...c,
+                                text: c.text
+                                  ? {
+                                      ...c.text,
+                                      karaokeMode: mode,
+                                      highlightColor: c.text.highlightColor ?? '#f59e0b',
+                                      highlightTextColor:
+                                        c.text.highlightTextColor ??
+                                        (mode === 'pill' ? '#09090b' : '#f59e0b'),
+                                      presetId: undefined,
+                                    }
+                                  : undefined,
+                              }))
+                            }
+                            className={`px-1 py-1 rounded border text-[9.5px] font-medium truncate ${
+                              karaokeMode === mode
+                                ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                                : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                            }`}
+                          >
+                            {KARAOKE_MODE_LABELS[mode]}
+                          </button>
+                        )
+                      )}
+                    </div>
+
+                    {karaokeMode !== 'none' && (
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="space-y-1">
+                            <span className="text-[10px] text-zinc-500">Accent Color</span>
+                            <input
+                              type="color"
+                              aria-label="Karaoke highlight accent color"
+                              value={t.highlightColor ?? '#f59e0b'}
+                              onChange={(e) =>
+                                onUpdateClip(selectedClip.id, (c) => ({
+                                  ...c,
+                                  text: c.text
+                                    ? { ...c.text, highlightColor: e.target.value }
+                                    : undefined,
+                                }))
+                              }
+                              className="w-full h-6 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                            />
+                          </label>
+                          {karaokeMode === 'pill' && (
+                            <label className="space-y-1">
+                              <span className="text-[10px] text-zinc-500">Pill Text</span>
+                              <input
+                                type="color"
+                                aria-label="Karaoke active pill text color"
+                                value={t.highlightTextColor ?? '#09090b'}
+                                onChange={(e) =>
+                                  onUpdateClip(selectedClip.id, (c) => ({
+                                    ...c,
+                                    text: c.text
+                                      ? { ...c.text, highlightTextColor: e.target.value }
+                                      : undefined,
+                                  }))
+                                }
+                                className="w-full h-6 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950"
+                              />
+                            </label>
+                          )}
+                        </div>
+
+                        {wordTimings.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {wordTimings.map((wt, idx) => (
+                              <button
+                                key={`${wt.text}-${idx}`}
+                                type="button"
+                                title={`Jump to "${wt.text}" (${(wt.startOffsetMs / 1000).toFixed(2)}s)`}
+                                onClick={() =>
+                                  onJumpToTime(selectedClip.startMs + wt.startOffsetMs + 5)
+                                }
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors ${
+                                  idx === activeWordIdx
+                                    ? 'border-amber-500 bg-amber-500 text-zinc-950 font-semibold'
+                                    : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-300 hover:border-amber-500'
+                                }`}
+                              >
+                                {wt.text}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">

@@ -150,6 +150,26 @@ export interface ClipAudioSettings {
   duckTarget: boolean;
 }
 
+export type TextAnimationIn =
+  | 'none'
+  | 'fade'
+  | 'slide-up'
+  | 'slide-left'
+  | 'pop'
+  | 'bounce'
+  | 'typewriter'
+  | 'word-pop';
+
+export type TextAnimationOut = 'none' | 'fade' | 'slide-down' | 'pop-out';
+
+export type KaraokeHighlightMode = 'none' | 'pill' | 'highlight' | 'underline' | 'fill';
+
+export interface TextWordTiming {
+  text: string;
+  startOffsetMs: number;
+  endOffsetMs: number;
+}
+
 export interface ClipTextSettings {
   content: string;
   fontFamily: string;
@@ -161,8 +181,17 @@ export interface ClipTextSettings {
   shadow: boolean;
   backgroundBox: boolean;
   backgroundColor: string;
-  animationIn: 'none' | 'fade' | 'slide-up' | 'pop';
-  animationOut: 'none' | 'fade' | 'slide-down';
+  animationIn: TextAnimationIn;
+  animationOut: TextAnimationOut;
+  animDurationMs?: number;
+  karaokeMode?: KaraokeHighlightMode;
+  highlightColor?: string;
+  highlightTextColor?: string;
+  letterSpacingPx?: number;
+  uppercase?: boolean;
+  boxRadiusPx?: number;
+  wordTimings?: TextWordTiming[];
+  presetId?: string;
   isCaption?: boolean;
 }
 

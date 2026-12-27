@@ -291,7 +291,15 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       );
       ctx.save();
       ctx.font = `${clip.text.fontWeight} ${fontPx}px "${clip.text.fontFamily}", sans-serif`;
-      const width = ctx.measureText(clip.text.content).width;
+      const rawDisplay = clip.text.uppercase
+        ? clip.text.content.toUpperCase()
+        : clip.text.content;
+      const lines = rawDisplay.split(/\r?\n/);
+      const maxMeasured = lines.reduce(
+        (m, line) => Math.max(m, ctx.measureText(line).width),
+        0
+      );
+      const width = Math.min(project.settings.width * 0.84, maxMeasured);
       ctx.restore();
       return width;
     },
