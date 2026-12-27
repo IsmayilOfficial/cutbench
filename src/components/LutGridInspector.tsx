@@ -1,5 +1,5 @@
 import React from 'react';
-import { Check, Eye, Grid, LayoutGrid, Palette, Sliders, Sparkles, Upload, X } from 'lucide-react';
+import { Check, Columns2, Eye, Grid, LayoutGrid, Palette, Sliders, Sparkles, SplitSquareVertical, Upload, X } from 'lucide-react';
 import { BUILTIN_LUTS, SAMPLE_IMAGES } from '../core/defaults';
 import { parseCubeLut } from '../core/timeline';
 import type { CutbenchProject, TimelineClip } from '../core/types';
@@ -33,6 +33,8 @@ export const LutGridInspector: React.FC<LutGridInspectorProps> = ({
 }) => {
   const [hoveredLutId, setHoveredLutId] = React.useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = React.useState(false);
+  const [compareMode, setCompareMode] = React.useState<'off' | 'side-by-side' | 'split'>('off');
+  const [splitPosPct, setSplitPosPct] = React.useState(50);
   const cubeInputRef = React.useRef<HTMLInputElement>(null);
 
   const activeLutId = selectedClip.color.lutId;
@@ -44,7 +46,8 @@ export const LutGridInspector: React.FC<LutGridInspectorProps> = ({
     project.mediaBin.find((m) => m.thumbnailUrl || m.sourceUrl)?.sourceUrl ||
     SAMPLE_IMAGES.city;
 
-  const hoveredLut = BUILTIN_LUTS.find((l) => l.id === hoveredLutId);
+  const activeLut = BUILTIN_LUTS.find((l) => l.id === activeLutId);
+  const activeCssFilter = activeLutId ? (LUT_CSS_FILTERS[activeLutId] ?? 'none') : 'none';
 
   return (
     <div className="space-y-3" data-testid="lut-grid-inspector">
@@ -103,26 +106,123 @@ export const LutGridInspector: React.FC<LutGridInspectorProps> = ({
         </div>
       </div>
 
-      {/* Intensity Slider */}
-      <label className="block space-y-1">
-        <div className="flex justify-between text-[11px] text-zinc-500">
-          <span>LUT Intensity</span>
-          <span className="font-mono-tabular">{Math.round(activeIntensity * 100)}%</span>
+      {/* Comparison Mode Toolbar for Active LUT */}
+      {activeLutId && (
+        <div className="p-2 rounded-md bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-2">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1">
+              <Columns2 className="w-3.5 h-3.5 text-amber-500" />
+              <span>Before / After Preview</span>
+            </span>
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  ['off', 'Off'],
+                  ['side-by-side', 'Side-by-Side'],
+                  ['split', 'Split Swipe'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setCompareMode(mode)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                    compareMode === mode
+                      ? 'bg-amber-500 text-zinc-950 font-semibold'
+                      : 'bg-white dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {compareMode === 'side-by-side' && (
+            <div className="grid grid-cols-2 gap-2 pt-1" data-testid="compare-side-by-side-view">
+              <div className="space-y-1">
+                <div className="h-24 rounded overflow-hidden relative border border-zinc-200 dark:border-zinc-800 bg-black">
+                  <img
+                    src={sampleThumb}
+                    alt="Before grading"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                  <span className="absolute bottom-1 left-1 px-1.5 py-0.2 rounded bg-black/75 text-[9px] font-mono-tabular text-zinc-300">
+                    Before (Raw)
+                  </span>
+                </div>
+              </div>
+              <div className="space-y-1">
+                <div className="h-24 rounded overflow-hidden relative border border-amber-500/50 bg-black">
+                  <img
+                    src={sampleThumb}
+                    alt="After grading"
+                    referrerPolicy="no-referrer"
+                    style={{ filter: activeCssFilter }}
+                    className="w-full h-full object-cover"
+                  />
+                  <span className="absolute bottom-1 left-1 px-1.5 py-0.2 rounded bg-amber-500/90 text-[9px] font-mono-tabular text-zinc-950 font-bold">
+                    After ({activeLut?.name ?? 'LUT'})
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {compareMode === 'split' && (
+            <div className="space-y-1.5 pt-1" data-testid="compare-split-view">
+              <div className="h-28 rounded-md overflow-hidden relative border border-amber-500/50 bg-black select-none">
+                {/* After (Graded) Background */}
+                <div className="absolute inset-0">
+                  <img
+                    src={sampleThumb}
+                    alt="After"
+                    referrerPolicy="no-referrer"
+                    style={{ filter: activeCssFilter }}
+                    className="w-full h-full object-cover"
+                  />
+                  <span className="absolute top-1 right-2 px-1.5 py-0.5 rounded bg-black/75 text-[9px] font-mono-tabular text-amber-400">
+                    After
+                  </span>
+                </div>
+
+                {/* Before (Raw) Foreground with Clip Path */}
+                <div
+                  className="absolute inset-0 overflow-hidden"
+                  style={{ width: `${splitPosPct}%` }}
+                >
+                  <img
+                    src={sampleThumb}
+                    alt="Before"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                    style={{ width: '100%', maxWidth: 'none' }}
+                  />
+                  <span className="absolute top-1 left-2 px-1.5 py-0.5 rounded bg-black/75 text-[9px] font-mono-tabular text-zinc-300">
+                    Before
+                  </span>
+                </div>
+
+                {/* Vertical Divider Handle */}
+                <div
+                  className="absolute top-0 bottom-0 w-0.5 bg-amber-400 cursor-ew-resize shadow"
+                  style={{ left: `${splitPosPct}%` }}
+                />
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={splitPosPct}
+                onChange={(e) => setSplitPosPct(Number(e.target.value))}
+                aria-label="Split screen comparison position"
+                className="w-full accent-amber-500 h-1"
+              />
+            </div>
+          )}
         </div>
-        <input
-          type="range"
-          min={0}
-          max={100}
-          value={Math.round(activeIntensity * 100)}
-          onChange={(e) =>
-            onUpdateClip(selectedClip.id, (c) => ({
-              ...c,
-              color: { ...c.color, lutIntensity: Number(e.target.value) / 100 },
-            }))
-          }
-          className="w-full accent-amber-500"
-        />
-      </label>
+      )}
 
       {/* Interactive Grid View directly inside Inspector */}
       <div className="grid grid-cols-2 gap-2">
@@ -225,6 +325,27 @@ export const LutGridInspector: React.FC<LutGridInspectorProps> = ({
           );
         })}
       </div>
+
+      {/* Intensity Slider Directly Below LUT Grid Overlay */}
+      <label className="block space-y-1 pt-1">
+        <div className="flex justify-between text-[11px] text-zinc-500">
+          <span>LUT Intensity</span>
+          <span className="font-mono-tabular">{Math.round(activeIntensity * 100)}%</span>
+        </div>
+        <input
+          type="range"
+          min={0}
+          max={100}
+          value={Math.round(activeIntensity * 100)}
+          onChange={(e) =>
+            onUpdateClip(selectedClip.id, (c) => ({
+              ...c,
+              color: { ...c.color, lutIntensity: Number(e.target.value) / 100 },
+            }))
+          }
+          className="w-full accent-amber-500"
+        />
+      </label>
 
       {selectedClip.color.customLutName && (
         <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 flex items-center justify-between text-xs">

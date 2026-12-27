@@ -29,6 +29,7 @@ import { computeKeyframeMotionVector } from '../core/motionBlur';
 import { makeId, parseCubeLut } from '../core/timeline';
 import { applyTransformKeyframedUpdate } from '../core/transformGizmo';
 import { LutGridInspector } from './LutGridInspector';
+import { VectorscopeInspector } from './VectorscopeInspector';
 import type {
   BlendMode,
   ClipMask,
@@ -908,8 +909,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {activeTab === 'color' && (
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between">
+          <div className="space-y-3">
+            <VectorscopeInspector />
+            <div className="flex items-center justify-between pt-1">
               <h3 className="font-semibold">Color Grading</h3>
               <button
                 type="button"
