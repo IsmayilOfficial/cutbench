@@ -1,12 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  alignClipsBatch,
+  applyClipAttributesBatch,
+  batchUpdateClips,
+  captureClipAttributes,
   createCompoundClip,
   createFreezeFrame,
   deleteClip,
+  deleteClipsBatch,
   deleteGapsOnTrack,
   deleteTranscriptWords,
   duplicateClipAtTime,
+  duplicateClipsBatch,
   formatTimecode,
   generateCaptionClipsFromTranscript,
   generateSrtFromProject,
@@ -14,10 +20,12 @@ import {
   getAspectDimensions,
   isSafeMediaUrl,
   isTrackCompatibleForClip,
+  moveClipsBatch,
   normalizeWorkArea,
   parseCubeLut,
   parseSrtToTextClips,
   resolveExportRangeMs,
+  selectClipsInTimeTrackRect,
   setWorkAreaPoint,
   slideClip,
   slipClip,
@@ -1924,4 +1932,180 @@ test('kineticText presets, word timing resolution, entrance/exit envelopes, kara
   assert.equal(allWordsGlow.blurPx, 10);
 });
 
+test('Multi-clip selection, selective Copy/Paste Attributes, batch move, ripple delete, duplicate, and alignment', () => {
+  const proj = createInitialProject();
+  const baseVideo = proj.clips.find((c) => c.id === 'clip_city_1')!;
+  const baseText = proj.clips.find((c) => c.id === 'clip_title_1')!;
+  assert.ok(baseVideo && baseText);
 
+  const lockedTrack = { ...proj.tracks[0], id: 'track_locked', order: 9, locked: true };
+  const extraVideoTrack = { ...proj.tracks.find((t) => t.kind === 'video')!, id: 'track_v2', order: 1 };
+  const tracks = [
+    ...proj.tracks.map((t, i) => ({ ...t, order: i === 0 ? 0 : i + 1 })),
+    extraVideoTrack,
+    lockedTrack,
+  ].sort((a, b) => a.order - b.order);
+
+  const clipA = { ...baseVideo, id: 'cA', trackId: baseVideo.trackId, startMs: 1000, durationMs: 2000 };
+  const clipB = { ...baseVideo, id: 'cB', trackId: extraVideoTrack.id, startMs: 2500, durationMs: 1500 };
+  const clipC = { ...baseVideo, id: 'cC', trackId: baseVideo.trackId, startMs: 5000, durationMs: 1000 };
+  const clipLocked = { ...baseVideo, id: 'cLocked', trackId: lockedTrack.id, startMs: 1200, durationMs: 2000 };
+  const text1 = {
+    ...baseText,
+    id: 't1',
+    startMs: 1500,
+    durationMs: 2000,
+    text: {
+      ...baseText.text!,
+      content: 'First Caption',
+      fill: '#ef4444',
+      pillBgColor: '#ec4899',
+      wordTimings: [
+        { text: 'First', startOffsetMs: 0, endOffsetMs: 900 },
+        { text: 'Caption', startOffsetMs: 900, endOffsetMs: 2000 },
+      ],
+    },
+  };
+  const text2 = {
+    ...baseText,
+    id: 't2',
+    startMs: 4200,
+    durationMs: 1800,
+    text: {
+      ...baseText.text!,
+      content: 'Keep My Words',
+      fill: '#ffffff',
+      pillBgColor: '#3b82f6',
+      wordTimings: [
+        { text: 'Keep', startOffsetMs: 0, endOffsetMs: 500 },
+        { text: 'My', startOffsetMs: 500, endOffsetMs: 1100 },
+        { text: 'Words', startOffsetMs: 1100, endOffsetMs: 1800 },
+      ],
+    },
+  };
+  const clips = [clipA, clipB, clipC, clipLocked, text1, text2];
+
+  // 1. Marquee selection intersects time & track bounds and excludes locked tracks by default
+  const v0Idx = tracks.findIndex((t) => t.id === baseVideo.trackId);
+  const v1Idx = tracks.findIndex((t) => t.id === extraVideoTrack.id);
+  const hitIds = selectClipsInTimeTrackRect({
+    clips,
+    tracks,
+    minTimeMs: 1800,
+    maxTimeMs: 2700,
+    minTrackIdx: Math.min(v0Idx, v1Idx),
+    maxTrackIdx: tracks.length - 1,
+  });
+  assert.ok(hitIds.includes('cA'));
+  assert.ok(hitIds.includes('cB'));
+  assert.ok(!hitIds.includes('cC'));
+  assert.ok(!hitIds.includes('cLocked'));
+
+  // 2. Capture & selective paste attributes across multiple clips, preserving target text wording & locked tracks
+  const styledSource = {
+    ...text1,
+    transform: { ...text1.transform, scale: 1.35, rotation: 12 },
+    color: { ...text1.color, contrast: 28, saturation: 18 },
+    effects: [{ id: 'fx_src', kind: 'glow' as const, label: 'Glow', enabled: true, intensity: 0.7 }],
+    audio: { ...text1.audio, volume: 0.65, mute: false },
+  };
+  const copiedAttrs = captureClipAttributes(styledSource);
+  const pastedClips = applyClipAttributesBatch(
+    clips,
+    ['cA', 'cLocked', 't2'],
+    copiedAttrs,
+    {
+      transform: true,
+      color: false,
+      effects: true,
+      keying: false,
+      audio: false,
+      speed: false,
+      text: true,
+    },
+    tracks
+  );
+
+  const nextCA = pastedClips.find((c) => c.id === 'cA')!;
+  const nextLocked = pastedClips.find((c) => c.id === 'cLocked')!;
+  const nextT2 = pastedClips.find((c) => c.id === 't2')!;
+
+  assert.equal(nextCA.transform.scale, 1.35);
+  assert.equal(nextCA.color.contrast, clipA.color.contrast); // color unchecked
+  assert.equal(nextCA.effects.length, 1);
+  assert.notEqual(nextCA.effects[0].id, 'fx_src'); // fresh effect ID cloned
+  assert.equal(nextLocked.transform.scale, clipLocked.transform.scale); // locked track untouched
+
+  assert.equal(nextT2.text!.fill, '#ef4444');
+  assert.equal(nextT2.text!.pillBgColor, '#ec4899');
+  assert.equal(nextT2.text!.content, 'Keep My Words'); // wording preserved
+  assert.equal(nextT2.text!.wordTimings?.length, 3); // word timings preserved
+
+  // 3. Rigid batch move: clamps at 0ms, skips snapping against sibling clips in the selection, and blocks invalid track delta
+  const movedClamp = moveClipsBatch({
+    clips: [clipA, clipB, clipC],
+    selectedIds: ['cA', 'cB'],
+    primaryClipId: 'cB',
+    requestedDeltaMs: -2000, // clipA starts at 1000 so minAllowedDelta = -1000
+    tracks,
+    snapEnabled: true,
+    playheadMs: 9999,
+    thresholdMs: 150,
+  });
+  assert.equal(movedClamp.appliedDeltaMs, -1000);
+  assert.equal(movedClamp.clips.find((c) => c.id === 'cA')!.startMs, 0);
+  assert.equal(movedClamp.clips.find((c) => c.id === 'cB')!.startMs, 1500);
+
+  // Moving cA+cB with requestedDeltaMs so cB stays near cA's edge must NOT self-snap to cA,
+  // while snapping to external clipC at 5000ms succeeds cleanly.
+  const movedSnap = moveClipsBatch({
+    clips: [clipA, clipB, clipC],
+    selectedIds: ['cA', 'cB'],
+    primaryClipId: 'cB',
+    requestedDeltaMs: 960, // cB end moves from 4000 to 4960 -> snaps +40ms to cC start 5000
+    tracks,
+    snapEnabled: true,
+    playheadMs: 0,
+    thresholdMs: 100,
+  });
+  assert.equal(movedSnap.appliedDeltaMs, 1000);
+  assert.equal(movedSnap.clips.find((c) => c.id === 'cA')!.startMs, 2000);
+  assert.equal(movedSnap.clips.find((c) => c.id === 'cB')!.startMs, 3500);
+
+  // 4. Multi-clip ripple delete computes cumulative preceding deleted duration per track
+  const r1 = { ...clipA, id: 'r1', trackId: baseVideo.trackId, startMs: 0, durationMs: 1000 };
+  const r2 = { ...clipA, id: 'r2', trackId: baseVideo.trackId, startMs: 1500, durationMs: 500 };
+  const rSurvivor = { ...clipA, id: 'rSurv', trackId: baseVideo.trackId, startMs: 3000, durationMs: 1000 };
+  const afterRipple = deleteClipsBatch([r1, r2, rSurvivor], ['r1', 'r2'], true, tracks);
+  assert.equal(afterRipple.length, 1);
+  assert.equal(afterRipple[0].startMs, 1500); // shifted left by 1000 + 500 = 1500ms
+
+  // 5. Duplicate batch preserves relative spacing across tracks
+  const dupRes = duplicateClipsBatch([clipA, clipB], ['cA', 'cB'], 6000);
+  assert.equal(dupRes.clonedIds.length, 2);
+  const dupA = dupRes.nextClips.find((c) => c.id === dupRes.clonedIds[0])!;
+  const dupB = dupRes.nextClips.find((c) => c.id === dupRes.clonedIds[1])!;
+  assert.equal(dupA.startMs, 6000);
+  assert.equal(dupB.startMs, 7500); // preserved +1500ms offset
+
+  // 6. Align batch: starts, ends, playhead, pack
+  const alignedStarts = alignClipsBatch([clipA, clipB, clipC], ['cB', 'cC'], 'starts', 0, tracks);
+  assert.equal(alignedStarts.find((c) => c.id === 'cC')!.startMs, 2500);
+
+  const alignedEnds = alignClipsBatch([clipA, clipB, clipC], ['cA', 'cC'], 'ends', 0, tracks);
+  assert.equal(alignedEnds.find((c) => c.id === 'cA')!.startMs, 4000); // ends at 6000
+
+  const alignedPack = alignClipsBatch([clipA, clipC], ['cA', 'cC'], 'pack', 0, tracks);
+  assert.equal(alignedPack.find((c) => c.id === 'cA')!.startMs, 1000);
+  assert.equal(alignedPack.find((c) => c.id === 'cC')!.startMs, 3000);
+
+  // 7. batchUpdateClips respects locked tracks
+  const updatedBatch = batchUpdateClips(
+    clips,
+    ['cA', 'cLocked'],
+    (c) => ({ ...c, speed: { ...c.speed, rate: 2 } }),
+    tracks
+  );
+  assert.equal(updatedBatch.find((c) => c.id === 'cA')!.speed.rate, 2);
+  assert.equal(updatedBatch.find((c) => c.id === 'cLocked')!.speed.rate, clipLocked.speed.rate);
+});

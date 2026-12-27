@@ -1,6 +1,9 @@
 import React from 'react';
 import {
+  AlignLeft,
+  AlignRight,
   Bookmark,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
   ClipboardPaste,
@@ -14,6 +17,7 @@ import {
   Magnet,
   MousePointer,
   Scissors,
+  Sliders,
   SlidersHorizontal,
   Snowflake,
   Sparkles,
@@ -22,9 +26,11 @@ import {
   Unlock,
   Volume2,
   VolumeX,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { PasteAttributesDialog } from './PasteAttributesDialog';
 import { clampClipFades, sampleClipWaveformBars } from '../core/audioMix';
 import {
   KARAOKE_MODE_LABELS,
@@ -46,6 +52,7 @@ import {
   MIN_CLIP_DURATION_MS,
   MIN_WORK_AREA_MS,
   normalizeWorkArea,
+  selectClipsInTimeTrackRect,
   snapClipEdgeOrMoveMs,
   snapKeyframeTimeMs,
   type TimelineSnapGuide,
@@ -57,6 +64,8 @@ import {
   TRANSITION_PRESETS,
 } from '../core/transitions';
 import type {
+  ClipAttributeSelection,
+  CopiedClipAttributes,
   CutbenchProject,
   EditTool,
   Marker,
@@ -78,6 +87,8 @@ interface TimelinePanelProps {
   onChangeZoom: (pxPerSec: number) => void;
   onSeek: (ms: number) => void;
   onSelectClip: (clipId: string, multi: boolean) => void;
+  onSetSelectedClipIds?: (clipIds: string[]) => void;
+  onSelectAllClips?: () => void;
   onSplitAtPlayhead: () => void;
   onCopySelectedClip: () => void;
   onPasteClipAtPlayhead: () => void;
@@ -111,6 +122,15 @@ interface TimelinePanelProps {
     alreadySnapped?: boolean
   ) => void;
   onCommitClipMove: (clipId: string, origStartMs: number, origTrackId: string) => void;
+  onMoveClipsBatch?: (
+    selectedIds: string[],
+    primaryClipId: string,
+    deltaMs: number,
+    trackDeltaIndex: number,
+    snapEnabled: boolean
+  ) => void;
+  onCommitClipsBatchMove?: () => void;
+  onAlignSelectedClips?: (mode: 'starts' | 'ends' | 'playhead' | 'pack') => void;
   onTrimClip: (clipId: string, edge: 'left' | 'right', deltaMs: number) => void;
   onSlipOrSlideClip: (clipId: string, deltaMs: number) => void;
   onDropAssetOnTrack: (assetId: string, trackId: string, timeMs: number) => void;
@@ -151,14 +171,17 @@ interface TimelinePanelProps {
   onSetWorkAreaAtPlayhead?: (edge: 'in' | 'out') => void;
   onClearWorkArea?: () => void;
   hasCopiedAttributes?: boolean;
+  copiedAttributes?: CopiedClipAttributes | null;
   onDuplicateClip?: (clipId: string) => void;
-  onSetClipSpeedRate?: (clipId: string, rate: number) => void;
+  onDuplicateSelectedClips?: (targetIds: string[]) => void;
+  onSetClipSpeedRate?: (clipId: string, rate: number, targetIds?: string[]) => void;
+  onToggleReverseBatch?: (targetIds: string[]) => void;
   onEditClipSpeedRamp?: (clipId: string) => void;
   onEditClipText?: (clipId: string) => void;
   onToggleClipKaraoke?: (clipId: string) => void;
   onCopyClipAttributes?: (clipId: string) => void;
-  onPasteClipAttributes?: (clipId: string) => void;
-  onResetClipFades?: (clipId: string) => void;
+  onPasteClipAttributes?: (clipId: string, selection?: ClipAttributeSelection, targetIds?: string[]) => void;
+  onResetClipFades?: (clipId: string, targetIds?: string[]) => void;
 }
 
 const KF_PROPERTY_LABELS: Record<string, string> = {
@@ -249,6 +272,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onChangeZoom,
   onSeek,
   onSelectClip,
+  onSetSelectedClipIds,
+  onSelectAllClips,
   onSplitAtPlayhead,
   onCopySelectedClip,
   onPasteClipAtPlayhead,
@@ -274,6 +299,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onAddTrack,
   onMoveClip,
   onCommitClipMove,
+  onMoveClipsBatch,
+  onCommitClipsBatchMove,
+  onAlignSelectedClips,
   onTrimClip,
   onSlipOrSlideClip,
   onDropAssetOnTrack,
@@ -291,8 +319,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onSetWorkAreaAtPlayhead,
   onClearWorkArea,
   hasCopiedAttributes = false,
+  copiedAttributes = null,
   onDuplicateClip,
+  onDuplicateSelectedClips,
   onSetClipSpeedRate,
+  onToggleReverseBatch,
   onEditClipSpeedRamp,
   onEditClipText,
   onToggleClipKaraoke,
@@ -343,12 +374,22 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     y2: number;
   } | null>(null);
   const [dropTargetTrackId, setDropTargetTrackId] = React.useState<string | null>(null);
+  const [clipMarquee, setClipMarquee] = React.useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
+  const [pasteAttrDialogTargets, setPasteAttrDialogTargets] = React.useState<string[] | null>(null);
 
+  const lanesContainerRef = React.useRef<HTMLDivElement>(null);
   const trackLaneRefs = React.useRef<Record<string, HTMLDivElement | null>>({});
   const projectRef = React.useRef(project);
   projectRef.current = project;
   const playheadRef = React.useRef(playheadMs);
   playheadRef.current = playheadMs;
+  const selectedClipIdsRef = React.useRef(selectedClipIds);
+  selectedClipIdsRef.current = selectedClipIds;
 
   // Prune stale selected keyframe IDs if clip/keyframes changed
   React.useEffect(() => {
@@ -435,6 +476,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const dragStateRef = React.useRef<{
     kind:
       | 'move'
+      | 'move-batch'
+      | 'clip-marquee'
       | 'trim-left'
       | 'trim-right'
       | 'scrub'
@@ -448,6 +491,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       | 'work-area-move'
       | 'marker';
     clipId?: string;
+    batchIds?: string[];
+    origTrackIdx?: number;
+    marqueeRect?: { left: number; top: number; width: number; height: number };
     markerId?: string;
     origMarkerTimeMs?: number;
     startX: number;
@@ -495,8 +541,99 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         return;
       }
 
+      if (
+        st.kind === 'clip-marquee' &&
+        lanesContainerRef.current &&
+        st.startY !== undefined
+      ) {
+        const containerRect = lanesContainerRef.current.getBoundingClientRect();
+        const x1 = Math.max(0, Math.min(containerRect.width, st.startX - containerRect.left));
+        const y1 = Math.max(0, Math.min(containerRect.height, st.startY - containerRect.top));
+        const x2 = Math.max(0, Math.min(containerRect.width, e.clientX - containerRect.left));
+        const y2 = Math.max(0, Math.min(containerRect.height, e.clientY - containerRect.top));
+        if (!st.moved && (Math.abs(x2 - x1) > 4 || Math.abs(y2 - y1) > 4)) {
+          st.moved = true;
+        }
+        if (!st.moved) return;
+
+        setClipMarquee({ x1, y1, x2, y2 });
+
+        const minX = Math.min(x1, x2);
+        const maxX = Math.max(x1, x2);
+        const minY = Math.min(y1, y2);
+        const maxY = Math.max(y1, y2);
+        const minTimeMs = pxToMs(minX);
+        const maxTimeMs = pxToMs(maxX);
+
+        const curProject = projectRef.current;
+        const ordered = [...curProject.tracks].sort((a, b) => a.order - b.order);
+        let minTrackIdx = ordered.length;
+        let maxTrackIdx = -1;
+        let accY = 0;
+        ordered.forEach((tr, idx) => {
+          const h = tr.heightMode === 'compact' ? 38 : tr.heightMode === 'expanded' ? 76 : 54;
+          const top = accY;
+          const bottom = accY + h;
+          accY = bottom;
+          if (bottom >= minY && top <= maxY) {
+            minTrackIdx = Math.min(minTrackIdx, idx);
+            maxTrackIdx = Math.max(maxTrackIdx, idx);
+          }
+        });
+
+        const hits =
+          maxTrackIdx >= minTrackIdx
+            ? selectClipsInTimeTrackRect({
+                clips: curProject.clips,
+                tracks: curProject.tracks,
+                minTimeMs,
+                maxTimeMs,
+                minTrackIdx,
+                maxTrackIdx,
+              })
+            : [];
+        const nextIds = st.additive
+          ? Array.from(new Set([...(st.baseSelectedIds ?? []), ...hits]))
+          : hits;
+        onSetSelectedClipIds?.(nextIds);
+        return;
+      }
+
       const dx = e.clientX - st.startX;
       const deltaMs = (dx / zoomPxPerSec) * 1000;
+
+      if (
+        st.kind === 'move-batch' &&
+        st.clipId &&
+        st.batchIds &&
+        st.batchIds.length >= 2 &&
+        onMoveClipsBatch
+      ) {
+        if (Math.abs(dx) > 2 || Math.abs((st.startY ?? e.clientY) - e.clientY) > 2) {
+          st.moved = true;
+        }
+        const curProject = projectRef.current;
+        const snapEnabled = curProject.settings.snapEnabled && !e.shiftKey;
+        const ordered = [...curProject.tracks].sort((a, b) => a.order - b.order);
+        let trackDelta = 0;
+        if (st.origTrackIdx !== undefined) {
+          for (let i = 0; i < ordered.length; i++) {
+            const laneEl = trackLaneRefs.current[ordered[i].id];
+            if (!laneEl) continue;
+            const rect = laneEl.getBoundingClientRect();
+            if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+              trackDelta = i - st.origTrackIdx;
+              break;
+            }
+          }
+        }
+        onMoveClipsBatch(st.batchIds, st.clipId, deltaMs, trackDelta, snapEnabled);
+        setDragReadout({
+          clipId: st.clipId,
+          label: `${st.batchIds.length} clips · ${deltaMs >= 0 ? '+' : ''}${(deltaMs / 1000).toFixed(2)}s`,
+        });
+        return;
+      }
 
       if (
         st.kind === 'move' &&
@@ -958,6 +1095,18 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       const st = dragStateRef.current;
       if (st?.kind === 'move' && st.clipId && st.origStartMs !== undefined && st.origTrackId) {
         onCommitClipMove(st.clipId, st.origStartMs, st.origTrackId);
+      } else if (st?.kind === 'move-batch') {
+        if (st.moved) {
+          onCommitClipsBatchMove?.();
+        } else if (st.clipId && st.additive) {
+          onSelectClip(st.clipId, true);
+        } else if (st.clipId && !st.moved && !st.additive && !st.baseSelectedIds) {
+          onSelectClip(st.clipId, false);
+        }
+      } else if (st?.kind === 'clip-marquee') {
+        if (!st.moved && !st.additive) {
+          onSetSelectedClipIds?.([]);
+        }
       } else if (st?.kind === 'keyframe' && st.clipId) {
         if (st.moved) {
           onCommitKeyframeDrag?.(st.clipId);
@@ -985,6 +1134,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       setSnapGuide(null);
       setActiveKfDrag(null);
       setKfMarquee(null);
+      setClipMarquee(null);
       setDropTargetTrackId(null);
     };
 
@@ -997,8 +1147,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   }, [
     zoomPxPerSec,
     onSeek,
+    onSelectClip,
+    onSetSelectedClipIds,
     onMoveClip,
     onCommitClipMove,
+    onMoveClipsBatch,
+    onCommitClipsBatchMove,
     onTrimClip,
     onSlipOrSlideClip,
     onPreviewRetimeKeyframe,
@@ -1106,18 +1260,18 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             type="button"
             disabled={selectedClipIds.length === 0}
             onClick={onCopySelectedClip}
-            title="Copy selected clip (Ctrl+C)"
+            title={selectedClipIds.length >= 2 ? `Copy ${selectedClipIds.length} clips (Ctrl+C)` : 'Copy selected clip (Ctrl+C)'}
             className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 disabled:opacity-40 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
           >
             <Copy className="w-3 h-3" />
-            <span>Copy</span>
+            <span>{selectedClipIds.length >= 2 ? `Copy (${selectedClipIds.length})` : 'Copy'}</span>
           </button>
 
           <button
             type="button"
             disabled={!hasCopiedClip}
             onClick={onPasteClipAtPlayhead}
-            title="Paste clip at playhead (Ctrl+V)"
+            title="Paste clip(s) at playhead (Ctrl+V)"
             className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 disabled:opacity-40 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
           >
             <ClipboardPaste className="w-3 h-3" />
@@ -1128,7 +1282,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             type="button"
             disabled={selectedClipIds.length === 0}
             onClick={() => onDeleteSelected(editTool === 'ripple')}
-            title="Delete selected clip"
+            title="Delete selected clip(s)"
             className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-red-500 disabled:opacity-40 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
           >
             <Trash2 className="w-3 h-3" />
@@ -1158,7 +1312,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           <button
             type="button"
             disabled={selectedClipIds.length === 0}
-            onClick={onToggleReverse}
+            onClick={() =>
+              selectedClipIds.length >= 2 && onToggleReverseBatch
+                ? onToggleReverseBatch(selectedClipIds)
+                : onToggleReverse()
+            }
             title="Reverse clip playback"
             className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 disabled:opacity-40 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
           >
@@ -1166,22 +1324,99 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             <span>Reverse</span>
           </button>
 
-          {workspaceMode === 'advanced' && (
-            <>
-              <button
-                type="button"
-                disabled={selectedClipIds.length < 2 && !selectedCompound}
-                onClick={selectedCompound ? onUnnestSelected : onCompoundSelected}
-                className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 disabled:opacity-40 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
-              >
-                <Layers className="w-3 h-3" />
-                <span>{selectedCompound ? 'Unnest' : 'Compound'}</span>
-              </button>
-            </>
+          {(workspaceMode === 'advanced' || selectedClipIds.length >= 2 || selectedCompound) && (
+            <button
+              type="button"
+              disabled={selectedClipIds.length < 2 && !selectedCompound}
+              onClick={selectedCompound ? onUnnestSelected : onCompoundSelected}
+              className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 disabled:opacity-40 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
+            >
+              <Layers className="w-3 h-3" />
+              <span>{selectedCompound ? 'Unnest' : 'Compound'}</span>
+            </button>
+          )}
+
+          {onSelectAllClips && (
+            <button
+              type="button"
+              data-testid="timeline-select-all-btn"
+              onClick={onSelectAllClips}
+              title="Select all unlocked clips (Ctrl+A)"
+              className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 hover:border-amber-500 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
+            >
+              <CheckSquare className="w-3 h-3" />
+              <span>All</span>
+            </button>
           )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {selectedClipIds.length >= 2 && (
+            <div
+              data-testid="timeline-batch-bar"
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/60 bg-amber-500/10 text-[10px] font-medium text-amber-400"
+            >
+              <span className="font-mono-tabular font-semibold px-1">
+                {selectedClipIds.length} sel
+              </span>
+              {onAlignSelectedClips && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="batch-align-starts-btn"
+                    title="Align selected clip starts to earliest clip"
+                    onClick={() => onAlignSelectedClips('starts')}
+                    className="px-1.5 py-0.5 rounded hover:bg-amber-500/20 text-zinc-200 flex items-center gap-0.5 whitespace-nowrap"
+                  >
+                    <AlignLeft className="w-2.5 h-2.5" />
+                    <span>Align L</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="batch-align-ends-btn"
+                    title="Align selected clip ends to latest clip"
+                    onClick={() => onAlignSelectedClips('ends')}
+                    className="px-1.5 py-0.5 rounded hover:bg-amber-500/20 text-zinc-200 flex items-center gap-0.5 whitespace-nowrap"
+                  >
+                    <AlignRight className="w-2.5 h-2.5" />
+                    <span>Align R</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="batch-pack-btn"
+                    title="Pack selected clips consecutively (remove gaps)"
+                    onClick={() => onAlignSelectedClips('pack')}
+                    className="px-1.5 py-0.5 rounded hover:bg-amber-500/20 text-zinc-200 whitespace-nowrap"
+                  >
+                    Pack
+                  </button>
+                </>
+              )}
+              {hasCopiedAttributes && onPasteClipAttributes && (
+                <button
+                  type="button"
+                  data-testid="batch-paste-attrs-btn"
+                  title="Paste copied attributes selectively across selected clips"
+                  onClick={() => setPasteAttrDialogTargets(selectedClipIds)}
+                  className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 flex items-center gap-0.5 whitespace-nowrap"
+                >
+                  <Sliders className="w-2.5 h-2.5" />
+                  <span>Paste Attrs</span>
+                </button>
+              )}
+              {onSetSelectedClipIds && (
+                <button
+                  type="button"
+                  aria-label="Clear multi-clip selection"
+                  title="Clear selection (Esc)"
+                  onClick={() => onSetSelectedClipIds([])}
+                  className="p-0.5 rounded hover:bg-zinc-700/50 text-zinc-400 hover:text-zinc-100"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
           {selectedKfs && selectedKfs.ids.length > 0 && (
             <div
               data-testid="timeline-kf-selection-bar"
@@ -1617,7 +1852,39 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               })}
             </div>
 
-            {/* Track Lanes */}
+            {/* Track Lanes (supports marquee box-select across empty lane space) */}
+            <div
+              ref={lanesContainerRef}
+              data-testid="timeline-lanes-container"
+              onMouseDown={(e) => {
+                if (e.button !== 0 || editTool === 'razor') return;
+                if (e.target !== e.currentTarget && !(e.target as HTMLElement).dataset.testid?.startsWith('track-lane-')) {
+                  return;
+                }
+                setSelectedKfs(null);
+                dragStateRef.current = {
+                  kind: 'clip-marquee',
+                  startX: e.clientX,
+                  startY: e.clientY,
+                  additive: e.shiftKey,
+                  baseSelectedIds: e.shiftKey ? selectedClipIdsRef.current : [],
+                  moved: false,
+                };
+              }}
+              className="relative"
+            >
+              {clipMarquee && (
+                <div
+                  data-testid="timeline-clip-marquee"
+                  style={{
+                    left: `${Math.min(clipMarquee.x1, clipMarquee.x2)}px`,
+                    top: `${Math.min(clipMarquee.y1, clipMarquee.y2)}px`,
+                    width: `${Math.abs(clipMarquee.x2 - clipMarquee.x1)}px`,
+                    height: `${Math.abs(clipMarquee.y2 - clipMarquee.y1)}px`,
+                  }}
+                  className="pointer-events-none absolute border border-dashed border-amber-400 bg-amber-400/15 rounded-[2px] z-30"
+                />
+              )}
             {orderedTracks.map((track) => {
               const trackClips = project.clips.filter((c) => c.trackId === track.id);
               const adjacentPairs =
@@ -1922,13 +2189,54 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                           if (selectedKfs && selectedKfs.clipId !== clip.id) {
                             setSelectedKfs(null);
                           }
-                          onSelectClip(clip.id, e.shiftKey);
+
+                          const curSelected = selectedClipIdsRef.current;
+                          const alreadySelected = curSelected.includes(clip.id);
+
                           if (editTool === 'slip' || editTool === 'slide') {
+                            onSelectClip(clip.id, e.shiftKey);
                             dragStateRef.current = {
                               kind: 'slip-slide',
                               clipId: clip.id,
                               startX: e.clientX,
                               lastAppliedDeltaMs: 0,
+                            };
+                            return;
+                          }
+
+                          // Preserve multi-selection when dragging one of the selected clips
+                          if (!e.shiftKey && alreadySelected && curSelected.length >= 2 && onMoveClipsBatch) {
+                            const origTrackIdx = orderedTracks.findIndex((t) => t.id === clip.trackId);
+                            dragStateRef.current = {
+                              kind: 'move-batch',
+                              clipId: clip.id,
+                              batchIds: curSelected,
+                              origTrackIdx,
+                              startX: e.clientX,
+                              startY: e.clientY,
+                              moved: false,
+                            };
+                            return;
+                          }
+
+                          onSelectClip(clip.id, e.shiftKey);
+                          const nextIds = e.shiftKey
+                            ? alreadySelected
+                              ? curSelected
+                              : [...curSelected, clip.id]
+                            : [clip.id];
+
+                          if (nextIds.length >= 2 && onMoveClipsBatch) {
+                            const origTrackIdx = orderedTracks.findIndex((t) => t.id === clip.trackId);
+                            dragStateRef.current = {
+                              kind: 'move-batch',
+                              clipId: clip.id,
+                              batchIds: nextIds,
+                              origTrackIdx,
+                              startX: e.clientX,
+                              startY: e.clientY,
+                              additive: e.shiftKey && alreadySelected,
+                              moved: false,
                             };
                           } else {
                             dragStateRef.current = {
@@ -1959,8 +2267,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                               Math.min(clip.startMs + clip.durationMs - 100, pxToMs(relX))
                             );
                           }
-                          const menuW = 220;
-                          const menuH = 340;
+                          const menuW = 236;
+                          const menuH = 420;
                           const x = Math.max(
                             8,
                             Math.min(window.innerWidth - menuW - 8, e.clientX)
@@ -2646,6 +2954,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 </div>
               );
             })}
+            </div>
 
             {/* Chapter Vertical Hairlines */}
             {project.markers
@@ -2739,14 +3048,18 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         </div>
       </div>
 
-      {/* Compact Right-Click Clip Context Menu */}
+      {/* Compact Right-Click Clip Context Menu (Single or Multi-Clip Batch Mode) */}
       {clipContextMenu && (() => {
         const ctxClip = project.clips.find((c) => c.id === clipContextMenu.clipId);
         if (!ctxClip) return null;
         const ctxTrack = project.tracks.find((t) => t.id === ctxClip.trackId);
         const ctxAsset = project.mediaBin.find((m) => m.id === ctxClip.mediaId);
         const isLocked = Boolean(ctxTrack?.locked);
-        const isCompound = ctxAsset?.kind === 'compound';
+        const isBatch =
+          selectedClipIds.includes(ctxClip.id) && selectedClipIds.length >= 2;
+        const targetIds = isBatch ? selectedClipIds : [ctxClip.id];
+        const targetClips = project.clips.filter((c) => targetIds.includes(c.id));
+        const isCompound = !isBatch && ctxAsset?.kind === 'compound';
         const canSplitAtPlayhead =
           playheadMs > ctxClip.startMs + 100 &&
           playheadMs < ctxClip.startMs + ctxClip.durationMs - 100;
@@ -2754,7 +3067,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           ctxClip.durationMs > 220 &&
           clipContextMenu.clickTimeMs > ctxClip.startMs + 100 &&
           clipContextMenu.clickTimeMs < ctxClip.startMs + ctxClip.durationMs - 100;
-        const hasAudioFades = ctxClip.audio.fadeInMs > 0 || ctxClip.audio.fadeOutMs > 0;
+        const hasAudioFades = targetClips.some(
+          (c) => c.audio.fadeInMs > 0 || c.audio.fadeOutMs > 0
+        );
+        const totalSpanMs =
+          targetClips.length > 0
+            ? Math.max(...targetClips.map((c) => c.startMs + c.durationMs)) -
+              Math.min(...targetClips.map((c) => c.startMs))
+            : ctxClip.durationMs;
 
         return (
           <div
@@ -2763,50 +3083,56 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             data-testid="clip-context-menu"
             style={{ left: `${clipContextMenu.x}px`, top: `${clipContextMenu.y}px` }}
             onContextMenu={(e) => e.preventDefault()}
-            className="fixed z-50 w-52 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl py-1 text-[11px] text-zinc-800 dark:text-zinc-200 select-none hc-surface hc-border"
+            className="fixed z-50 w-56 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl py-1 text-[11px] text-zinc-800 dark:text-zinc-200 select-none hc-surface hc-border"
           >
             <div className="px-2.5 py-1 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
-              <span className="font-semibold truncate">{ctxClip.label}</span>
+              <span className="font-semibold truncate">
+                {isBatch ? `${targetIds.length} Clips Selected` : ctxClip.label}
+              </span>
               <span className="text-[9px] font-mono-tabular text-zinc-400 shrink-0">
-                {(ctxClip.durationMs / 1000).toFixed(1)}s
+                {(totalSpanMs / 1000).toFixed(1)}s
               </span>
             </div>
 
-            <button
-              type="button"
-              role="menuitem"
-              disabled={isLocked || !canSplitAtCursor}
-              onClick={() => {
-                onSplitClipDirect(ctxClip.id, clipContextMenu.clickTimeMs);
-                setClipContextMenu(null);
-              }}
-              className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center justify-between"
-            >
-              <span className="flex items-center gap-1.5">
-                <Scissors className="w-3 h-3 text-zinc-400" />
-                <span>Split Here</span>
-              </span>
-              <span className="text-[9px] font-mono-tabular text-zinc-400">
-                {((clipContextMenu.clickTimeMs - ctxClip.startMs) / 1000).toFixed(1)}s
-              </span>
-            </button>
+            {!isBatch && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isLocked || !canSplitAtCursor}
+                  onClick={() => {
+                    onSplitClipDirect(ctxClip.id, clipContextMenu.clickTimeMs);
+                    setClipContextMenu(null);
+                  }}
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center justify-between"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Scissors className="w-3 h-3 text-zinc-400" />
+                    <span>Split Here</span>
+                  </span>
+                  <span className="text-[9px] font-mono-tabular text-zinc-400">
+                    {((clipContextMenu.clickTimeMs - ctxClip.startMs) / 1000).toFixed(1)}s
+                  </span>
+                </button>
 
-            <button
-              type="button"
-              role="menuitem"
-              disabled={isLocked || !canSplitAtPlayhead}
-              onClick={() => {
-                onSplitAtPlayhead();
-                setClipContextMenu(null);
-              }}
-              className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center justify-between"
-            >
-              <span className="flex items-center gap-1.5">
-                <Scissors className="w-3 h-3 text-zinc-400" />
-                <span>Split at Playhead</span>
-              </span>
-              <span className="text-[9px] font-mono-tabular text-zinc-400">S</span>
-            </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isLocked || !canSplitAtPlayhead}
+                  onClick={() => {
+                    onSplitAtPlayhead();
+                    setClipContextMenu(null);
+                  }}
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center justify-between"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Scissors className="w-3 h-3 text-zinc-400" />
+                    <span>Split at Playhead</span>
+                  </span>
+                  <span className="text-[9px] font-mono-tabular text-zinc-400">S</span>
+                </button>
+              </>
+            )}
 
             <button
               type="button"
@@ -2819,25 +3145,70 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             >
               <span className="flex items-center gap-1.5">
                 <Copy className="w-3 h-3 text-zinc-400" />
-                <span>Copy Clip</span>
+                <span>{isBatch ? `Copy ${targetIds.length} Clips` : 'Copy Clip'}</span>
               </span>
               <span className="text-[9px] font-mono-tabular text-zinc-400">Ctrl+C</span>
             </button>
 
-            {onDuplicateClip && (
+            {(onDuplicateClip || onDuplicateSelectedClips) && (
               <button
                 type="button"
                 role="menuitem"
                 disabled={isLocked}
                 onClick={() => {
-                  onDuplicateClip(ctxClip.id);
+                  if (isBatch && onDuplicateSelectedClips) {
+                    onDuplicateSelectedClips(targetIds);
+                  } else {
+                    onDuplicateClip?.(ctxClip.id);
+                  }
                   setClipContextMenu(null);
                 }}
                 className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
               >
                 <ClipboardPaste className="w-3 h-3 text-zinc-400" />
-                <span>Duplicate Next</span>
+                <span>{isBatch ? `Duplicate ${targetIds.length} Next` : 'Duplicate Next'}</span>
               </button>
+            )}
+
+            {isBatch && onAlignSelectedClips && (
+              <>
+                <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
+                <div className="px-2.5 py-1 flex items-center justify-between gap-1">
+                  <span className="text-[10px] text-zinc-500">Align</span>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAlignSelectedClips('starts');
+                        setClipContextMenu(null);
+                      }}
+                      className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 hover:border-amber-500 text-[9px]"
+                    >
+                      Starts
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAlignSelectedClips('ends');
+                        setClipContextMenu(null);
+                      }}
+                      className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 hover:border-amber-500 text-[9px]"
+                    >
+                      Ends
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAlignSelectedClips('pack');
+                        setClipContextMenu(null);
+                      }}
+                      className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 hover:border-amber-500 text-[9px]"
+                    >
+                      Pack
+                    </button>
+                  </div>
+                </div>
+              </>
             )}
 
             <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
@@ -2847,11 +3218,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               <div className="px-2.5 py-1 flex items-center justify-between gap-1">
                 <span className="text-[10px] text-zinc-500 flex items-center gap-1">
                   <Gauge className="w-3 h-3 text-amber-500" />
-                  <span>Speed</span>
+                  <span>{isBatch ? 'Batch Speed' : 'Speed'}</span>
                 </span>
                 <div className="flex items-center gap-0.5">
                   {[0.5, 1, 2].map((rate) => {
                     const active =
+                      !isBatch &&
                       ctxClip.speed.curvePoints.length < 2 &&
                       Math.abs(ctxClip.speed.rate - rate) < 0.01;
                     return (
@@ -2860,7 +3232,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         type="button"
                         disabled={isLocked}
                         onClick={() => {
-                          onSetClipSpeedRate(ctxClip.id, rate);
+                          onSetClipSpeedRate(ctxClip.id, rate, isBatch ? targetIds : undefined);
                           setClipContextMenu(null);
                         }}
                         className={`px-1.5 py-0.5 rounded border text-[9px] font-mono-tabular ${
@@ -2877,7 +3249,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               </div>
             )}
 
-            {onEditClipSpeedRamp && (
+            {!isBatch && onEditClipSpeedRamp && (
               <button
                 type="button"
                 role="menuitem"
@@ -2903,33 +3275,39 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               role="menuitem"
               disabled={isLocked}
               onClick={() => {
-                onToggleReverse();
+                if (isBatch && onToggleReverseBatch) {
+                  onToggleReverseBatch(targetIds);
+                } else {
+                  onToggleReverse();
+                }
                 setClipContextMenu(null);
               }}
               className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center justify-between"
             >
               <span className="flex items-center gap-1.5">
                 <FlipHorizontal className="w-3 h-3 text-zinc-400" />
-                <span>Reverse Playback</span>
+                <span>{isBatch ? `Reverse (${targetIds.length})` : 'Reverse Playback'}</span>
               </span>
-              {ctxClip.reversed && <span className="text-amber-500 text-[10px]">✓</span>}
+              {!isBatch && ctxClip.reversed && <span className="text-amber-500 text-[10px]">✓</span>}
             </button>
 
-            <button
-              type="button"
-              role="menuitem"
-              disabled={isLocked}
-              onClick={() => {
-                onFreezeFrame();
-                setClipContextMenu(null);
-              }}
-              className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
-            >
-              <Snowflake className="w-3 h-3 text-zinc-400" />
-              <span>Freeze Frame (2s)</span>
-            </button>
+            {!isBatch && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={isLocked}
+                onClick={() => {
+                  onFreezeFrame();
+                  setClipContextMenu(null);
+                }}
+                className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
+              >
+                <Snowflake className="w-3 h-3 text-zinc-400" />
+                <span>Freeze Frame (2s)</span>
+              </button>
+            )}
 
-            {ctxClip.text && (onEditClipText || onToggleClipKaraoke) && (
+            {!isBatch && ctxClip.text && (onEditClipText || onToggleClipKaraoke) && (
               <>
                 <div className="my-1 border-t border-zinc-200 dark:border-zinc-800" />
                 {onEditClipText && (
@@ -2944,7 +3322,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5"
                   >
                     <Type className="w-3 h-3 text-amber-500" />
-                    <span>Edit Title & Karaoke...</span>
+                    <span>Edit Title &amp; Karaoke...</span>
                   </button>
                 )}
                 {onToggleClipKaraoke && (
@@ -2980,6 +3358,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 <button
                   type="button"
                   role="menuitem"
+                  data-testid="ctx-copy-attributes"
                   onClick={() => {
                     onCopyClipAttributes(ctxClip.id);
                     setClipContextMenu(null);
@@ -2992,15 +3371,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 <button
                   type="button"
                   role="menuitem"
+                  data-testid="ctx-paste-attributes"
                   disabled={!hasCopiedAttributes || isLocked}
                   onClick={() => {
-                    onPasteClipAttributes(ctxClip.id);
+                    setPasteAttrDialogTargets(targetIds);
                     setClipContextMenu(null);
                   }}
-                  className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center justify-between gap-1.5"
                 >
-                  <ClipboardPaste className="w-3 h-3 text-zinc-400" />
-                  <span>Paste Attributes</span>
+                  <span className="flex items-center gap-1.5">
+                    <ClipboardPaste className="w-3 h-3 text-amber-500" />
+                    <span>
+                      {isBatch ? `Paste Attributes (${targetIds.length})...` : 'Paste Attributes...'}
+                    </span>
+                  </span>
                 </button>
               </>
             )}
@@ -3011,13 +3395,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 role="menuitem"
                 disabled={isLocked}
                 onClick={() => {
-                  onResetClipFades(ctxClip.id);
+                  onResetClipFades(ctxClip.id, isBatch ? targetIds : undefined);
                   setClipContextMenu(null);
                 }}
                 className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
               >
                 <VolumeX className="w-3 h-3 text-zinc-400" />
-                <span>Reset Audio Fades</span>
+                <span>{isBatch ? `Reset Fades (${targetIds.length})` : 'Reset Audio Fades'}</span>
               </button>
             )}
 
@@ -3033,7 +3417,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5"
               >
                 <Layers className="w-3 h-3 text-zinc-400" />
-                <span>{isCompound ? 'Unnest Compound' : 'Compound Clips'}</span>
+                <span>
+                  {isCompound
+                    ? 'Unnest Compound'
+                    : `Compound Clips (${selectedClipIds.length})`}
+                </span>
               </button>
             )}
 
@@ -3051,7 +3439,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             >
               <span className="flex items-center gap-1.5">
                 <Trash2 className="w-3 h-3" />
-                <span>Delete</span>
+                <span>{isBatch ? `Delete (${targetIds.length})` : 'Delete'}</span>
               </span>
               <span className="text-[9px] font-mono-tabular opacity-75">Del</span>
             </button>
@@ -3068,13 +3456,29 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             >
               <span className="flex items-center gap-1.5">
                 <Trash2 className="w-3 h-3" />
-                <span>Ripple Delete</span>
+                <span>{isBatch ? `Ripple Delete (${targetIds.length})` : 'Ripple Delete'}</span>
               </span>
               <span className="text-[9px] font-mono-tabular opacity-75">Shift+Del</span>
             </button>
           </div>
         );
       })()}
+
+      <PasteAttributesDialog
+        isOpen={Boolean(pasteAttrDialogTargets && pasteAttrDialogTargets.length > 0)}
+        copied={copiedAttributes}
+        targetClips={
+          pasteAttrDialogTargets
+            ? project.clips.filter((c) => pasteAttrDialogTargets.includes(c.id))
+            : []
+        }
+        onApply={(selection) => {
+          if (!pasteAttrDialogTargets || pasteAttrDialogTargets.length === 0) return;
+          onPasteClipAttributes?.(pasteAttrDialogTargets[0], selection, pasteAttrDialogTargets);
+          setPasteAttrDialogTargets(null);
+        }}
+        onClose={() => setPasteAttrDialogTargets(null)}
+      />
 
       <MarkersManagerPopover
         isOpen={showMarkersManager}

@@ -273,6 +273,31 @@ export interface TimelineClip {
   stickerEmoji?: string;
 }
 
+export type ClipAttributeCategory =
+  | 'transform'
+  | 'color'
+  | 'effects'
+  | 'keying'
+  | 'audio'
+  | 'speed'
+  | 'text';
+
+export type ClipAttributeSelection = Partial<Record<ClipAttributeCategory, boolean>>;
+
+export type CopiedClipTextStyle = Omit<ClipTextSettings, 'content' | 'wordTimings' | 'isCaption'>;
+
+export interface CopiedClipAttributes {
+  sourceClipId: string;
+  sourceLabel: string;
+  transform: ClipTransform;
+  color: ClipColorGrade;
+  effects: ClipEffect[];
+  keying: ClipKeying;
+  audio: ClipAudioSettings;
+  speed: ClipSpeedConfig;
+  textStyle?: CopiedClipTextStyle;
+}
+
 export interface Marker {
   id: string;
   timeMs: number;

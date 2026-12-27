@@ -16,7 +16,6 @@ import {
   createInitialProject,
   SHORTCUT_PRESETS,
 } from './core/defaults';
-import { cloneClipMask } from './core/mask';
 import {
   DEFAULT_MARKER_COLOR_BY_KIND,
   findAdjacentMarker,
@@ -35,18 +34,24 @@ import {
   undoCommand,
 } from './core/commands';
 import {
+  alignClipsBatch,
+  applyClipAttributesBatch,
+  batchUpdateClips,
+  captureClipAttributes,
   createCompoundClip,
   createFreezeFrame,
-  deleteClip,
+  deleteClipsBatch,
   deleteGapsOnTrack,
   deleteTranscriptWords,
   duplicateClipAtTime,
+  duplicateClipsBatch,
   generateCaptionClipsFromTranscript,
   generateSrtFromProject,
   generateVttFromProject,
   getAspectDimensions,
   getProjectDurationMs,
   makeId,
+  moveClipsBatch,
   normalizeWorkArea,
   parseSrtToTextClips,
   setWorkAreaPoint,
@@ -66,7 +71,9 @@ import {
 } from './core/proxy';
 import type {
   AspectPreset,
+  ClipAttributeSelection,
   ClipEffect,
+  CopiedClipAttributes,
   CutbenchProject,
   EditTool,
   ExportConfig,
@@ -147,11 +154,8 @@ export default function App() {
   const [safeZone, setSafeZone] = React.useState<SafeZonePreset>('none');
   const [zoomPxPerSec, setZoomPxPerSec] = React.useState(70);
   const [selectedClipIds, setSelectedClipIds] = React.useState<string[]>(['clip_city_1']);
-  const [copiedClip, setCopiedClip] = React.useState<TimelineClip | null>(null);
-  const [copiedAttrs, setCopiedAttrs] = React.useState<Pick<
-    TimelineClip,
-    'transform' | 'color' | 'effects' | 'keying'
-  > | null>(null);
+  const [copiedClips, setCopiedClips] = React.useState<TimelineClip[]>([]);
+  const [copiedAttrs, setCopiedAttrs] = React.useState<CopiedClipAttributes | null>(null);
 
   const [shortcutPreset, setShortcutPreset] = React.useState<ShortcutPreset>('capcut');
   const [shortcuts, setShortcuts] = React.useState<ShortcutMap>(SHORTCUT_PRESETS.capcut);
@@ -201,6 +205,7 @@ export default function App() {
   } | null>(null);
 
   const dragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
+  const batchDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const maskDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const transformDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const kfDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
@@ -536,44 +541,154 @@ export default function App() {
   const handleDeleteSelected = React.useCallback(
     (ripple: boolean) => {
       if (selectedClipIds.length === 0) return;
+      const useRipple = ripple || project.settings.magneticTimeline;
       if (selectedClipIds.length === 1) {
-        const useRipple = ripple || project.settings.magneticTimeline;
+        const track = project.tracks.find(
+          (t) => t.id === project.clips.find((c) => c.id === selectedClipIds[0])?.trackId
+        );
+        if (track?.locked) return;
         setHistory((h) =>
           executeCommand(h, createDeleteClipCommand(selectedClipIds[0], useRipple))
         );
       } else {
-        commitProject((p) => {
-          let clips = p.clips;
-          for (const id of selectedClipIds) {
-            clips = deleteClip(clips, id, ripple || p.settings.magneticTimeline);
-          }
-          return { ...p, clips };
-        }, 'Delete Clips');
+        commitProject(
+          (p) => ({
+            ...p,
+            clips: deleteClipsBatch(
+              p.clips,
+              selectedClipIds,
+              useRipple,
+              p.tracks
+            ),
+          }),
+          `Delete ${selectedClipIds.length} Clips`
+        );
       }
       setSelectedClipIds([]);
     },
-    [selectedClipIds, project.settings.magneticTimeline, commitProject]
+    [selectedClipIds, project.settings.magneticTimeline, project.tracks, project.clips, commitProject]
   );
 
   const handleCopySelectedClip = React.useCallback(() => {
-    if (!selectedClip) return;
-    setCopiedClip(selectedClip);
-    showNotice(`Copied clip "${selectedClip.label}"`);
-  }, [selectedClip, showNotice]);
+    const selectedList = project.clips.filter((c) => selectedClipIds.includes(c.id));
+    if (selectedList.length === 0) return;
+    setCopiedClips(selectedList);
+    showNotice(
+      selectedList.length === 1
+        ? `Copied clip "${selectedList[0].label}"`
+        : `Copied ${selectedList.length} clips`
+    );
+  }, [project.clips, selectedClipIds, showNotice]);
 
   const handlePasteClipAtPlayhead = React.useCallback(() => {
-    if (!copiedClip) return;
-    const pasted = duplicateClipAtTime(copiedClip, playheadMs);
+    if (copiedClips.length === 0) return;
+    const minStart = Math.min(...copiedClips.map((c) => c.startMs));
+    const pasted = copiedClips.map((c) =>
+      duplicateClipAtTime(c, playheadMs + (c.startMs - minStart), c.trackId)
+    );
     commitProject(
       (p) => ({
         ...p,
-        clips: [...p.clips, pasted],
+        clips: [...p.clips, ...pasted],
       }),
-      'Paste Clip'
+      pasted.length === 1 ? 'Paste Clip' : `Paste ${pasted.length} Clips`
     );
-    setSelectedClipIds([pasted.id]);
-    showNotice(`Pasted "${pasted.label}"`);
-  }, [copiedClip, playheadMs, commitProject, showNotice]);
+    setSelectedClipIds(pasted.map((c) => c.id));
+    showNotice(
+      pasted.length === 1
+        ? `Pasted "${pasted[0].label}"`
+        : `Pasted ${pasted.length} clips at playhead`
+    );
+  }, [copiedClips, playheadMs, commitProject, showNotice]);
+
+  const handleSelectAllClips = React.useCallback(() => {
+    const lockedIds = new Set(project.tracks.filter((t) => t.locked).map((t) => t.id));
+    const allIds = project.clips
+      .filter((c) => !lockedIds.has(c.trackId))
+      .map((c) => c.id);
+    setSelectedClipIds(allIds);
+    showNotice(
+      allIds.length > 0
+        ? `Selected ${allIds.length} unlocked clip(s)`
+        : 'No unlocked clips to select'
+    );
+  }, [project.tracks, project.clips, showNotice]);
+
+  const handleAlignSelectedClips = React.useCallback(
+    (mode: 'starts' | 'ends' | 'playhead' | 'pack') => {
+      if (selectedClipIds.length === 0) return;
+      const labels = {
+        starts: 'Align Clip Starts',
+        ends: 'Align Clip Ends',
+        playhead: 'Align Selection to Playhead',
+        pack: 'Pack Selected Clips',
+      };
+      commitProject(
+        (p) => ({
+          ...p,
+          clips: alignClipsBatch(p.clips, selectedClipIds, mode, playheadMs, p.tracks),
+        }),
+        labels[mode]
+      );
+      showNotice(`${labels[mode]} (${selectedClipIds.length} clips)`);
+    },
+    [selectedClipIds, playheadMs, commitProject, showNotice]
+  );
+
+  const handlePasteClipAttributes = React.useCallback(
+    (
+      clipId: string,
+      selection: ClipAttributeSelection = {
+        transform: true,
+        color: true,
+        effects: true,
+        keying: true,
+      },
+      targetIds?: string[]
+    ) => {
+      if (!copiedAttrs) return;
+      const ids = targetIds && targetIds.length > 0 ? targetIds : [clipId];
+      commitProject(
+        (p) => ({
+          ...p,
+          clips: applyClipAttributesBatch(p.clips, ids, copiedAttrs, selection, p.tracks),
+        }),
+        ids.length > 1 ? `Paste Attributes (${ids.length} Clips)` : 'Paste Attributes'
+      );
+      const activeCats = (Object.keys(selection) as Array<keyof ClipAttributeSelection>).filter(
+        (k) => selection[k]
+      );
+      showNotice(
+        `Applied ${activeCats.length} attribute group(s) to ${
+          ids.length === 1 ? 'clip' : `${ids.length} clips`
+        }`
+      );
+    },
+    [copiedAttrs, commitProject, showNotice]
+  );
+
+  const handleBatchSetSpeedRate = React.useCallback(
+    (targetIds: string[], rate: number) => {
+      commitProject(
+        (p) => ({
+          ...p,
+          clips: batchUpdateClips(
+            p.clips,
+            targetIds,
+            (c) => ({ ...c, speed: { ...c.speed, rate, curvePoints: [] } }),
+            p.tracks
+          ),
+        }),
+        targetIds.length > 1 ? `Set Speed ${rate}x (${targetIds.length} Clips)` : `Set Speed ${rate}x`
+      );
+      showNotice(
+        `Set speed to ${rate}x on ${
+          targetIds.length === 1 ? 'clip' : `${targetIds.length} clips`
+        }`
+      );
+    },
+    [commitProject, showNotice]
+  );
 
   // Global keyboard shortcuts
   React.useEffect(() => {
@@ -791,6 +906,11 @@ export default function App() {
           'Clear Work Area'
         );
         showNotice('Cleared Work Area');
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        handleSelectAllClips();
+      } else if (e.key === 'Escape' && selectedClipIds.length >= 2) {
+        setSelectedClipIds([]);
       }
     };
 
@@ -808,6 +928,8 @@ export default function App() {
     handleCopySelectedClip,
     handlePasteClipAtPlayhead,
     handleDeleteSelected,
+    handleSelectAllClips,
+    selectedClipIds.length,
     handleSeek,
     commitProject,
     showNotice,
@@ -1806,9 +1928,11 @@ export default function App() {
         <InspectorPanel
           project={project}
           selectedClip={selectedClip}
+          selectedClipIds={selectedClipIds}
           playheadMs={playheadMs}
           workspaceMode={workspaceMode}
           hasCopiedAttributes={copiedAttrs !== null}
+          copiedAttributes={copiedAttrs}
           isMaskEditing={isMaskEditing}
           onToggleMaskEditing={setIsMaskEditing}
           onJumpToTime={handleSeek}
@@ -1834,37 +1958,15 @@ export default function App() {
           }
           onUpdateProjectSettings={commitProject}
           onCopyAttributes={(clip) => {
-            setCopiedAttrs({
-              transform: {
-                ...clip.transform,
-                mask: cloneClipMask(clip.transform.mask),
-              },
-              color: { ...clip.color },
-              effects: clip.effects.map((e) => ({ ...e })),
-              keying: { ...clip.keying },
-            });
+            setCopiedAttrs(captureClipAttributes(clip));
             showNotice(`Copied attributes from "${clip.label}"`);
           }}
-          onPasteAttributes={(clipId) => {
-            if (!copiedAttrs) return;
-            commitProject((p) => ({
-              ...p,
-              clips: p.clips.map((c) =>
-                c.id === clipId
-                  ? {
-                      ...c,
-                      transform: {
-                        ...copiedAttrs.transform,
-                        mask: cloneClipMask(copiedAttrs.transform.mask),
-                      },
-                      color: { ...copiedAttrs.color },
-                      effects: copiedAttrs.effects.map((e) => ({ ...e, id: makeId('fx') })),
-                      keying: { ...copiedAttrs.keying },
-                    }
-                  : c
-              ),
-            }));
-            showNotice('Pasted color, transform & effects');
+          onPasteAttributes={handlePasteClipAttributes}
+          onBatchSetSpeedRate={handleBatchSetSpeedRate}
+          onAlignSelectedClips={handleAlignSelectedClips}
+          onCompoundSelected={() => {
+            if (selectedClipIds.length < 2) return;
+            commitProject((p) => createCompoundClip(p, selectedClipIds, 'Nested Sequence'));
           }}
         />
       </div>
@@ -1942,7 +2044,7 @@ export default function App() {
         editTool={editTool}
         zoomPxPerSec={zoomPxPerSec}
         workspaceMode={workspaceMode}
-        hasCopiedClip={copiedClip !== null}
+        hasCopiedClip={copiedClips.length > 0}
         showAudioMixer={showAudioMixer}
         onToggleAudioMixer={() => setShowAudioMixer((v) => !v)}
         onSelectTool={setEditTool}
@@ -1957,6 +2059,8 @@ export default function App() {
               : [id]
           )
         }
+        onSetSelectedClipIds={setSelectedClipIds}
+        onSelectAllClips={handleSelectAllClips}
         onSplitAtPlayhead={handleSplitAtPlayhead}
         onCopySelectedClip={handleCopySelectedClip}
         onPasteClipAtPlayhead={handlePasteClipAtPlayhead}
@@ -2189,6 +2293,53 @@ export default function App() {
             };
           });
         }}
+        onMoveClipsBatch={(selectedIds, primaryClipId, deltaMs, trackDeltaIndex, snapEnabled) => {
+          if (!batchDragOrigClipsRef.current) {
+            batchDragOrigClipsRef.current = project.clips;
+          }
+          const origClips = batchDragOrigClipsRef.current;
+          setHistory((h) => {
+            const moved = moveClipsBatch({
+              clips: origClips,
+              selectedIds,
+              primaryClipId,
+              requestedDeltaMs: deltaMs,
+              trackDeltaIndex,
+              tracks: h.present.tracks,
+              snapEnabled,
+              markers: h.present.markers,
+              playheadMs,
+              thresholdMs: Math.max(45, Math.min(180, (10 / zoomPxPerSec) * 1000)),
+            });
+            return {
+              ...h,
+              present: {
+                ...h.present,
+                clips: moved.clips,
+              },
+            };
+          });
+        }}
+        onCommitClipsBatchMove={() => {
+          const origClips = batchDragOrigClipsRef.current;
+          batchDragOrigClipsRef.current = null;
+          if (!origClips) return;
+          setHistory((h) => {
+            const changed = h.present.clips.some((c, i) => {
+              const orig = origClips[i];
+              return !orig || orig.startMs !== c.startMs || orig.trackId !== c.trackId;
+            });
+            if (!changed) return h;
+            const prevProj = { ...h.present, clips: origClips };
+            const cmd = createPatchCommand('Move Selected Clips', prevProj, h.present);
+            return {
+              past: [...h.past, cmd],
+              present: h.present,
+              future: [],
+            };
+          });
+        }}
+        onAlignSelectedClips={handleAlignSelectedClips}
         onTrimClip={(clipId, edge, deltaMs) => {
           const mode =
             editTool === 'ripple' || editTool === 'roll' ? editTool : 'select';
@@ -2455,6 +2606,7 @@ export default function App() {
           showNotice('Cleared Work Area');
         }}
         hasCopiedAttributes={copiedAttrs !== null}
+        copiedAttributes={copiedAttrs}
         onDuplicateClip={(clipId) => {
           const src = project.clips.find((c) => c.id === clipId);
           if (!src) return;
@@ -2466,19 +2618,36 @@ export default function App() {
           setSelectedClipIds([dup.id]);
           showNotice(`Duplicated "${src.label}"`);
         }}
-        onSetClipSpeedRate={(clipId, rate) => {
+        onDuplicateSelectedClips={(targetIds) => {
+          const targets = project.clips.filter((c) => targetIds.includes(c.id));
+          if (targets.length === 0) return;
+          const maxEnd = Math.max(...targets.map((c) => c.startMs + c.durationMs));
+          const { nextClips, clonedIds } = duplicateClipsBatch(project.clips, targetIds, maxEnd);
+          commitProject(
+            (p) => ({ ...p, clips: nextClips }),
+            `Duplicate ${targets.length} Clips`
+          );
+          setSelectedClipIds(clonedIds);
+          showNotice(`Duplicated ${targets.length} clips`);
+        }}
+        onSetClipSpeedRate={(clipId, rate, targetIds) => {
+          const ids = targetIds && targetIds.length > 0 ? targetIds : [clipId];
+          handleBatchSetSpeedRate(ids, rate);
+        }}
+        onToggleReverseBatch={(targetIds) => {
           commitProject(
             (p) => ({
               ...p,
-              clips: p.clips.map((c) =>
-                c.id === clipId
-                  ? { ...c, speed: { ...c.speed, rate, curvePoints: [] } }
-                  : c
+              clips: batchUpdateClips(
+                p.clips,
+                targetIds,
+                (c) => ({ ...c, reversed: !c.reversed }),
+                p.tracks
               ),
             }),
-            `Set Speed ${rate}x`
+            `Reverse ${targetIds.length} Clips`
           );
-          showNotice(`Set clip speed to ${rate}x`);
+          showNotice(`Toggled reverse on ${targetIds.length} clips`);
         }}
         onEditClipSpeedRamp={(clipId) => {
           setSelectedClipIds([clipId]);
@@ -2535,54 +2704,29 @@ export default function App() {
         onCopyClipAttributes={(clipId) => {
           const src = project.clips.find((c) => c.id === clipId);
           if (!src) return;
-          setCopiedAttrs({
-            transform: {
-              ...src.transform,
-              mask: cloneClipMask(src.transform.mask),
-            },
-            color: { ...src.color },
-            effects: src.effects.map((e) => ({ ...e })),
-            keying: { ...src.keying },
-          });
+          setCopiedAttrs(captureClipAttributes(src));
           showNotice(`Copied attributes from "${src.label}"`);
         }}
-        onPasteClipAttributes={(clipId) => {
-          if (!copiedAttrs) return;
+        onPasteClipAttributes={handlePasteClipAttributes}
+        onResetClipFades={(clipId, targetIds) => {
+          const ids = targetIds && targetIds.length > 0 ? targetIds : [clipId];
           commitProject(
             (p) => ({
               ...p,
-              clips: p.clips.map((c) =>
-                c.id === clipId
-                  ? {
-                      ...c,
-                      transform: {
-                        ...copiedAttrs.transform,
-                        mask: cloneClipMask(copiedAttrs.transform.mask),
-                      },
-                      color: { ...copiedAttrs.color },
-                      effects: copiedAttrs.effects.map((e) => ({ ...e, id: makeId('fx') })),
-                      keying: { ...copiedAttrs.keying },
-                    }
-                  : c
+              clips: batchUpdateClips(
+                p.clips,
+                ids,
+                (c) => ({ ...c, audio: { ...c.audio, fadeInMs: 0, fadeOutMs: 0 } }),
+                p.tracks
               ),
             }),
-            'Paste Attributes'
+            ids.length > 1 ? `Reset Audio Fades (${ids.length} Clips)` : 'Reset Audio Fades'
           );
-          showNotice('Pasted color, transform & effects');
-        }}
-        onResetClipFades={(clipId) => {
-          commitProject(
-            (p) => ({
-              ...p,
-              clips: p.clips.map((c) =>
-                c.id === clipId
-                  ? { ...c, audio: { ...c.audio, fadeInMs: 0, fadeOutMs: 0 } }
-                  : c
-              ),
-            }),
-            'Reset Audio Fades'
+          showNotice(
+            ids.length > 1
+              ? `Cleared audio fades on ${ids.length} clips`
+              : 'Cleared clip fade-in and fade-out'
           );
-          showNotice('Cleared clip fade-in and fade-out');
         }}
       />
 

@@ -3,6 +3,9 @@ import { cloneClipMask, createDefaultMask } from './mask';
 import { sanitizeMarkers } from './markers';
 import type {
   AspectPreset,
+  ClipAttributeSelection,
+  CopiedClipAttributes,
+  CopiedClipTextStyle,
   CubeLutTable,
   CutbenchProject,
   Keyframe,
@@ -1358,6 +1361,7 @@ export function snapClipEdgeOrMoveMs(params: {
   candidateStartMs: number;
   clipDurationMs: number;
   ignoreClipId: string;
+  ignoreClipIds?: Set<string>;
   clips: TimelineClip[];
   markers: Marker[];
   playheadMs: number;
@@ -1372,6 +1376,7 @@ export function snapClipEdgeOrMoveMs(params: {
     candidateStartMs,
     clipDurationMs,
     ignoreClipId,
+    ignoreClipIds,
     clips,
     markers,
     playheadMs,
@@ -1392,7 +1397,7 @@ export function snapClipEdgeOrMoveMs(params: {
   }
 
   for (const c of clips) {
-    if (c.id === ignoreClipId) continue;
+    if (c.id === ignoreClipId || ignoreClipIds?.has(c.id)) continue;
     targets.push({
       timeMs: c.startMs,
       source: 'clip-edge',
@@ -1600,6 +1605,423 @@ export function resolveExportRangeMs(
     isSubRange: false,
     label: 'Full Timeline',
   };
+}
+
+/**
+ * Selects all clips whose timeline interval and ordered track index intersect a marquee rectangle.
+ * Skips locked tracks by default so locked layers stay protected during box selection.
+ */
+export function selectClipsInTimeTrackRect(params: {
+  clips: TimelineClip[];
+  tracks: Track[];
+  minTimeMs: number;
+  maxTimeMs: number;
+  minTrackIdx: number;
+  maxTrackIdx: number;
+  includeLocked?: boolean;
+}): string[] {
+  const {
+    clips,
+    tracks,
+    minTimeMs,
+    maxTimeMs,
+    minTrackIdx,
+    maxTrackIdx,
+    includeLocked = false,
+  } = params;
+
+  const tMin = Math.min(minTimeMs, maxTimeMs);
+  const tMax = Math.max(minTimeMs, maxTimeMs);
+  const rMin = Math.min(minTrackIdx, maxTrackIdx);
+  const rMax = Math.max(minTrackIdx, maxTrackIdx);
+
+  const ordered = [...tracks].sort((a, b) => a.order - b.order);
+  const trackMeta = new Map<string, { idx: number; locked: boolean }>();
+  ordered.forEach((t, idx) => {
+    trackMeta.set(t.id, { idx, locked: t.locked });
+  });
+
+  const hits: string[] = [];
+  for (const clip of clips) {
+    const meta = trackMeta.get(clip.trackId);
+    if (!meta) continue;
+    if (!includeLocked && meta.locked) continue;
+    if (meta.idx < rMin || meta.idx > rMax) continue;
+    const cStart = clip.startMs;
+    const cEnd = clip.startMs + clip.durationMs;
+    if (cEnd > tMin && cStart < tMax) {
+      hits.push(clip.id);
+    }
+  }
+  return hits;
+}
+
+/**
+ * Deep-captures reusable styling, grading, effects, audio, speed, and kinetic text style
+ * attributes from a source clip for selective batch pasting.
+ */
+export function captureClipAttributes(clip: TimelineClip): CopiedClipAttributes {
+  let textStyle: CopiedClipTextStyle | undefined;
+  if (clip.text) {
+    const { content: _c, wordTimings: _w, isCaption: _ic, ...rest } = clip.text;
+    textStyle = { ...rest };
+  }
+
+  return {
+    sourceClipId: clip.id,
+    sourceLabel: clip.label,
+    transform: {
+      ...clip.transform,
+      mask: cloneClipMask(clip.transform.mask),
+    },
+    color: {
+      ...clip.color,
+      lift: clip.color.lift ? { ...clip.color.lift } : undefined,
+      gamma: clip.color.gamma ? { ...clip.color.gamma } : undefined,
+      gain: clip.color.gain ? { ...clip.color.gain } : undefined,
+      customLutTint: clip.color.customLutTint
+        ? ([...clip.color.customLutTint] as [number, number, number])
+        : clip.color.customLutTint,
+      customLutTable: clip.color.customLutTable
+        ? {
+            ...clip.color.customLutTable,
+            domainMin: [...clip.color.customLutTable.domainMin] as [number, number, number],
+            domainMax: [...clip.color.customLutTable.domainMax] as [number, number, number],
+            data: [...clip.color.customLutTable.data],
+          }
+        : clip.color.customLutTable,
+    },
+    effects: clip.effects.map((e) => ({ ...e })),
+    keying: { ...clip.keying },
+    audio: { ...clip.audio },
+    speed: {
+      ...clip.speed,
+      curvePoints: clip.speed.curvePoints.map((pt) => ({ ...pt })),
+    },
+    textStyle,
+  };
+}
+
+/**
+ * Applies selected attribute categories from a copied snapshot across one or more target clips,
+ * respecting locked tracks and preserving target text wording & word-sync timings.
+ */
+export function applyClipAttributesBatch(
+  clips: TimelineClip[],
+  targetClipIds: string[],
+  copied: CopiedClipAttributes,
+  selection: ClipAttributeSelection,
+  tracks?: Track[]
+): TimelineClip[] {
+  const idSet = new Set(targetClipIds);
+  if (idSet.size === 0) return clips;
+  const lockedTrackIds = new Set(
+    (tracks ?? []).filter((t) => t.locked).map((t) => t.id)
+  );
+
+  let changed = false;
+  const nextClips = clips.map((c) => {
+    if (!idSet.has(c.id) || lockedTrackIds.has(c.trackId)) return c;
+    changed = true;
+    const next: TimelineClip = { ...c };
+
+    if (selection.transform) {
+      next.transform = {
+        ...copied.transform,
+        mask: cloneClipMask(copied.transform.mask),
+      };
+    }
+    if (selection.color) {
+      next.color = {
+        ...copied.color,
+        lift: copied.color.lift ? { ...copied.color.lift } : undefined,
+        gamma: copied.color.gamma ? { ...copied.color.gamma } : undefined,
+        gain: copied.color.gain ? { ...copied.color.gain } : undefined,
+        customLutTint: copied.color.customLutTint
+          ? ([...copied.color.customLutTint] as [number, number, number])
+          : copied.color.customLutTint,
+        customLutTable: copied.color.customLutTable
+          ? {
+              ...copied.color.customLutTable,
+              domainMin: [...copied.color.customLutTable.domainMin] as [number, number, number],
+              domainMax: [...copied.color.customLutTable.domainMax] as [number, number, number],
+              data: [...copied.color.customLutTable.data],
+            }
+          : copied.color.customLutTable,
+      };
+    }
+    if (selection.effects) {
+      next.effects = copied.effects.map((e) => ({ ...e, id: makeId('fx') }));
+    }
+    if (selection.keying) {
+      next.keying = { ...copied.keying };
+    }
+    if (selection.audio) {
+      next.audio = { ...copied.audio };
+    }
+    if (selection.speed) {
+      next.speed = {
+        ...copied.speed,
+        curvePoints: copied.speed.curvePoints.map((pt) => ({ ...pt })),
+      };
+    }
+    if (selection.text && copied.textStyle && c.text) {
+      next.text = {
+        ...copied.textStyle,
+        content: c.text.content,
+        wordTimings: c.text.wordTimings?.map((wt) => ({ ...wt })),
+        isCaption: c.text.isCaption,
+      };
+    }
+
+    return next;
+  });
+
+  return changed ? nextClips : clips;
+}
+
+/**
+ * Deletes multiple clips simultaneously. When ripple is enabled, surviving clips on each track
+ * shift left by the cumulative duration of deleted clips preceding them on the same track.
+ */
+export function deleteClipsBatch(
+  clips: TimelineClip[],
+  clipIds: string[],
+  ripple: boolean,
+  tracks?: Track[]
+): TimelineClip[] {
+  const lockedTrackIds = new Set(
+    (tracks ?? []).filter((t) => t.locked).map((t) => t.id)
+  );
+  const deleteSet = new Set(
+    clips
+      .filter((c) => clipIds.includes(c.id) && !lockedTrackIds.has(c.trackId))
+      .map((c) => c.id)
+  );
+  if (deleteSet.size === 0) return clips;
+
+  const deletedClips = clips.filter((c) => deleteSet.has(c.id));
+  const remaining = clips.filter((c) => !deleteSet.has(c.id));
+  if (!ripple) return remaining;
+
+  return remaining.map((c) => {
+    const shiftLeft = deletedClips
+      .filter((d) => d.trackId === c.trackId && d.startMs < c.startMs)
+      .reduce((sum, d) => sum + d.durationMs, 0);
+    if (shiftLeft <= 0) return c;
+    return { ...c, startMs: Math.max(0, c.startMs - shiftLeft) };
+  });
+}
+
+/**
+ * Clones a group of selected clips while preserving their relative timeline spacing,
+ * placing the earliest cloned clip at targetStartMs.
+ */
+export function duplicateClipsBatch(
+  clips: TimelineClip[],
+  clipIds: string[],
+  targetStartMs: number
+): { nextClips: TimelineClip[]; clonedIds: string[] } {
+  const idSet = new Set(clipIds);
+  const selected = clips.filter((c) => idSet.has(c.id));
+  if (selected.length === 0) {
+    return { nextClips: clips, clonedIds: [] };
+  }
+
+  const minStart = Math.min(...selected.map((c) => c.startMs));
+  const baseTarget = Math.max(0, Math.round(targetStartMs));
+  const cloned = selected.map((c) =>
+    duplicateClipAtTime(c, baseTarget + (c.startMs - minStart), c.trackId)
+  );
+  return {
+    nextClips: [...clips, ...cloned],
+    clonedIds: cloned.map((c) => c.id),
+  };
+}
+
+/**
+ * Rigidly moves all unlocked selected clips together in time (and optionally vertically across
+ * compatible unlocked tracks when every selected clip has a matching unlocked destination track).
+ */
+export function moveClipsBatch(params: {
+  clips: TimelineClip[];
+  selectedIds: string[];
+  primaryClipId: string;
+  requestedDeltaMs: number;
+  trackDeltaIndex?: number;
+  tracks: Track[];
+  snapEnabled?: boolean;
+  markers?: Marker[];
+  playheadMs?: number;
+  thresholdMs?: number;
+}): {
+  clips: TimelineClip[];
+  appliedDeltaMs: number;
+  guide: TimelineSnapGuide | null;
+} {
+  const {
+    clips,
+    selectedIds,
+    primaryClipId,
+    requestedDeltaMs,
+    trackDeltaIndex = 0,
+    tracks,
+    snapEnabled = false,
+    markers = [],
+    playheadMs = 0,
+    thresholdMs = 120,
+  } = params;
+
+  const selectedSet = new Set(selectedIds);
+  const lockedTrackIds = new Set(tracks.filter((t) => t.locked).map((t) => t.id));
+  const unlockedSelected = clips.filter(
+    (c) => selectedSet.has(c.id) && !lockedTrackIds.has(c.trackId)
+  );
+  if (unlockedSelected.length === 0) {
+    return { clips, appliedDeltaMs: 0, guide: null };
+  }
+
+  const minAllowedDelta = -Math.min(...unlockedSelected.map((c) => c.startMs));
+  const primary =
+    unlockedSelected.find((c) => c.id === primaryClipId) ?? unlockedSelected[0];
+
+  let deltaMs = Math.max(minAllowedDelta, Math.round(requestedDeltaMs));
+  let guide: TimelineSnapGuide | null = null;
+
+  if (snapEnabled) {
+    const snapped = snapClipEdgeOrMoveMs({
+      mode: 'move',
+      candidateStartMs: primary.startMs + requestedDeltaMs,
+      clipDurationMs: primary.durationMs,
+      ignoreClipId: primary.id,
+      ignoreClipIds: selectedSet,
+      clips,
+      markers,
+      playheadMs,
+      thresholdMs,
+    });
+    const snappedDelta = snapped.snappedStartMs - primary.startMs;
+    if (snappedDelta >= minAllowedDelta) {
+      deltaMs = snappedDelta;
+      guide = snapped.guide;
+    } else {
+      deltaMs = minAllowedDelta;
+      guide = null;
+    }
+  }
+
+  const orderedTracks = [...tracks].sort((a, b) => a.order - b.order);
+  const trackIdxById = new Map<string, number>();
+  orderedTracks.forEach((t, i) => trackIdxById.set(t.id, i));
+
+  let trackReassignment: Map<string, string> | null = null;
+  if (trackDeltaIndex !== 0) {
+    const candidateMap = new Map<string, string>();
+    let allValid = true;
+    for (const c of unlockedSelected) {
+      const origIdx = trackIdxById.get(c.trackId);
+      const origTrack = origIdx !== undefined ? orderedTracks[origIdx] : null;
+      const nextIdx = origIdx !== undefined ? origIdx + trackDeltaIndex : -1;
+      const nextTrack =
+        nextIdx >= 0 && nextIdx < orderedTracks.length ? orderedTracks[nextIdx] : null;
+      if (!origTrack || !nextTrack || !isTrackCompatibleForClip(origTrack.kind, nextTrack)) {
+        allValid = false;
+        break;
+      }
+      candidateMap.set(c.id, nextTrack.id);
+    }
+    if (allValid) {
+      trackReassignment = candidateMap;
+    }
+  }
+
+  const unlockedSet = new Set(unlockedSelected.map((c) => c.id));
+  const nextClips = clips.map((c) => {
+    if (!unlockedSet.has(c.id)) return c;
+    return {
+      ...c,
+      startMs: Math.max(0, c.startMs + deltaMs),
+      trackId: trackReassignment?.get(c.id) ?? c.trackId,
+    };
+  });
+
+  return { clips: nextClips, appliedDeltaMs: deltaMs, guide };
+}
+
+/**
+ * Batch aligns or sequentially packs selected unlocked clips.
+ */
+export function alignClipsBatch(
+  clips: TimelineClip[],
+  clipIds: string[],
+  mode: 'starts' | 'ends' | 'playhead' | 'pack',
+  playheadMs = 0,
+  tracks?: Track[]
+): TimelineClip[] {
+  const idSet = new Set(clipIds);
+  const lockedTrackIds = new Set(
+    (tracks ?? []).filter((t) => t.locked).map((t) => t.id)
+  );
+  const selected = clips.filter((c) => idSet.has(c.id) && !lockedTrackIds.has(c.trackId));
+  if (selected.length === 0) return clips;
+  if (mode !== 'playhead' && selected.length < 2) return clips;
+
+  const targetStartById = new Map<string, number>();
+
+  if (mode === 'starts') {
+    const earliest = Math.min(...selected.map((c) => c.startMs));
+    selected.forEach((c) => targetStartById.set(c.id, earliest));
+  } else if (mode === 'ends') {
+    const latestEnd = Math.max(...selected.map((c) => c.startMs + c.durationMs));
+    selected.forEach((c) => targetStartById.set(c.id, Math.max(0, latestEnd - c.durationMs)));
+  } else if (mode === 'playhead') {
+    const earliest = Math.min(...selected.map((c) => c.startMs));
+    const shift = Math.max(0, Math.round(playheadMs)) - earliest;
+    selected.forEach((c) => targetStartById.set(c.id, Math.max(0, c.startMs + shift)));
+  } else if (mode === 'pack') {
+    const byTrack = new Map<string, TimelineClip[]>();
+    for (const c of selected) {
+      const list = byTrack.get(c.trackId) ?? [];
+      list.push(c);
+      byTrack.set(c.trackId, list);
+    }
+    for (const list of byTrack.values()) {
+      list.sort((a, b) => a.startMs - b.startMs);
+      let cursor = list[0].startMs;
+      for (const c of list) {
+        targetStartById.set(c.id, cursor);
+        cursor += c.durationMs;
+      }
+    }
+  }
+
+  return clips.map((c) =>
+    targetStartById.has(c.id) ? { ...c, startMs: targetStartById.get(c.id)! } : c
+  );
+}
+
+/**
+ * Applies a pure clip updater across every selected clip on an unlocked track.
+ */
+export function batchUpdateClips(
+  clips: TimelineClip[],
+  clipIds: string[],
+  updater: (clip: TimelineClip) => TimelineClip,
+  tracks?: Track[]
+): TimelineClip[] {
+  const idSet = new Set(clipIds);
+  if (idSet.size === 0) return clips;
+  const lockedTrackIds = new Set(
+    (tracks ?? []).filter((t) => t.locked).map((t) => t.id)
+  );
+  let changed = false;
+  const next = clips.map((c) => {
+    if (!idSet.has(c.id) || lockedTrackIds.has(c.trackId)) return c;
+    const updated = updater(c);
+    if (updated !== c) changed = true;
+    return updated;
+  });
+  return changed ? next : clips;
 }
 
 

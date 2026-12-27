@@ -49,11 +49,14 @@ import { AudioMixerPanel } from './AudioMixerPanel';
 import { ColorWheelsInspector } from './ColorWheelsInspector';
 import { KeyframeGraphEditor } from './KeyframeGraphEditor';
 import { LutGridInspector } from './LutGridInspector';
+import { PasteAttributesDialog } from './PasteAttributesDialog';
 import { SpeedRampEditor } from './SpeedRampEditor';
 import { VectorscopeInspector } from './VectorscopeInspector';
 import type {
   BlendMode,
+  ClipAttributeSelection,
   ClipMask,
+  CopiedClipAttributes,
   CutbenchProject,
   EasingType,
   KaraokeHighlightMode,
@@ -70,16 +73,21 @@ export type InspectorTab = 'basic' | 'keyframes' | 'color' | 'mask' | 'keying' |
 interface InspectorPanelProps {
   project: CutbenchProject;
   selectedClip: TimelineClip | null;
+  selectedClipIds?: string[];
   playheadMs: number;
   workspaceMode: WorkspaceMode;
   hasCopiedAttributes: boolean;
+  copiedAttributes?: CopiedClipAttributes | null;
   isMaskEditing: boolean;
   onToggleMaskEditing: (active: boolean) => void;
   onJumpToTime: (ms: number) => void;
   onUpdateClip: (clipId: string, updater: (clip: TimelineClip) => TimelineClip) => void;
   onUpdateProjectSettings: (updater: (p: CutbenchProject) => CutbenchProject) => void;
   onCopyAttributes: (clip: TimelineClip) => void;
-  onPasteAttributes: (clipId: string) => void;
+  onPasteAttributes: (clipId: string, selection?: ClipAttributeSelection, targetIds?: string[]) => void;
+  onBatchSetSpeedRate?: (targetIds: string[], rate: number) => void;
+  onAlignSelectedClips?: (mode: 'starts' | 'ends' | 'playhead' | 'pack') => void;
+  onCompoundSelected?: () => void;
   onShowNotice?: (msg: string) => void;
   previewCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
   rawThumbCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
@@ -108,9 +116,11 @@ const INSPECTOR_TAB_ORDER: InspectorTab[] = [
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   project,
   selectedClip,
+  selectedClipIds = [],
   playheadMs,
   workspaceMode,
   hasCopiedAttributes,
+  copiedAttributes = null,
   isMaskEditing,
   onToggleMaskEditing,
   onJumpToTime,
@@ -118,6 +128,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUpdateProjectSettings,
   onCopyAttributes,
   onPasteAttributes,
+  onBatchSetSpeedRate,
+  onAlignSelectedClips,
+  onCompoundSelected,
   onShowNotice,
   previewCanvasRef,
   rawThumbCanvasRef,
@@ -133,6 +146,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onClose,
   requestedTab = null,
 }) => {
+  const [showPasteAttrDialog, setShowPasteAttrDialog] = React.useState(false);
   const [{ tab: activeTab, dir: tabSlideDir }, setTabState] = React.useState<{
     tab: InspectorTab;
     dir: 'forward' | 'backward';
@@ -457,7 +471,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       {resizeHandle}
       {/* Inspector Header + Copy/Paste */}
       <div className="px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex items-center justify-between gap-2 shrink-0">
-        <span className="text-xs font-semibold truncate">{selectedClip.label}</span>
+        <div className="min-w-0 flex items-center gap-1.5">
+          <span className="text-xs font-semibold truncate">{selectedClip.label}</span>
+          {selectedClipIds.length >= 2 && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500 text-[9px] font-mono-tabular font-semibold shrink-0">
+              +{selectedClipIds.length - 1}
+            </span>
+          )}
+        </div>
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
@@ -471,9 +492,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <button
             type="button"
             disabled={!hasCopiedAttributes}
-            title="Paste clip attributes"
+            title={
+              selectedClipIds.length >= 2
+                ? `Paste attributes selectively to ${selectedClipIds.length} clips`
+                : 'Paste clip attributes...'
+            }
             aria-label="Paste clip attributes"
-            onClick={() => onPasteAttributes(selectedClip.id)}
+            onClick={() => {
+              if (copiedAttributes) {
+                setShowPasteAttrDialog(true);
+              } else {
+                onPasteAttributes(selectedClip.id);
+              }
+            }}
             className="p-1 rounded text-zinc-500 hover:text-amber-500 disabled:opacity-35 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
           >
             <ClipboardPaste className="w-3.5 h-3.5" />
@@ -492,6 +523,68 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           )}
         </div>
       </div>
+
+      {selectedClipIds.length >= 2 && (
+        <div
+          data-testid="inspector-batch-banner"
+          className="px-3 py-2 border-b border-amber-500/30 bg-amber-500/10 text-[10px] space-y-1.5 shrink-0"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-amber-500">
+              Batch Edit ({selectedClipIds.length} clips)
+            </span>
+            {onCompoundSelected && (
+              <button
+                type="button"
+                onClick={onCompoundSelected}
+                className="px-1.5 py-0.5 rounded border border-amber-500/50 hover:bg-amber-500/20 text-amber-400 font-medium"
+              >
+                Compound
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1">
+            {onAlignSelectedClips && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onAlignSelectedClips('starts')}
+                  className="px-1.5 py-0.5 rounded border border-zinc-300 dark:border-zinc-700 hover:border-amber-500 bg-white/70 dark:bg-zinc-900/80"
+                >
+                  Align Starts
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onAlignSelectedClips('pack')}
+                  className="px-1.5 py-0.5 rounded border border-zinc-300 dark:border-zinc-700 hover:border-amber-500 bg-white/70 dark:bg-zinc-900/80"
+                >
+                  Pack
+                </button>
+              </>
+            )}
+            {onBatchSetSpeedRate &&
+              [0.5, 1, 2].map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => onBatchSetSpeedRate(selectedClipIds, r)}
+                  className="px-1.5 py-0.5 rounded border border-zinc-300 dark:border-zinc-700 hover:border-amber-500 bg-white/70 dark:bg-zinc-900/80 font-mono-tabular"
+                >
+                  {r}x
+                </button>
+              ))}
+            {hasCopiedAttributes && (
+              <button
+                type="button"
+                onClick={() => setShowPasteAttrDialog(true)}
+                className="px-1.5 py-0.5 rounded bg-amber-500 text-zinc-950 font-semibold hover:bg-amber-400"
+              >
+                Paste Attrs...
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Inspector Tabs with Sliding Underline Indicator */}
       <div className="relative flex border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 shrink-0">
@@ -2963,6 +3056,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
         </div>
       </div>
+
+      <PasteAttributesDialog
+        isOpen={showPasteAttrDialog}
+        copied={copiedAttributes}
+        targetClips={
+          selectedClipIds.length >= 2
+            ? project.clips.filter((c) => selectedClipIds.includes(c.id))
+            : [selectedClip]
+        }
+        onApply={(selection) => {
+          const targets =
+            selectedClipIds.length >= 2 ? selectedClipIds : [selectedClip.id];
+          onPasteAttributes(selectedClip.id, selection, targets);
+          setShowPasteAttrDialog(false);
+        }}
+        onClose={() => setShowPasteAttrDialog(false)}
+      />
     </aside>
   );
 };
