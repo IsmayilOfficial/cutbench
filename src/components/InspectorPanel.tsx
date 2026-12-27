@@ -28,6 +28,7 @@ import {
 import { computeKeyframeMotionVector } from '../core/motionBlur';
 import { makeId, parseCubeLut } from '../core/timeline';
 import { applyTransformKeyframedUpdate } from '../core/transformGizmo';
+import { LutGridInspector } from './LutGridInspector';
 import type {
   BlendMode,
   ClipMask,
@@ -54,6 +55,7 @@ interface InspectorPanelProps {
   onUpdateProjectSettings: (updater: (p: CutbenchProject) => CutbenchProject) => void;
   onCopyAttributes: (clip: TimelineClip) => void;
   onPasteAttributes: (clipId: string) => void;
+  onShowNotice?: (msg: string) => void;
 }
 
 const SPEED_CURVE_PRESETS = [
@@ -99,6 +101,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUpdateProjectSettings,
   onCopyAttributes,
   onPasteAttributes,
+  onShowNotice,
 }) => {
   const [activeTab, setActiveTab] = React.useState<InspectorTab>('basic');
   const [kfProperty, setKfProperty] = React.useState<KeyframeProperty>('scale');
@@ -967,61 +970,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             ))}
 
             <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold">3D LUT (.cube)</span>
-                <input
-                  ref={cubeInputRef}
-                  type="file"
-                  accept=".cube"
-                  className="hidden"
-                  onChange={async (e) => {
-                    const file = e.target.files?.[0];
-                    if (!file) return;
-                    const text = await file.text();
-                    const parsed = parseCubeLut(text);
-                    onUpdateClip(selectedClip.id, (c) => ({
-                      ...c,
-                      color: {
-                        ...c.color,
-                        customLutName: parsed.title,
-                        customLutTint: parsed.tint,
-                      },
-                    }));
-                    e.target.value = '';
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => cubeInputRef.current?.click()}
-                  className="px-2 py-1 rounded border border-zinc-300 dark:border-zinc-700 hover:border-amber-500 text-[11px] flex items-center gap-1"
-                >
-                  <Upload className="w-3 h-3" />
-                  <span>Load .cube</span>
-                </button>
-              </div>
-              <select
-                aria-label="Built-in LUT preset"
-                value={selectedClip.color.lutId ?? ''}
-                onChange={(e) =>
-                  onUpdateClip(selectedClip.id, (c) => ({
-                    ...c,
-                    color: { ...c.color, lutId: e.target.value || null },
-                  }))
-                }
-                className="w-full px-2 py-1.5 rounded border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-xs"
-              >
-                <option value="">No Built-in LUT</option>
-                {BUILTIN_LUTS.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.name} ({l.category})
-                  </option>
-                ))}
-              </select>
-              {selectedClip.color.customLutName && (
-                <p className="text-[11px] text-amber-500">
-                  Active .cube: {selectedClip.color.customLutName}
-                </p>
-              )}
+              <LutGridInspector
+                project={project}
+                selectedClip={selectedClip}
+                onUpdateClip={onUpdateClip}
+                onShowNotice={onShowNotice ?? (() => {})}
+              />
             </div>
           </div>
         )}

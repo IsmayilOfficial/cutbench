@@ -1546,6 +1546,7 @@ export default function App() {
           isMaskEditing={isMaskEditing}
           onToggleMaskEditing={setIsMaskEditing}
           onJumpToTime={handleSeek}
+          onShowNotice={showNotice}
           onUpdateClip={(clipId, updater) =>
             commitProject((p) => ({
               ...p,
