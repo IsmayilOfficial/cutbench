@@ -1,9 +1,255 @@
-import { evaluateSpeedAtNorm } from './keyframes';
-import type { CutbenchProject, TimelineClip } from './types';
+import { evaluateKeyframes, evaluateSpeedAtNorm } from './keyframes';
+import type { CutbenchProject, EasingType, Keyframe, TimelineClip } from './types';
 
 function dbToGain(db: number): number {
   if (db <= -47.5) return 0;
   return Math.pow(10, db / 20);
+}
+
+export const VOLUME_DB_MIN = -48;
+export const VOLUME_DB_MAX = 12;
+export const VOLUME_DB_UNITY = 0;
+
+export interface VolumeAutomationNode {
+  id: string;
+  timeMs: number;
+  db: number;
+  xFrac: number;
+  yFrac: number;
+  easing: EasingType;
+}
+
+export function clampVolumeDb(db: number | undefined | null): number {
+  if (typeof db !== 'number' || !Number.isFinite(db)) return 0;
+  const clamped = Math.max(VOLUME_DB_MIN, Math.min(VOLUME_DB_MAX, db));
+  return Math.round(clamped * 10) / 10;
+}
+
+export function formatVolumeDb(db: number): string {
+  const safe = clampVolumeDb(db);
+  if (safe <= -47.5) return '-∞ dB';
+  if (Math.abs(safe) < 0.05) return '0.0 dB';
+  return `${safe > 0 ? '+' : ''}${safe.toFixed(1)} dB`;
+}
+
+/**
+ * Maps clip volume in dB (-48..+12) to normalized vertical position (0 = top/+12 dB, 1 = bottom/-48 dB).
+ */
+export function volumeDbToNormY(db: number): number {
+  const safe = clampVolumeDb(db);
+  return (VOLUME_DB_MAX - safe) / (VOLUME_DB_MAX - VOLUME_DB_MIN);
+}
+
+/**
+ * Inverse mapping from normalized vertical position (0 = top/+12 dB, 1 = bottom/-48 dB) to dB.
+ */
+export function normYToVolumeDb(normY: number): number {
+  const u = Math.max(0, Math.min(1, Number.isFinite(normY) ? normY : volumeDbToNormY(0)));
+  return clampVolumeDb(VOLUME_DB_MAX - u * (VOLUME_DB_MAX - VOLUME_DB_MIN));
+}
+
+export function hasVolumeAutomation(clip: TimelineClip): boolean {
+  return Boolean(clip.keyframes?.volumeDb && clip.keyframes.volumeDb.length > 0);
+}
+
+export function evaluateClipVolumeDbAtMs(clip: TimelineClip, localMs: number): number {
+  return clampVolumeDb(
+    evaluateKeyframes(clip.keyframes?.volumeDb, localMs, clip.audio.volumeDb)
+  );
+}
+
+/**
+ * Builds normalized automation node points and an edge-to-edge polyline spanning [0..1] across a clip.
+ */
+export function buildVolumeAutomationGeometry(clip: TimelineClip): {
+  nodes: VolumeAutomationNode[];
+  polyline: Array<{ xFrac: number; yFrac: number; db: number; timeMs: number }>;
+  isAutomated: boolean;
+} {
+  const dur = Math.max(1, clip.durationMs);
+  const kfs = clip.keyframes?.volumeDb;
+  if (!kfs || kfs.length === 0) {
+    const db = clampVolumeDb(clip.audio.volumeDb);
+    const yFrac = volumeDbToNormY(db);
+    return {
+      nodes: [],
+      polyline: [
+        { xFrac: 0, yFrac, db, timeMs: 0 },
+        { xFrac: 1, yFrac, db, timeMs: clip.durationMs },
+      ],
+      isAutomated: false,
+    };
+  }
+
+  const sorted = [...kfs].sort((a, b) => a.timeMs - b.timeMs);
+  const nodes: VolumeAutomationNode[] = sorted.map((kf) => {
+    const timeMs = Math.max(0, Math.min(clip.durationMs, kf.timeMs));
+    const db = clampVolumeDb(kf.value);
+    return {
+      id: kf.id,
+      timeMs,
+      db,
+      xFrac: timeMs / dur,
+      yFrac: volumeDbToNormY(db),
+      easing: kf.easing,
+    };
+  });
+
+  const polyline: Array<{ xFrac: number; yFrac: number; db: number; timeMs: number }> = [];
+  if (nodes[0].xFrac > 0.0005) {
+    polyline.push({ xFrac: 0, yFrac: nodes[0].yFrac, db: nodes[0].db, timeMs: 0 });
+  }
+  for (let i = 0; i < nodes.length; i++) {
+    const n0 = nodes[i];
+    polyline.push({ xFrac: n0.xFrac, yFrac: n0.yFrac, db: n0.db, timeMs: n0.timeMs });
+    if (i < nodes.length - 1) {
+      const n1 = nodes[i + 1];
+      if (n0.easing === 'hold') {
+        polyline.push({ xFrac: n1.xFrac, yFrac: n0.yFrac, db: n0.db, timeMs: n1.timeMs });
+      } else if (n0.easing !== 'linear' && n1.timeMs - n0.timeMs > 20) {
+        const steps = 8;
+        for (let s = 1; s < steps; s++) {
+          const tMs = n0.timeMs + ((n1.timeMs - n0.timeMs) * s) / steps;
+          const db = evaluateClipVolumeDbAtMs(clip, tMs);
+          polyline.push({ xFrac: tMs / dur, yFrac: volumeDbToNormY(db), db, timeMs: tMs });
+        }
+      }
+    }
+  }
+  const last = nodes[nodes.length - 1];
+  if (last.xFrac < 0.9995) {
+    polyline.push({ xFrac: 1, yFrac: last.yFrac, db: last.db, timeMs: clip.durationMs });
+  }
+
+  return { nodes, polyline, isAutomated: true };
+}
+
+export function upsertVolumeKeyframe(
+  clip: TimelineClip,
+  timeMs: number,
+  db: number,
+  id?: string,
+  mergeToleranceMs = 30
+): { clip: TimelineClip; nodeId: string } {
+  const safeTime = Math.round(Math.max(0, Math.min(clip.durationMs, timeMs)));
+  const safeDb = clampVolumeDb(db);
+  const existing = clip.keyframes?.volumeDb ?? [];
+
+  const nearIdx = existing.findIndex(
+    (kf) => Math.abs(kf.timeMs - safeTime) <= mergeToleranceMs
+  );
+  if (nearIdx !== -1) {
+    const target = existing[nearIdx];
+    const nextList = existing
+      .map((kf, idx) => (idx === nearIdx ? { ...kf, timeMs: safeTime, value: safeDb } : kf))
+      .sort((a, b) => a.timeMs - b.timeMs);
+    return {
+      nodeId: target.id,
+      clip: {
+        ...clip,
+        audio: nextList.length === 1 ? { ...clip.audio, volumeDb: safeDb } : clip.audio,
+        keyframes: { ...clip.keyframes, volumeDb: nextList },
+      },
+    };
+  }
+
+  const nodeId = id ?? `kf_vol_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const newKf: Keyframe = {
+    id: nodeId,
+    timeMs: safeTime,
+    value: safeDb,
+    easing: 'linear',
+  };
+  const nextList = [...existing, newKf].sort((a, b) => a.timeMs - b.timeMs);
+  return {
+    nodeId,
+    clip: {
+      ...clip,
+      audio: nextList.length === 1 ? { ...clip.audio, volumeDb: safeDb } : clip.audio,
+      keyframes: { ...clip.keyframes, volumeDb: nextList },
+    },
+  };
+}
+
+export function moveVolumeKeyframe(
+  clip: TimelineClip,
+  keyframeId: string,
+  nextTimeMs: number,
+  nextDb: number
+): TimelineClip {
+  const existing = clip.keyframes?.volumeDb;
+  if (!existing || existing.length === 0) return clip;
+  const safeTime = Math.round(Math.max(0, Math.min(clip.durationMs, nextTimeMs)));
+  const safeDb = clampVolumeDb(nextDb);
+  const nextList = existing
+    .map((kf) => (kf.id === keyframeId ? { ...kf, timeMs: safeTime, value: safeDb } : kf))
+    .sort((a, b) => a.timeMs - b.timeMs);
+  return {
+    ...clip,
+    audio: nextList.length === 1 ? { ...clip.audio, volumeDb: safeDb } : clip.audio,
+    keyframes: { ...clip.keyframes, volumeDb: nextList },
+  };
+}
+
+export function removeVolumeKeyframe(clip: TimelineClip, keyframeId: string): TimelineClip {
+  const existing = clip.keyframes?.volumeDb;
+  if (!existing || existing.length === 0) return clip;
+  const removed = existing.find((kf) => kf.id === keyframeId);
+  const nextList = existing.filter((kf) => kf.id !== keyframeId);
+  return {
+    ...clip,
+    audio:
+      nextList.length === 0 && removed
+        ? { ...clip.audio, volumeDb: clampVolumeDb(removed.value) }
+        : clip.audio,
+    keyframes: { ...clip.keyframes, volumeDb: nextList },
+  };
+}
+
+export function shiftClipVolumeFromBase(
+  origClip: TimelineClip,
+  deltaDb: number,
+  snapToUnity = false
+): TimelineClip {
+  const existing = origClip.keyframes?.volumeDb;
+  if (!existing || existing.length === 0) {
+    let nextDb = clampVolumeDb(origClip.audio.volumeDb + deltaDb);
+    if (snapToUnity && Math.abs(nextDb) <= 0.8) nextDb = 0;
+    return {
+      ...origClip,
+      audio: { ...origClip.audio, volumeDb: nextDb },
+    };
+  }
+
+  let effectiveDelta = deltaDb;
+  if (snapToUnity) {
+    const avg = existing.reduce((sum, kf) => sum + kf.value, 0) / existing.length;
+    if (Math.abs(avg + deltaDb) <= 0.8) effectiveDelta = -avg;
+  }
+
+  const nextList = existing.map((kf) => ({
+    ...kf,
+    value: clampVolumeDb(kf.value + effectiveDelta),
+  }));
+  return {
+    ...origClip,
+    audio: {
+      ...origClip.audio,
+      volumeDb: clampVolumeDb(origClip.audio.volumeDb + effectiveDelta),
+    },
+    keyframes: { ...origClip.keyframes, volumeDb: nextList },
+  };
+}
+
+export function clearClipVolumeAutomation(
+  clip: TimelineClip,
+  resetToUnity = false
+): TimelineClip {
+  return {
+    ...clip,
+    audio: resetToUnity ? { ...clip.audio, volumeDb: 0 } : clip.audio,
+    keyframes: { ...clip.keyframes, volumeDb: [] },
+  };
 }
 
 export const EQ_MIN_DB = -12;
@@ -377,6 +623,7 @@ export function sampleClipWaveformBars(params: {
   fadeOutMs: number;
   reversed?: boolean;
   barCount: number;
+  volumeDbAtLocalMs?: (localMs: number) => number;
 }): number[] {
   const {
     peaks,
@@ -388,6 +635,7 @@ export function sampleClipWaveformBars(params: {
     fadeOutMs,
     reversed = false,
     barCount,
+    volumeDbAtLocalMs,
   } = params;
 
   const count = Math.max(1, Math.floor(barCount));
@@ -429,7 +677,10 @@ export function sampleClipWaveformBars(params: {
       clampedFades.fadeInMs,
       clampedFades.fadeOutMs
     );
-    out[i] = Math.max(0, Math.min(1, peak * env));
+    const volScale = volumeDbAtLocalMs
+      ? Math.max(0, Math.min(2.0, dbToGain(volumeDbAtLocalMs(midLocalMs))))
+      : 1;
+    out[i] = Math.max(0, Math.min(1, peak * env * volScale));
   }
 
   return out;
@@ -622,7 +873,8 @@ export function mixProjectAudioBuffers(
 
       renderedAny = true;
 
-      const baseGain = Math.max(0, Math.min(2.5, dbToGain(track.volumeDb + clip.audio.volumeDb)));
+      const hasVolAuto = hasVolumeAutomation(clip);
+      const staticGain = Math.max(0, Math.min(4, dbToGain(track.volumeDb + clip.audio.volumeDb)));
       const duckIntervals = computeDuckIntervals(project, clip, safeOffsetMs, rangeEndMs);
       const hasDuck = duckIntervals.length > 0;
 
@@ -663,9 +915,34 @@ export function mixProjectAudioBuffers(
       const prL = useEnhance ? createBiquadState() : null;
       const prR = useEnhance ? createBiquadState() : null;
 
+      const VOL_BLOCK = 32;
+      let volCurGain = hasVolAuto
+        ? Math.max(
+            0,
+            Math.min(
+              4,
+              dbToGain(
+                track.volumeDb +
+                  evaluateClipVolumeDbAtMs(clip, (clipLocalOffsetSamples / sampleRate) * 1000)
+              )
+            )
+          )
+        : staticGain;
+      let volStepGain = 0;
+
       for (let i = 0; i < renderLen; i++) {
         const outIdx = startSample + i;
         const localIdx = clipLocalOffsetSamples + i;
+        if (hasVolAuto && i % VOL_BLOCK === 0) {
+          const nextIdx = Math.min(renderLen, i + VOL_BLOCK);
+          const span = Math.max(1, nextIdx - i);
+          const targetLocalMs = ((clipLocalOffsetSamples + nextIdx) / sampleRate) * 1000;
+          const targetGain = Math.max(
+            0,
+            Math.min(4, dbToGain(track.volumeDb + evaluateClipVolumeDbAtMs(clip, targetLocalMs)))
+          );
+          volStepGain = (targetGain - volCurGain) / span;
+        }
         const sampleAdvance = hasSpeedCurve
           ? curveSrcAdvance
           : localIdx * baseSrcRatio * speedRate;
@@ -708,7 +985,10 @@ export function mixProjectAudioBuffers(
           ? evaluateDuckScaleAtTime(duckIntervals, safeOffsetMs + (outIdx / sampleRate) * 1000)
           : 1;
 
-        const g = baseGain * env * duckScale;
+        const g = volCurGain * env * duckScale;
+        if (hasVolAuto) {
+          volCurGain += volStepGain;
+        }
         trL[outIdx] += sL * g * panL;
         trR[outIdx] += sR * g * panR;
       }

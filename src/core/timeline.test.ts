@@ -110,16 +110,27 @@ import {
 import { buildRenderGraph } from './renderGraph';
 import {
   applyLufsNormalization,
+  buildVolumeAutomationGeometry,
   clampClipFades,
+  clearClipVolumeAutomation,
   computeDuckIntervals,
   computeEqResponseDb,
   computeFadeEnvelope,
   computeIntegratedLufs,
   DUCK_GAIN_SCALE,
   encodeWavFromStereoPcm,
+  evaluateClipVolumeDbAtMs,
+  formatVolumeDb,
+  hasVolumeAutomation,
   isClipDuckedAtTime,
   mixProjectAudioBuffers,
+  moveVolumeKeyframe,
+  normYToVolumeDb,
+  removeVolumeKeyframe,
   sampleClipWaveformBars,
+  shiftClipVolumeFromBase,
+  upsertVolumeKeyframe,
+  volumeDbToNormY,
 } from './audioMix';
 import { encodeGif89a } from './gifEncoder';
 import {
@@ -2465,6 +2476,122 @@ test('RGB and Luma tone curves evaluate monotonically, grade pixels via 256-entr
     { color: true }
   );
   assert.ok(Math.abs(updated[0].color.curves!.r[1].y - 0.78) < 0.001);
+});
+
+test('audio volume rubber-band automation helpers, waveform scaling, and mixdown envelope', () => {
+  // 1. Round-trip dB <-> normalized Y mapping and clamping
+  assert.equal(volumeDbToNormY(12), 0);
+  assert.equal(volumeDbToNormY(-48), 1);
+  assert.ok(Math.abs(volumeDbToNormY(0) - 0.2) < 0.001);
+  for (const db of [-48, -24, -12, -3.5, 0, 3.2, 12]) {
+    assert.ok(Math.abs(normYToVolumeDb(volumeDbToNormY(db)) - db) < 0.15);
+  }
+  assert.equal(normYToVolumeDb(-1), 12);
+  assert.equal(normYToVolumeDb(2), -48);
+  assert.equal(formatVolumeDb(-48), '-∞ dB');
+  assert.equal(formatVolumeDb(0), '0.0 dB');
+  assert.equal(formatVolumeDb(4.5), '+4.5 dB');
+
+  // 2. Unautomated geometry spans edge-to-edge flat
+  const baseProj = createInitialProject();
+  const audioTrack = baseProj.tracks.find((t) => t.kind === 'audio')!;
+  const audioAsset = baseProj.mediaBin.find((m) => m.kind === 'audio' && m.hasAudio)!;
+  const baseClip = {
+    ...baseProj.clips.find((c) => c.trackId === audioTrack.id)!,
+    startMs: 0,
+    durationMs: 2000,
+    sourceInMs: 0,
+    sourceOutMs: 2000,
+    reversed: false,
+    speed: { ...baseProj.clips[0].speed, rate: 1, curvePoints: [] },
+    audio: { ...baseProj.clips[0].audio, volumeDb: -6, fadeInMs: 0, fadeOutMs: 0, duckTarget: false, enhanceSpeech: false },
+    keyframes: {},
+  };
+
+  assert.equal(hasVolumeAutomation(baseClip), false);
+  const flatGeom = buildVolumeAutomationGeometry(baseClip);
+  assert.equal(flatGeom.isAutomated, false);
+  assert.equal(flatGeom.nodes.length, 0);
+  assert.equal(flatGeom.polyline.length, 2);
+  assert.equal(flatGeom.polyline[0].xFrac, 0);
+  assert.equal(flatGeom.polyline[1].xFrac, 1);
+  assert.equal(flatGeom.polyline[0].db, -6);
+
+  // 3. Shift flat volume with unity snap
+  const shiftedToUnity = shiftClipVolumeFromBase(baseClip, 6.4, true);
+  assert.equal(shiftedToUnity.audio.volumeDb, 0);
+
+  // 4. Upsert, move, shift, remove, and clear automation nodes
+  const ins1 = upsertVolumeKeyframe(baseClip, 400, 6, 'v1');
+  const ins2 = upsertVolumeKeyframe(ins1.clip, 1600, -12, 'v2');
+  assert.equal(hasVolumeAutomation(ins2.clip), true);
+  const autoGeom = buildVolumeAutomationGeometry(ins2.clip);
+  assert.equal(autoGeom.isAutomated, true);
+  assert.equal(autoGeom.nodes.length, 2);
+  // Edge-to-edge polyline adds virtual anchors at 0 and 1
+  assert.equal(autoGeom.polyline[0].xFrac, 0);
+  assert.equal(autoGeom.polyline[autoGeom.polyline.length - 1].xFrac, 1);
+
+  // Linear interpolation midpoint between 400ms (+6 dB) and 1600ms (-12 dB) is -3 dB
+  assert.ok(Math.abs(evaluateClipVolumeDbAtMs(ins2.clip, 1000) - -3) < 0.2);
+
+  // Shifting automated clip moves all nodes rigidly
+  const shiftedAuto = shiftClipVolumeFromBase(ins2.clip, -3, false);
+  assert.equal(shiftedAuto.keyframes.volumeDb![0].value, 3);
+  assert.equal(shiftedAuto.keyframes.volumeDb![1].value, -15);
+
+  // Moving a node clamps inside clip bounds & dB range
+  const movedClip = moveVolumeKeyframe(ins2.clip, 'v2', 9999, -99);
+  const movedNode = movedClip.keyframes.volumeDb!.find((k) => k.id === 'v2')!;
+  assert.equal(movedNode.timeMs, 2000);
+  assert.equal(movedNode.value, -48);
+
+  // Removing a node cleanly updates array; removing last keeps its level on clip.audio.volumeDb
+  const oneLeft = removeVolumeKeyframe(ins2.clip, 'v1');
+  assert.equal(oneLeft.keyframes.volumeDb!.length, 1);
+  const noneLeft = removeVolumeKeyframe(oneLeft, 'v2');
+  assert.equal(hasVolumeAutomation(noneLeft), false);
+  assert.equal(noneLeft.audio.volumeDb, -12);
+
+  const cleared = clearClipVolumeAutomation(ins2.clip, true);
+  assert.equal(hasVolumeAutomation(cleared), false);
+  assert.equal(cleared.audio.volumeDb, 0);
+
+  // 5. sampleClipWaveformBars reflects automated boost vs dip visually
+  const bars = sampleClipWaveformBars({
+    peaks: new Array(20).fill(0.4),
+    assetDurationMs: 2000,
+    sourceInMs: 0,
+    sourceOutMs: 2000,
+    clipDurationMs: 2000,
+    fadeInMs: 0,
+    fadeOutMs: 0,
+    barCount: 20,
+    volumeDbAtLocalMs: (ms) => evaluateClipVolumeDbAtMs(ins2.clip, ms),
+  });
+  assert.ok(bars[2] > bars[17] * 4, `Expected boosted start bar (${bars[2]}) >> dipped end bar (${bars[17]})`);
+
+  // 6. Offline mixProjectAudioBuffers follows rubber-band automation accurately
+  const sr = 1000;
+  const srcBuf = new Float32Array(sr * 2).fill(0.2);
+  const decoded = new Map([[audioAsset.id, { left: srcBuf, right: new Float32Array(srcBuf), sampleRate: sr }]]);
+  const mixProj = {
+    ...baseProj,
+    settings: { ...baseProj.settings, masterVolumeDb: 0, masterMuted: false, autoDucking: false },
+    tracks: baseProj.tracks.map((t) =>
+      t.id === audioTrack.id
+        ? { ...t, muted: false, solo: true, volumeDb: 0, pan: 0, eqLowDb: 0, eqMidDb: 0, eqHighDb: 0 }
+        : { ...t, solo: false }
+    ),
+    clips: [ins2.clip],
+  };
+  const mixed = mixProjectAudioBuffers(mixProj, 2000, decoded, sr);
+  const sampleAtBoost = Math.abs(mixed.left[200]); // 200ms -> clamped to +6 dB (~2x => 0.4)
+  const sampleAtMid = Math.abs(mixed.left[1000]);  // 1000ms -> -3 dB (~0.708x => 0.141)
+  const sampleAtDip = Math.abs(mixed.left[1800]);  // 1800ms -> clamped to -12 dB (~0.251x => 0.05)
+  assert.ok(sampleAtBoost > 0.36 && sampleAtBoost < 0.44, `Expected ~0.40 at +6 dB, got ${sampleAtBoost}`);
+  assert.ok(sampleAtMid > 0.12 && sampleAtMid < 0.17, `Expected ~0.14 at -3 dB, got ${sampleAtMid}`);
+  assert.ok(sampleAtDip > 0.04 && sampleAtDip < 0.065, `Expected ~0.05 at -12 dB, got ${sampleAtDip}`);
 });
 
 

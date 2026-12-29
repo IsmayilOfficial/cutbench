@@ -220,6 +220,7 @@ export default function App() {
   const transformDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const kfDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const fadeDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
+  const volDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const markerDragOrigRef = React.useRef<Marker[] | null>(null);
   const previewCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
   const rawThumbCanvasRef = React.useRef<HTMLCanvasElement | null>(null);
@@ -2671,6 +2672,46 @@ export default function App() {
               future: [],
             };
           });
+        }}
+        onPreviewClipVolume={(clipId, nextClip) => {
+          if (!volDragOrigClipsRef.current) {
+            volDragOrigClipsRef.current = project.clips;
+          }
+          setHistory((h) => ({
+            ...h,
+            present: {
+              ...h.present,
+              clips: h.present.clips.map((c) => (c.id === clipId ? nextClip : c)),
+            },
+          }));
+        }}
+        onCommitClipVolume={(_clipId, label) => {
+          const origClips = volDragOrigClipsRef.current;
+          volDragOrigClipsRef.current = null;
+          if (!origClips) return;
+          setHistory((h) => {
+            if (origClips === h.present.clips) return h;
+            const prevProj = { ...h.present, clips: origClips };
+            const cmd = createPatchCommand(
+              label || 'Edit Volume Automation',
+              prevProj,
+              h.present
+            );
+            return {
+              past: [...h.past, cmd],
+              present: h.present,
+              future: [],
+            };
+          });
+        }}
+        onMutateClipVolume={(clipId, nextClip, label) => {
+          commitProject(
+            (p) => ({
+              ...p,
+              clips: p.clips.map((c) => (c.id === clipId ? nextClip : c)),
+            }),
+            label
+          );
         }}
         onSetWorkArea={(inMs, outMs) => {
           setHistory((h) => ({

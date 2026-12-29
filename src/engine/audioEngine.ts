@@ -9,7 +9,9 @@ import {
   encodeWavFromStereoPcm,
   ENHANCE_SPEECH_SPEC,
   EQ_BANDS,
+  evaluateClipVolumeDbAtMs,
   evaluateDuckScaleAtTime,
+  hasVolumeAutomation,
   mixProjectAudioBuffers,
 } from '../core/audioMix';
 import { evaluateSpeedAtNorm } from '../core/keyframes';
@@ -412,7 +414,8 @@ export class CutbenchAudioEngine {
           clip.audio.fadeInMs,
           clip.audio.fadeOutMs
         );
-        const clipLin = raw * dbToGain(clip.audio.volumeDb + tr.volumeDb) * duckScale * fadeEnv;
+        const volDb = evaluateClipVolumeDbAtMs(clip, playheadMs - clip.startMs);
+        const clipLin = raw * dbToGain(volDb + tr.volumeDb) * duckScale * fadeEnv;
         if (clipLin > trPeak) trPeak = clipLin;
       }
 
@@ -580,6 +583,7 @@ export class CutbenchAudioEngine {
       source.playbackRate.value = Math.max(0.25, Math.min(4, clip.speed.rate));
 
       const clipGain = ctx.createGain();
+      const hasVolAuto = hasVolumeAutomation(clip);
       const baseGain = Math.max(0, Math.min(4, dbToGain(clip.audio.volumeDb)));
       const trackInput: AudioNode = trackBus.eqLow ?? trackBus.gain;
 
@@ -648,13 +652,14 @@ export class CutbenchAudioEngine {
       const duckIntervals = computeDuckIntervals(project, clip, activeStartMs, activeEndMs);
 
       if (
+        !hasVolAuto &&
         clampedFades.fadeInMs <= 0 &&
         clampedFades.fadeOutMs <= 0 &&
         duckIntervals.length === 0
       ) {
         clipGain.gain.setValueAtTime(baseGain, clipPlayStartAt);
       } else {
-        // Schedule piecewise linear fade × smart-ducking envelope points without ramp conflicts
+        // Schedule piecewise linear volume automation × fade × smart-ducking envelope points without ramp conflicts
         const knots = new Set<number>([activeStartMs, activeEndMs]);
         if (clampedFades.fadeInMs > 0) {
           const t = clip.startMs + clampedFades.fadeInMs;
@@ -667,6 +672,27 @@ export class CutbenchAudioEngine {
         for (const [s, e] of duckIntervals) {
           for (const t of [s - DUCK_RAMP_MS, s, e, e + DUCK_RAMP_MS]) {
             if (t > activeStartMs && t < activeEndMs) knots.add(t);
+          }
+        }
+        if (hasVolAuto && clip.keyframes.volumeDb) {
+          const sortedVolKfs = [...clip.keyframes.volumeDb].sort((a, b) => a.timeMs - b.timeMs);
+          for (let k = 0; k < sortedVolKfs.length; k++) {
+            const kf = sortedVolKfs[k];
+            const gt = clip.startMs + kf.timeMs;
+            if (gt > activeStartMs && gt < activeEndMs) knots.add(gt);
+            if (k < sortedVolKfs.length - 1) {
+              const nextKf = sortedVolKfs[k + 1];
+              const nextGt = clip.startMs + nextKf.timeMs;
+              if (kf.easing === 'hold' && nextGt > activeStartMs && nextGt < activeEndMs) {
+                if (nextGt - 2 > activeStartMs) knots.add(nextGt - 2);
+              } else if (kf.easing !== 'linear' && nextGt > gt + 40) {
+                const subSteps = 6;
+                for (let s = 1; s < subSteps; s++) {
+                  const mid = gt + ((nextGt - gt) * s) / subSteps;
+                  if (mid > activeStartMs && mid < activeEndMs) knots.add(mid);
+                }
+              }
+            }
           }
         }
         const sortedKnots = Array.from(knots).sort((a, b) => a - b);
@@ -683,7 +709,10 @@ export class CutbenchAudioEngine {
             duckIntervals.length > 0
               ? evaluateDuckScaleAtTime(duckIntervals, globalMs)
               : 1;
-          const val = Math.max(0, baseGain * fadeEnv * duckScale);
+          const clipGainLin = hasVolAuto
+            ? Math.max(0, Math.min(4, dbToGain(evaluateClipVolumeDbAtMs(clip, localMs))))
+            : baseGain;
+          const val = Math.max(0, clipGainLin * fadeEnv * duckScale);
           const atTime = clipPlayStartAt + (globalMs - activeStartMs) / 1000;
           if (idx === 0) {
             clipGain.gain.setValueAtTime(val, atTime);
