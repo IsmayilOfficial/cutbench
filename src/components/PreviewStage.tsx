@@ -1,18 +1,23 @@
 import React from 'react';
 import {
   Activity,
+  ArrowLeftRight,
+  CircleDot,
   Columns2,
+  Eye,
   Maximize2,
   Minimize2,
   Move,
   Pause,
   Play,
   Repeat,
+  Rows2,
   SkipBack,
   SkipForward,
   StepBack,
   StepForward,
 } from 'lucide-react';
+import { VectorscopeStageOverlay } from './VectorscopeStageOverlay';
 import { shouldUseProxyPlayback } from '../core/proxy';
 import { evaluateKeyframes } from '../core/keyframes';
 import {
@@ -45,10 +50,12 @@ import type {
 import {
   type MediaElementCache,
   renderProjectFrame,
+  summarizeClipGradeAndEffects,
 } from '../engine/compositor';
 import {
   computeScopesFromCanvas,
   drawScopeCanvas,
+  type ScopeFrameData,
   type ScopeViewMode,
 } from '../engine/scopes';
 import {
@@ -142,9 +149,23 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   const lastFrameNotifyRef = React.useRef(0);
   const stageSplitDragRef = React.useRef(false);
 
+  const stageCanvasAreaRef = React.useRef<HTMLDivElement>(null);
   const [showScopes, setShowScopes] = React.useState(false);
+  const [showVectorOverlay, setShowVectorOverlay] = React.useState(false);
+  const [vectorOverlayTick, setVectorOverlayTick] = React.useState(0);
+  const showVectorOverlayRef = React.useRef(showVectorOverlay);
+  showVectorOverlayRef.current = showVectorOverlay;
   const [scopeMode, setScopeMode] = React.useState<ScopeViewMode>('all');
+  const [scopeSource, setScopeSource] = React.useState<'after' | 'before'>('after');
+  const [scopeStats, setScopeStats] = React.useState<Pick<
+    ScopeFrameData,
+    'avgLumaPct' | 'shadowCrushPct' | 'highlightClipPct' | 'peakRPct' | 'peakGPct' | 'peakBPct'
+  > | null>(null);
   const [stageSplitPct, setStageSplitPct] = React.useState(50);
+  const [compareMode, setCompareMode] = React.useState<'vertical' | 'horizontal' | 'side-by-side'>('vertical');
+  const [compareBypass, setCompareBypass] = React.useState<'all' | 'color'>('all');
+  const [swapCompare, setSwapCompare] = React.useState(false);
+  const [bypassHold, setBypassHold] = React.useState(false);
   const [isFullscreen, setIsFullscreen] = React.useState(false);
   const [showTransformGizmo, setShowTransformGizmo] = React.useState(true);
   const [gizmoHud, setGizmoHud] = React.useState<{
@@ -168,11 +189,13 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
 
   const notifyFrameRendered = React.useCallback(
     (force = false) => {
-      if (!onPreviewFrameRendered) return;
       const now = performance.now();
       if (!force && isPlaying && now - lastFrameNotifyRef.current < 100) return;
       lastFrameNotifyRef.current = now;
-      onPreviewFrameRendered();
+      if (showVectorOverlayRef.current) {
+        setVectorOverlayTick((t) => t + 1);
+      }
+      onPreviewFrameRendered?.();
     },
     [onPreviewFrameRendered, isPlaying]
   );
@@ -246,8 +269,60 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     | null
   >(null);
 
-  const scopeConfigRef = React.useRef({ showScopes, scopeMode });
-  scopeConfigRef.current = { showScopes, scopeMode };
+  const updateScopesDisplay = React.useCallback(
+    (
+      overrideShow?: boolean,
+      overrideMode?: ScopeViewMode,
+      overrideSource?: 'after' | 'before'
+    ) => {
+      const activeShow = overrideShow ?? showScopes;
+      if (!activeShow || !scopeCanvasRef.current) return;
+      const activeMode = overrideMode ?? scopeMode;
+      const activeSource = overrideSource ?? scopeSource;
+      const src =
+        activeSource === 'before' &&
+        rawThumbCanvasRef.current &&
+        rawThumbCanvasRef.current.width > 0 &&
+        rawThumbCanvasRef.current.height > 0
+          ? rawThumbCanvasRef.current
+          : canvasRef.current;
+      if (!src || src.width === 0 || src.height === 0) return;
+      try {
+        const data = computeScopesFromCanvas(src);
+        if (!data) return;
+        drawScopeCanvas(scopeCanvasRef.current, data, activeMode);
+        setScopeStats((prev) => {
+          if (
+            prev &&
+            prev.avgLumaPct === data.avgLumaPct &&
+            prev.shadowCrushPct === data.shadowCrushPct &&
+            prev.highlightClipPct === data.highlightClipPct &&
+            prev.peakRPct === data.peakRPct &&
+            prev.peakGPct === data.peakGPct &&
+            prev.peakBPct === data.peakBPct
+          ) {
+            return prev;
+          }
+          return {
+            avgLumaPct: data.avgLumaPct,
+            shadowCrushPct: data.shadowCrushPct,
+            highlightClipPct: data.highlightClipPct,
+            peakRPct: data.peakRPct,
+            peakGPct: data.peakGPct,
+            peakBPct: data.peakBPct,
+          };
+        });
+      } catch {
+        // Ignore transient canvas read failures
+      }
+    },
+    [showScopes, scopeMode, scopeSource]
+  );
+
+  const scopeConfigRef = React.useRef({ showScopes, scopeMode, scopeSource });
+  scopeConfigRef.current = { showScopes, scopeMode, scopeSource };
+  const updateScopesDisplayRef = React.useRef(updateScopesDisplay);
+  updateScopesDisplayRef.current = updateScopesDisplay;
   const notifyFrameRenderedRef = React.useRef(notifyFrameRendered);
   notifyFrameRenderedRef.current = notifyFrameRendered;
 
@@ -361,9 +436,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       e.data.bitmap.close();
 
       const cfg = scopeConfigRef.current;
-      if (cfg.showScopes && scopeCanvasRef.current) {
-        const data = computeScopesFromCanvas(canvas);
-        if (data) drawScopeCanvas(scopeCanvasRef.current, data, cfg.scopeMode);
+      if (cfg.showScopes && cfg.scopeSource === 'after') {
+        updateScopesDisplayRef.current(true, cfg.scopeMode, 'after');
       }
       notifyFrameRenderedRef.current(false);
     };
@@ -376,15 +450,11 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     };
   }, []);
 
-  // Recompute scopes immediately when toggling Scopes panel or switching scope mode
+  // Recompute scopes immediately when toggling Scopes panel, mode, or Before/After source
   React.useEffect(() => {
     if (!showScopes) return;
-    const canvas = canvasRef.current;
-    const scopeCanvas = scopeCanvasRef.current;
-    if (!canvas || !scopeCanvas || canvas.width === 0 || canvas.height === 0) return;
-    const data = computeScopesFromCanvas(canvas);
-    if (data) drawScopeCanvas(scopeCanvas, data, scopeMode);
-  }, [showScopes, scopeMode]);
+    updateScopesDisplay(true, scopeMode, scopeSource);
+  }, [showScopes, scopeMode, scopeSource, updateScopesDisplay]);
 
   // Upload decoded image/video frames to OffscreenCanvas Worker and trigger composite
   React.useEffect(() => {
@@ -464,9 +534,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
           safeZone,
           proxyScale,
         });
-        if (showScopes && scopeCanvasRef.current) {
-          const data = computeScopesFromCanvas(canvas);
-          if (data) drawScopeCanvas(scopeCanvasRef.current, data, scopeMode);
+        if (showScopes && scopeSource === 'after') {
+          updateScopesDisplayRef.current(true, scopeMode, 'after');
         }
         notifyFrameRenderedRef.current(false);
       }
@@ -501,14 +570,11 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       }
     }
 
-    if (showScopes && scopeCanvasRef.current) {
-      const data = computeScopesFromCanvas(canvas);
-      if (data) {
-        drawScopeCanvas(scopeCanvasRef.current, data, scopeMode);
-      }
+    if (showScopes && scopeSource === 'after') {
+      updateScopesDisplayRef.current(true, scopeMode, 'after');
     }
     notifyFrameRenderedRef.current(false);
-  }, [project, playheadMs, safeZone, mediaCache, mediaTick, workspaceMode, showScopes, scopeMode, proxyScale]);
+  }, [project, playheadMs, safeZone, mediaCache, mediaTick, workspaceMode, showScopes, scopeMode, scopeSource, proxyScale]);
 
   // Keep raw ungraded snapshot updated for live LUT grid previews & main-stage Before/After wipe
   React.useEffect(() => {
@@ -529,6 +595,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         safeZone: 'none',
         proxyScale: 0.5,
         bypassColorGrade: true,
+        bypassEffects: true,
       });
     }
 
@@ -547,8 +614,12 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
           safeZone: 'none',
           proxyScale,
           bypassColorGrade: true,
+          bypassEffects: compareBypass === 'all',
         });
       }
+    }
+    if (showScopes && scopeSource === 'before') {
+      updateScopesDisplayRef.current(true, scopeMode, 'before');
     }
     notifyFrameRenderedRef.current(false);
   }, [
@@ -557,6 +628,11 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     mediaCache,
     mediaTick,
     stageCompareEnabled,
+    compareMode,
+    compareBypass,
+    showScopes,
+    scopeMode,
+    scopeSource,
     proxyScale,
     externalRawCanvasRef,
   ]);
@@ -652,7 +728,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
               data-testid="toggle-stage-compare-btn"
               onClick={onToggleStageCompare}
               aria-pressed={stageCompareEnabled}
-              title="Toggle Before / After color grade wipe on preview canvas"
+              title="Toggle A/B split-screen wipe: Original vs. Color, LUTs & FX (\)"
               className={`h-6 px-2 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
                 stageCompareEnabled
                   ? 'border-amber-500 text-amber-500 bg-amber-500/10'
@@ -660,9 +736,25 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
               }`}
             >
               <Columns2 className="w-3 h-3" />
-              <span>Compare</span>
+              <span>A/B Wipe</span>
             </button>
           )}
+
+          <button
+            type="button"
+            data-testid="toggle-vectorscope-overlay-btn"
+            onClick={() => setShowVectorOverlay((v) => !v)}
+            aria-pressed={showVectorOverlay}
+            title="Toggle floating Vectorscope Color Wheel overlay on Preview Stage"
+            className={`h-6 px-2 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
+              showVectorOverlay
+                ? 'border-amber-500 text-amber-500 bg-amber-500/10'
+                : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+            }`}
+          >
+            <CircleDot className="w-3 h-3" />
+            <span>Vector</span>
+          </button>
 
           <button
             type="button"
@@ -682,80 +774,411 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       </div>
 
       {/* Main Canvas Stage + Optional Scopes Side-Panel */}
-      <div className="flex-1 min-h-0 flex items-center justify-center p-4 gap-3 overflow-hidden relative">
+      <div
+        ref={stageCanvasAreaRef}
+        className="flex-1 min-h-0 flex items-center justify-center p-4 gap-3 overflow-hidden relative"
+      >
         <div
-          className="relative flex items-center justify-center max-w-full max-h-full rounded-md overflow-hidden border border-zinc-300 dark:border-zinc-800 bg-black shadow-lg"
+          className={`relative max-w-full max-h-full rounded-md overflow-hidden border border-zinc-300 dark:border-zinc-800 bg-black shadow-lg ${
+            stageCompareEnabled && compareMode === 'side-by-side'
+              ? 'grid grid-cols-2 gap-px bg-zinc-800'
+              : 'flex items-center justify-center'
+          }`}
           style={{
-            aspectRatio: `${project.settings.width} / ${project.settings.height}`,
-            height: '100%',
-            width: 'auto',
+            aspectRatio:
+              stageCompareEnabled && compareMode === 'side-by-side'
+                ? `${project.settings.width * 2} / ${project.settings.height}`
+                : `${project.settings.width} / ${project.settings.height}`,
+            height: stageCompareEnabled && compareMode === 'side-by-side' ? 'auto' : '100%',
+            width: stageCompareEnabled && compareMode === 'side-by-side' ? '100%' : 'auto',
           }}
         >
           <canvas
             ref={canvasRef}
             data-testid="preview-canvas"
-            className="w-full h-full object-contain block"
+            className={`w-full h-full object-contain block bg-black ${
+              stageCompareEnabled && compareMode === 'side-by-side'
+                ? swapCompare
+                  ? 'order-1'
+                  : 'order-2'
+                : ''
+            }`}
           />
 
-          {/* Main Stage Before / After Split Wipe Overlay */}
-          {stageCompareEnabled && (
-            <div
-              data-testid="stage-compare-overlay"
-              className="absolute inset-0 select-none touch-none cursor-ew-resize"
-              onPointerDown={(e) => {
-                stageSplitDragRef.current = true;
-                e.currentTarget.setPointerCapture(e.pointerId);
-                const rect = e.currentTarget.getBoundingClientRect();
-                if (rect.width > 0) {
-                  setStageSplitPct(
-                    Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100))
-                  );
-                }
-              }}
-              onPointerMove={(e) => {
-                if (!stageSplitDragRef.current) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                if (rect.width > 0) {
-                  setStageSplitPct(
-                    Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100))
-                  );
-                }
-              }}
-              onPointerUp={(e) => {
-                if (stageSplitDragRef.current) {
-                  stageSplitDragRef.current = false;
-                  try {
-                    e.currentTarget.releasePointerCapture(e.pointerId);
-                  } catch {
-                    // ignore
-                  }
-                }
-              }}
-              onPointerCancel={() => {
-                stageSplitDragRef.current = false;
-              }}
-            >
-              <canvas
-                ref={rawOverlayCanvasRef}
-                className="w-full h-full object-contain block pointer-events-none"
-                style={{ clipPath: `inset(0 ${100 - stageSplitPct}% 0 0)` }}
-              />
-              <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-black/75 border border-white/10 text-[10px] font-mono-tabular text-zinc-200 pointer-events-none">
-                Before (Raw)
-              </span>
-              <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded bg-black/75 border border-amber-500/40 text-[10px] font-mono-tabular text-amber-400 pointer-events-none">
-                After (Graded)
-              </span>
-              <div
-                className="absolute top-0 bottom-0 w-0.5 bg-amber-400 shadow pointer-events-none"
-                style={{ left: `${stageSplitPct}%` }}
-              >
-                <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-6 h-6 rounded-sm bg-amber-500 border border-zinc-950 flex items-center justify-center text-[11px] font-bold text-zinc-950 shadow-md">
-                  ↔
+          {/* Main Stage Before / After Compare Overlay & Side-by-Side Raw Panel */}
+          {stageCompareEnabled && (() => {
+            const visibleTrackIds = new Set(
+              project.tracks
+                .filter((t) => t.kind !== 'audio' && !t.muted)
+                .map((t) => t.id)
+            );
+            let lutCount = 0;
+            let fxCount = 0;
+            let hasColor = false;
+            for (const c of project.clips) {
+              if (!visibleTrackIds.has(c.trackId)) continue;
+              if (playheadMs < c.startMs || playheadMs > c.startMs + c.durationMs) continue;
+              const sum = summarizeClipGradeAndEffects(c);
+              if (sum.hasLut) lutCount++;
+              if (sum.hasColorAdjust) hasColor = true;
+              fxCount += sum.activeEffectCount;
+            }
+            const bParts: string[] = [];
+            if (hasColor) bParts.push('Color');
+            if (lutCount > 0) bParts.push(lutCount === 1 ? 'LUT' : `${lutCount} LUTs`);
+            if (compareBypass === 'all' && fxCount > 0) bParts.push(`${fxCount} FX`);
+            const bBadgeText =
+              bParts.length > 0
+                ? `B · ${bParts.join(' + ')}`
+                : compareBypass === 'all'
+                  ? 'B · Graded + FX'
+                  : 'B · Graded';
+            const aBadgeText =
+              compareBypass === 'all' ? 'A · Original' : 'A · Raw Color';
+
+            return (
+            <>
+              {compareMode === 'side-by-side' ? (
+                <div
+                  data-testid="stage-compare-overlay"
+                  className={`relative w-full h-full bg-black overflow-hidden ${
+                    swapCompare ? 'order-2' : 'order-1'
+                  }`}
+                >
+                  <canvas
+                    ref={rawOverlayCanvasRef}
+                    className="w-full h-full object-contain block pointer-events-none"
+                  />
+                  <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-black/75 border border-white/15 text-[10px] font-mono-tabular text-zinc-200 pointer-events-none">
+                    {aBadgeText}
+                  </span>
                 </div>
+              ) : (
+                <div
+                  data-testid="stage-compare-overlay"
+                  role="slider"
+                  tabIndex={0}
+                  aria-label={
+                    compareMode === 'horizontal'
+                      ? 'Before and after horizontal wipe position'
+                      : 'Before and after vertical wipe position'
+                  }
+                  aria-orientation={compareMode === 'horizontal' ? 'vertical' : 'horizontal'}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(stageSplitPct)}
+                  className={`absolute inset-0 select-none touch-none focus:outline-none focus:ring-2 focus:ring-amber-500/60 ${
+                    bypassHold
+                      ? 'cursor-default'
+                      : compareMode === 'horizontal'
+                        ? 'cursor-ns-resize'
+                        : 'cursor-ew-resize'
+                  }`}
+                  onDoubleClick={() => setStageSplitPct(50)}
+                  onKeyDown={(e) => {
+                    const step = e.shiftKey ? 10 : 2;
+                    if (compareMode === 'horizontal') {
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setStageSplitPct((v) => Math.max(0, v - step));
+                      } else if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setStageSplitPct((v) => Math.min(100, v + step));
+                      }
+                    } else {
+                      if (e.key === 'ArrowLeft') {
+                        e.preventDefault();
+                        setStageSplitPct((v) => Math.max(0, v - step));
+                      } else if (e.key === 'ArrowRight') {
+                        e.preventDefault();
+                        setStageSplitPct((v) => Math.min(100, v + step));
+                      }
+                    }
+                    if (e.key === 'Home') {
+                      e.preventDefault();
+                      setStageSplitPct(0);
+                    } else if (e.key === 'End') {
+                      e.preventDefault();
+                      setStageSplitPct(100);
+                    } else if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setStageSplitPct(50);
+                    }
+                  }}
+                  onPointerDown={(e) => {
+                    if (bypassHold) return;
+                    stageSplitDragRef.current = true;
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    if (compareMode === 'horizontal' && rect.height > 0) {
+                      setStageSplitPct(
+                        Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100))
+                      );
+                    } else if (rect.width > 0) {
+                      setStageSplitPct(
+                        Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100))
+                      );
+                    }
+                  }}
+                  onPointerMove={(e) => {
+                    if (!stageSplitDragRef.current) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    if (compareMode === 'horizontal' && rect.height > 0) {
+                      setStageSplitPct(
+                        Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100))
+                      );
+                    } else if (rect.width > 0) {
+                      setStageSplitPct(
+                        Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100))
+                      );
+                    }
+                  }}
+                  onPointerUp={(e) => {
+                    if (stageSplitDragRef.current) {
+                      stageSplitDragRef.current = false;
+                      try {
+                        e.currentTarget.releasePointerCapture(e.pointerId);
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }}
+                  onPointerCancel={() => {
+                    stageSplitDragRef.current = false;
+                  }}
+                >
+                  <canvas
+                    ref={rawOverlayCanvasRef}
+                    className="w-full h-full object-contain block pointer-events-none"
+                    style={{
+                      clipPath: bypassHold
+                        ? 'none'
+                        : compareMode === 'horizontal'
+                          ? swapCompare
+                            ? `inset(${stageSplitPct}% 0 0 0)`
+                            : `inset(0 0 ${100 - stageSplitPct}% 0)`
+                          : swapCompare
+                            ? `inset(0 0 0 ${stageSplitPct}%)`
+                            : `inset(0 ${100 - stageSplitPct}% 0 0)`,
+                    }}
+                  />
+
+                  {bypassHold ? (
+                    <span className="absolute top-2.5 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded bg-amber-500 text-zinc-950 text-[10px] font-mono-tabular font-bold shadow pointer-events-none">
+                      {compareBypass === 'all' ? 'ORIGINAL BYPASS (NO LUT/FX)' : 'RAW COLOR BYPASS'}
+                    </span>
+                  ) : compareMode === 'horizontal' ? (
+                    <>
+                      <span
+                        className={`absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-black/75 border text-[10px] font-mono-tabular pointer-events-none ${
+                          swapCompare
+                            ? 'border-amber-500/40 text-amber-400'
+                            : 'border-white/15 text-zinc-200'
+                        }`}
+                      >
+                        {swapCompare ? bBadgeText : aBadgeText}
+                      </span>
+                      <span
+                        className={`absolute bottom-12 left-2.5 px-2 py-0.5 rounded bg-black/75 border text-[10px] font-mono-tabular pointer-events-none ${
+                          swapCompare
+                            ? 'border-white/15 text-zinc-200'
+                            : 'border-amber-500/40 text-amber-400'
+                        }`}
+                      >
+                        {swapCompare ? aBadgeText : bBadgeText}
+                      </span>
+                      <div
+                        className="absolute left-0 right-0 h-[3px] -translate-y-1/2 bg-black/60 pointer-events-none flex items-center"
+                        style={{ top: `${stageSplitPct}%` }}
+                      >
+                        <div className="w-full h-px bg-amber-400 shadow" />
+                        <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-amber-500 border-2 border-zinc-950 flex items-center justify-center text-xs font-bold text-zinc-950 shadow-lg ring-1 ring-white/40">
+                          ↕
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <span
+                        className={`absolute top-2.5 left-2.5 px-2 py-0.5 rounded bg-black/75 border text-[10px] font-mono-tabular pointer-events-none ${
+                          swapCompare
+                            ? 'border-amber-500/40 text-amber-400'
+                            : 'border-white/15 text-zinc-200'
+                        }`}
+                      >
+                        {swapCompare ? bBadgeText : aBadgeText}
+                      </span>
+                      <span
+                        className={`absolute top-2.5 right-2.5 px-2 py-0.5 rounded bg-black/75 border text-[10px] font-mono-tabular pointer-events-none ${
+                          swapCompare
+                            ? 'border-white/15 text-zinc-200'
+                            : 'border-amber-500/40 text-amber-400'
+                        }`}
+                      >
+                        {swapCompare ? aBadgeText : bBadgeText}
+                      </span>
+                      <div
+                        className="absolute top-0 bottom-0 w-[3px] -translate-x-1/2 bg-black/60 pointer-events-none flex justify-center"
+                        style={{ left: `${stageSplitPct}%` }}
+                      >
+                        <div className="h-full w-px bg-amber-400 shadow" />
+                        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-amber-500 border-2 border-zinc-950 flex items-center justify-center text-xs font-bold text-zinc-950 shadow-lg ring-1 ring-white/40">
+                          ↔
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* Side-by-Side Graded Badge */}
+              {compareMode === 'side-by-side' && (
+                <span
+                  className={`absolute top-2.5 px-2 py-0.5 rounded bg-black/75 border border-amber-500/40 text-[10px] font-mono-tabular text-amber-400 pointer-events-none z-10 ${
+                    swapCompare ? 'left-2.5' : 'right-2.5'
+                  }`}
+                >
+                  {bBadgeText}
+                </span>
+              )}
+
+              {/* Floating Compare Mode Control Bar */}
+              <div
+                data-testid="stage-compare-toolbar"
+                onPointerDown={(e) => e.stopPropagation()}
+                className="absolute bottom-2.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 px-1.5 py-1 rounded-md bg-zinc-950/90 border border-white/15 shadow-lg backdrop-blur-sm text-[10px] font-mono-tabular cb-panel-fade-in"
+              >
+                <button
+                  type="button"
+                  data-testid="compare-mode-vertical"
+                  aria-pressed={compareMode === 'vertical'}
+                  onClick={() => setCompareMode('vertical')}
+                  title="Vertical split wipe (drag left/right)"
+                  className={`px-1.5 py-0.5 rounded flex items-center gap-1 transition-colors ${
+                    compareMode === 'vertical'
+                      ? 'bg-amber-500 text-zinc-950 font-semibold'
+                      : 'text-zinc-300 hover:bg-white/10'
+                  }`}
+                >
+                  <Columns2 className="w-3 h-3" />
+                  <span>V</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="compare-mode-horizontal"
+                  aria-pressed={compareMode === 'horizontal'}
+                  onClick={() => setCompareMode('horizontal')}
+                  title="Horizontal split wipe (drag up/down)"
+                  className={`px-1.5 py-0.5 rounded flex items-center gap-1 transition-colors ${
+                    compareMode === 'horizontal'
+                      ? 'bg-amber-500 text-zinc-950 font-semibold'
+                      : 'text-zinc-300 hover:bg-white/10'
+                  }`}
+                >
+                  <Rows2 className="w-3 h-3" />
+                  <span>H</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="compare-mode-side-by-side"
+                  aria-pressed={compareMode === 'side-by-side'}
+                  onClick={() => setCompareMode('side-by-side')}
+                  title="Side-by-side full frame comparison"
+                  className={`px-1.5 py-0.5 rounded transition-colors whitespace-nowrap ${
+                    compareMode === 'side-by-side'
+                      ? 'bg-amber-500 text-zinc-950 font-semibold'
+                      : 'text-zinc-300 hover:bg-white/10'
+                  }`}
+                >
+                  2-Up
+                </button>
+
+                <span className="w-px h-3.5 bg-white/15 mx-0.5" aria-hidden="true" />
+
+                <button
+                  type="button"
+                  data-testid="compare-bypass-all"
+                  aria-pressed={compareBypass === 'all'}
+                  onClick={() => setCompareBypass('all')}
+                  title="Contrast original video against Color, LUTs, and active Effects"
+                  className={`px-1.5 py-0.5 rounded transition-colors whitespace-nowrap ${
+                    compareBypass === 'all'
+                      ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40 font-semibold'
+                      : 'text-zinc-300 hover:bg-white/10'
+                  }`}
+                >
+                  LUT+FX
+                </button>
+                <button
+                  type="button"
+                  data-testid="compare-bypass-color"
+                  aria-pressed={compareBypass === 'color'}
+                  onClick={() => setCompareBypass('color')}
+                  title="Contrast raw color against Color & LUTs only (keep effects)"
+                  className={`px-1.5 py-0.5 rounded transition-colors whitespace-nowrap ${
+                    compareBypass === 'color'
+                      ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40 font-semibold'
+                      : 'text-zinc-300 hover:bg-white/10'
+                  }`}
+                >
+                  Color
+                </button>
+
+                <span className="w-px h-3.5 bg-white/15 mx-0.5" aria-hidden="true" />
+
+                <button
+                  type="button"
+                  data-testid="compare-swap-btn"
+                  aria-pressed={swapCompare}
+                  onClick={() => setSwapCompare((v) => !v)}
+                  title="Swap A and B sides"
+                  className={`px-1.5 py-0.5 rounded flex items-center gap-1 transition-colors ${
+                    swapCompare
+                      ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
+                      : 'text-zinc-300 hover:bg-white/10'
+                  }`}
+                >
+                  <ArrowLeftRight className="w-3 h-3" />
+                  <span>Swap</span>
+                </button>
+
+                {compareMode !== 'side-by-side' && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="compare-hold-raw-btn"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        setBypassHold(true);
+                      }}
+                      onPointerUp={() => setBypassHold(false)}
+                      onPointerLeave={() => setBypassHold(false)}
+                      onPointerCancel={() => setBypassHold(false)}
+                      title="Hold to view full original feed"
+                      className={`px-1.5 py-0.5 rounded flex items-center gap-1 transition-colors whitespace-nowrap ${
+                        bypassHold
+                          ? 'bg-amber-500 text-zinc-950 font-semibold'
+                          : 'text-zinc-300 hover:bg-white/10'
+                      }`}
+                    >
+                      <Eye className="w-3 h-3" />
+                      <span>Hold A</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="compare-split-reset"
+                      onClick={() => setStageSplitPct(50)}
+                      title="Click or double-click frame to reset split to 50%"
+                      className="px-1.5 py-0.5 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/10"
+                    >
+                      {Math.round(stageSplitPct)}%
+                    </button>
+                  </>
+                )}
               </div>
-            </div>
-          )}
+            </>
+            );
+          })()}
 
           {/* Interactive On-Canvas Transform & Text Gizmo Overlay */}
           {!isPlaying && !isMaskEditing && !stageCompareEnabled && showTransformGizmo && (
@@ -1469,23 +1892,28 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         {showScopes && (
           <aside
             aria-label="Real-time video scopes"
-            className="w-64 shrink-0 h-full max-h-[340px] rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2 flex flex-col gap-1.5"
+            className={`${
+              scopeMode === 'quad' ? 'w-96 max-h-[420px]' : 'w-64 max-h-[390px]'
+            } shrink-0 h-full rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2 flex flex-col gap-1.5 cb-panel-fade-in hc-surface hc-border`}
           >
             <div className="flex items-center justify-between gap-0.5">
               {(
                 [
                   ['all', 'All'],
-                  ['histogram', 'Hist'],
+                  ['quad', 'Quad'],
                   ['parade', 'Parade'],
-                  ['vectorscope', 'Vector'],
                   ['waveform', 'Wave'],
+                  ['histogram', 'Hist'],
+                  ['vectorscope', 'Vec'],
                 ] as const
               ).map(([mode, label]) => (
                 <button
                   key={mode}
                   type="button"
+                  data-testid={`scope-mode-${mode}`}
+                  aria-pressed={scopeMode === mode}
                   onClick={() => setScopeMode(mode)}
-                  className={`flex-1 py-1 text-[10px] font-medium rounded ${
+                  className={`flex-1 py-1 text-[10px] font-medium rounded transition-colors ${
                     scopeMode === mode
                       ? 'bg-amber-500 text-zinc-950 font-semibold'
                       : 'text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800'
@@ -1495,14 +1923,100 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
                 </button>
               ))}
             </div>
+
+            <div className="flex items-center justify-between gap-1 text-[9px]">
+              <span className="text-zinc-500 font-medium uppercase tracking-wider px-0.5">
+                Signal Source
+              </span>
+              <div className="inline-flex rounded border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+                <button
+                  type="button"
+                  data-testid="scopes-source-after"
+                  aria-pressed={scopeSource === 'after'}
+                  onClick={() => setScopeSource('after')}
+                  className={`px-1.5 py-0.5 font-medium transition-colors ${
+                    scopeSource === 'after'
+                      ? 'bg-amber-500 text-zinc-950 font-semibold'
+                      : 'text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  After
+                </button>
+                <button
+                  type="button"
+                  data-testid="scopes-source-before"
+                  aria-pressed={scopeSource === 'before'}
+                  onClick={() => setScopeSource('before')}
+                  className={`px-1.5 py-0.5 font-medium transition-colors ${
+                    scopeSource === 'before'
+                      ? 'bg-amber-500 text-zinc-950 font-semibold'
+                      : 'text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                  }`}
+                >
+                  Before
+                </button>
+              </div>
+            </div>
+
             <canvas
               ref={scopeCanvasRef}
-              width={240}
-              height={scopeMode === 'all' ? 280 : 190}
+              width={scopeMode === 'quad' ? 380 : 240}
+              height={scopeMode === 'quad' ? 270 : scopeMode === 'all' ? 290 : 190}
               data-testid="scopes-canvas"
-              className="w-full flex-1 rounded bg-zinc-950 border border-zinc-800"
+              className="w-full flex-1 min-h-0 rounded bg-zinc-950 border border-zinc-800"
             />
+
+            <div className="grid grid-cols-3 gap-1 pt-0.5 text-[10px] font-mono-tabular border-t border-zinc-200 dark:border-zinc-800">
+              <div className="flex flex-col">
+                <span className="text-[9px] text-zinc-500 font-sans">Avg Luma</span>
+                <span className="text-zinc-800 dark:text-zinc-200">
+                  {scopeStats ? `${scopeStats.avgLumaPct}%` : '—'}
+                </span>
+              </div>
+              <div className="flex flex-col text-center">
+                <span className="text-[9px] text-zinc-500 font-sans">Crush</span>
+                <span
+                  className={
+                    scopeStats && scopeStats.shadowCrushPct > 1
+                      ? 'text-amber-500 font-semibold'
+                      : 'text-zinc-800 dark:text-zinc-200'
+                  }
+                >
+                  {scopeStats ? `${scopeStats.shadowCrushPct}%` : '—'}
+                </span>
+              </div>
+              <div className="flex flex-col text-right">
+                <span className="text-[9px] text-zinc-500 font-sans">Clip</span>
+                <span
+                  className={
+                    scopeStats && scopeStats.highlightClipPct > 1
+                      ? 'text-rose-500 font-semibold'
+                      : 'text-zinc-800 dark:text-zinc-200'
+                  }
+                >
+                  {scopeStats ? `${scopeStats.highlightClipPct}%` : '—'}
+                </span>
+              </div>
+            </div>
+
+            {scopeMode === 'parade' && scopeStats && (
+              <div className="flex items-center justify-between text-[9px] font-mono-tabular px-0.5 text-zinc-500">
+                <span className="text-rose-400">R peak {scopeStats.peakRPct}%</span>
+                <span className="text-emerald-400">G peak {scopeStats.peakGPct}%</span>
+                <span className="text-sky-400">B peak {scopeStats.peakBPct}%</span>
+              </div>
+            )}
           </aside>
+        )}
+
+        {showVectorOverlay && (
+          <VectorscopeStageOverlay
+            previewCanvasRef={canvasRef}
+            rawCanvasRef={rawThumbCanvasRef}
+            boundsRef={stageCanvasAreaRef}
+            frameTick={vectorOverlayTick}
+            onClose={() => setShowVectorOverlay(false)}
+          />
         )}
       </div>
 

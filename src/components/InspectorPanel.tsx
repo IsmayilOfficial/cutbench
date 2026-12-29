@@ -1994,6 +1994,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <div className="space-y-3 cb-tab-stagger">
             <VectorscopeInspector
               previewCanvasRef={previewCanvasRef}
+              rawCanvasRef={rawThumbCanvasRef}
               previewFrameTick={previewFrameTick}
             />
             <div className="flex items-center justify-between pt-1">

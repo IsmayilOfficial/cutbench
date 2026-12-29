@@ -121,17 +121,27 @@ function applyChromaOrMatte(
   return srcCanvas;
 }
 
-function buildFilterString(clip: TimelineClip, bypassColorGrade = false): string {
+export function buildFilterString(
+  clip: TimelineClip,
+  bypassColorGrade = false,
+  bypassEffects = false
+): string {
   const { exposure, contrast, saturation, temperature, tint, highlights, shadows } = clip.color;
 
-  const blurFx = clip.effects.find((f) => f.kind === 'blur' && f.enabled);
-  const blurVal = evaluateKeyframes(
-    clip.keyframes.blur,
-    0,
-    blurFx ? blurFx.intensity * 10 : 0
-  );
+  const blurFx = !bypassEffects
+    ? clip.effects.find((f) => f.kind === 'blur' && f.enabled)
+    : undefined;
+  const blurVal = !bypassEffects
+    ? evaluateKeyframes(
+        clip.keyframes.blur,
+        0,
+        blurFx ? blurFx.intensity * 10 : 0
+      )
+    : 0;
 
-  const glowFx = clip.effects.find((f) => f.kind === 'glow' && f.enabled);
+  const glowFx = !bypassEffects
+    ? clip.effects.find((f) => f.kind === 'glow' && f.enabled)
+    : undefined;
   const glowBoost = glowFx ? 1 + glowFx.intensity * 0.25 : 1;
 
   const parts: string[] = [];
@@ -160,6 +170,36 @@ function buildFilterString(clip: TimelineClip, bypassColorGrade = false): string
   return parts.length > 0 ? parts.join(' ') : 'none';
 }
 
+export function summarizeClipGradeAndEffects(clip: TimelineClip): {
+  hasColorAdjust: boolean;
+  hasLut: boolean;
+  activeEffectCount: number;
+} {
+  const c = clip.color;
+  const hasWheel = (w?: { r: number; g: number; b: number; luma: number }) =>
+    Boolean(
+      w &&
+        (Math.abs(w.r) > 0.001 ||
+          Math.abs(w.g) > 0.001 ||
+          Math.abs(w.b) > 0.001 ||
+          Math.abs(w.luma) > 0.001)
+    );
+  const hasColorAdjust =
+    Math.abs(c.exposure) > 0 ||
+    Math.abs(c.contrast) > 0 ||
+    Math.abs(c.saturation) > 0 ||
+    Math.abs(c.temperature) > 0 ||
+    Math.abs(c.tint) > 0 ||
+    Math.abs(c.highlights) > 0 ||
+    Math.abs(c.shadows) > 0 ||
+    hasWheel(c.lift) ||
+    hasWheel(c.gamma) ||
+    hasWheel(c.gain);
+  const hasLut = Boolean(c.lutId || c.customLutTable || c.customLutTint);
+  const activeEffectCount = clip.effects.filter((f) => f.enabled).length;
+  return { hasColorAdjust, hasLut, activeEffectCount };
+}
+
 interface TransitionRenderOverride {
   kind: TransitionKind;
   progress: number;
@@ -181,7 +221,8 @@ function renderClipVisual(
   skipMotionBlur = false,
   projectWidth = width,
   bypassColorGrade = false,
-  fullResColorGrade = false
+  fullResColorGrade = false,
+  bypassEffects = false
 ): void {
   const localTimeMs = Math.max(0, timeMs - clip.startMs);
   const sourceTimeMs = mapTimelineToSourceMs(clip, localTimeMs);
@@ -223,7 +264,9 @@ function renderClipVisual(
   if (opacity <= 0.001) return;
 
   // Shake & Glitch FX offsets
-  const shakeFx = clip.effects.find((f) => f.kind === 'shake' && f.enabled);
+  const shakeFx = !bypassEffects
+    ? clip.effects.find((f) => f.kind === 'shake' && f.enabled)
+    : undefined;
   const shakeX = shakeFx
     ? Math.sin(localTimeMs * 0.045) * 14 * shakeFx.intensity
     : 0;
@@ -234,7 +277,7 @@ function renderClipVisual(
   const cx = width * 0.5 + xNorm * width + transitionState.offsetX + shakeX;
   const cy = height * 0.5 + yNorm * height + transitionState.offsetY + shakeY;
 
-  if (!skipMotionBlur) {
+  if (!skipMotionBlur && !bypassEffects) {
     const motionBlurFx = clip.effects.find((f) => f.kind === 'motion-blur' && f.enabled);
     if (motionBlurFx && motionBlurFx.intensity > 0) {
       const motionVec = computeKeyframeMotionVector(
@@ -281,7 +324,8 @@ function renderClipVisual(
             true,
             projectWidth,
             bypassColorGrade,
-            fullResColorGrade
+            fullResColorGrade,
+            bypassEffects
           );
 
           accumCtx.clearRect(0, 0, width, height);
@@ -401,7 +445,8 @@ function renderClipVisual(
           true,
           projectWidth,
           bypassColorGrade,
-          fullResColorGrade
+          fullResColorGrade,
+          bypassEffects
         );
 
         aCtx.clearRect(0, 0, width, height);
@@ -487,7 +532,7 @@ function renderClipVisual(
   }
 
   // Video / Image source draw
-  const filterStr = buildFilterString(clip, bypassColorGrade);
+  const filterStr = buildFilterString(clip, bypassColorGrade, bypassEffects);
   const needsPixelGrade = !bypassColorGrade && hasPixelColorGrade(clip.color);
 
   const proxyVideoEl = useProxy && asset ? cache.proxyVideos.get(asset.id) : undefined;
@@ -598,45 +643,47 @@ function renderClipVisual(
 
   ctx.filter = 'none';
 
-  // Glitch scanlines FX
-  const glitchFx = clip.effects.find((f) => f.kind === 'glitch' && f.enabled);
-  if (glitchFx) {
-    const bars = 6;
-    for (let i = 0; i < bars; i++) {
-      const gy = -height / 2 + ((localTimeMs * 0.37 + i * 113) % height);
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(56, 189, 248, 0.22)' : 'rgba(244, 63, 94, 0.22)';
-      ctx.fillRect(-width / 2, gy, width, 6 * glitchFx.intensity + 2);
+  if (!bypassEffects) {
+    // Glitch scanlines FX
+    const glitchFx = clip.effects.find((f) => f.kind === 'glitch' && f.enabled);
+    if (glitchFx) {
+      const bars = 6;
+      for (let i = 0; i < bars; i++) {
+        const gy = -height / 2 + ((localTimeMs * 0.37 + i * 113) % height);
+        ctx.fillStyle = i % 2 === 0 ? 'rgba(56, 189, 248, 0.22)' : 'rgba(244, 63, 94, 0.22)';
+        ctx.fillRect(-width / 2, gy, width, 6 * glitchFx.intensity + 2);
+      }
     }
-  }
 
-  // Duotone FX
-  const duotoneFx = clip.effects.find((f) => f.kind === 'duotone' && f.enabled);
-  if (duotoneFx) {
-    ctx.fillStyle = `rgba(245, 158, 11, ${(0.28 * duotoneFx.intensity).toFixed(2)})`;
-    ctx.globalCompositeOperation = 'color';
-    ctx.fillRect(-width / 2, -height / 2, width, height);
-    ctx.globalCompositeOperation = 'source-over';
-  }
-
-  // Film grain FX
-  const grainFx = clip.effects.find((f) => f.kind === 'grain' && f.enabled);
-  if (grainFx) {
-    ctx.fillStyle = `rgba(255,255,255,${(0.05 * grainFx.intensity).toFixed(3)})`;
-    for (let i = 0; i < 65; i++) {
-      const gx = ((Math.sin(i * 91.7 + localTimeMs * 0.05) + 1) * 0.5 - 0.5) * width;
-      const gy = ((Math.cos(i * 47.3 + localTimeMs * 0.03) + 1) * 0.5 - 0.5) * height;
-      ctx.fillRect(gx, gy, 2, 2);
+    // Duotone FX
+    const duotoneFx = clip.effects.find((f) => f.kind === 'duotone' && f.enabled);
+    if (duotoneFx) {
+      ctx.fillStyle = `rgba(245, 158, 11, ${(0.28 * duotoneFx.intensity).toFixed(2)})`;
+      ctx.globalCompositeOperation = 'color';
+      ctx.fillRect(-width / 2, -height / 2, width, height);
+      ctx.globalCompositeOperation = 'source-over';
     }
-  }
 
-  // Vignette FX
-  const vigFx = clip.effects.find((f) => f.kind === 'vignette' && f.enabled);
-  if (vigFx) {
-    const vGrad = ctx.createRadialGradient(0, 0, width * 0.22, 0, 0, width * 0.65);
-    vGrad.addColorStop(0, 'rgba(0,0,0,0)');
-    vGrad.addColorStop(1, `rgba(0,0,0,${(0.75 * vigFx.intensity).toFixed(2)})`);
-    ctx.fillStyle = vGrad;
-    ctx.fillRect(-width / 2, -height / 2, width, height);
+    // Film grain FX
+    const grainFx = clip.effects.find((f) => f.kind === 'grain' && f.enabled);
+    if (grainFx) {
+      ctx.fillStyle = `rgba(255,255,255,${(0.05 * grainFx.intensity).toFixed(3)})`;
+      for (let i = 0; i < 65; i++) {
+        const gx = ((Math.sin(i * 91.7 + localTimeMs * 0.05) + 1) * 0.5 - 0.5) * width;
+        const gy = ((Math.cos(i * 47.3 + localTimeMs * 0.03) + 1) * 0.5 - 0.5) * height;
+        ctx.fillRect(gx, gy, 2, 2);
+      }
+    }
+
+    // Vignette FX
+    const vigFx = clip.effects.find((f) => f.kind === 'vignette' && f.enabled);
+    if (vigFx) {
+      const vGrad = ctx.createRadialGradient(0, 0, width * 0.22, 0, 0, width * 0.65);
+      vGrad.addColorStop(0, 'rgba(0,0,0,0)');
+      vGrad.addColorStop(1, `rgba(0,0,0,${(0.75 * vigFx.intensity).toFixed(2)})`);
+      ctx.fillStyle = vGrad;
+      ctx.fillRect(-width / 2, -height / 2, width, height);
+    }
   }
 
   ctx.restore();
@@ -694,6 +741,7 @@ export function renderProjectFrame(
     proxyScale?: number;
     preferOriginalSource?: boolean;
     bypassColorGrade?: boolean;
+    bypassEffects?: boolean;
   }
 ): void {
   const { width, height } = ctx.canvas;
@@ -743,6 +791,7 @@ export function renderProjectFrame(
       if (suppressedAsOutgoing.has(clip.id)) continue;
 
       if (track.kind === 'adjustment') {
+        if (options.bypassEffects) continue;
         // Adjustment layer applies global color grade/vignette pass
         const vig = clip.effects.find((f) => f.kind === 'vignette' && f.enabled);
         if (vig) {
@@ -796,7 +845,8 @@ export function renderProjectFrame(
           false,
           project.settings.width,
           Boolean(options.bypassColorGrade),
-          Boolean(options.preferOriginalSource)
+          Boolean(options.preferOriginalSource),
+          Boolean(options.bypassEffects)
         );
       }
 
@@ -831,7 +881,8 @@ export function renderProjectFrame(
               false,
               project.settings.width,
               Boolean(options.bypassColorGrade),
-              Boolean(options.preferOriginalSource)
+              Boolean(options.preferOriginalSource),
+              Boolean(options.bypassEffects)
             );
           }
         }
@@ -857,7 +908,8 @@ export function renderProjectFrame(
           false,
           project.settings.width,
           Boolean(options.bypassColorGrade),
-          Boolean(options.preferOriginalSource)
+          Boolean(options.preferOriginalSource),
+          Boolean(options.bypassEffects)
         );
       }
     }

@@ -1345,7 +1345,7 @@ export function snapKeyframeTimeMs(params: {
   };
 }
 
-export type TimelineSnapSource = 'playhead' | 'marker' | 'keyframe' | 'clip-edge' | 'origin';
+export type TimelineSnapSource = 'playhead' | 'marker' | 'beat' | 'keyframe' | 'clip-edge' | 'origin';
 
 export interface TimelineSnapGuide {
   globalTimeMs: number;
@@ -1356,6 +1356,7 @@ export interface TimelineSnapGuide {
 const TL_SNAP_PRIORITY: Record<TimelineSnapSource, number> = {
   playhead: 5,
   marker: 4,
+  beat: 3.5,
   'clip-edge': 3,
   keyframe: 2,
   origin: 1,
@@ -1373,6 +1374,7 @@ export function snapClipEdgeOrMoveMs(params: {
   ignoreClipIds?: Set<string>;
   clips: TimelineClip[];
   markers: Marker[];
+  beatTimesMs?: readonly number[];
   playheadMs: number;
   thresholdMs: number;
 }): {
@@ -1388,6 +1390,7 @@ export function snapClipEdgeOrMoveMs(params: {
     ignoreClipIds,
     clips,
     markers,
+    beatTimesMs,
     playheadMs,
     thresholdMs,
   } = params;
@@ -1403,6 +1406,16 @@ export function snapClipEdgeOrMoveMs(params: {
       source: 'marker',
       label: mk.label || 'Marker',
     });
+  }
+
+  if (beatTimesMs && beatTimesMs.length > 0) {
+    for (let i = 0; i < beatTimesMs.length; i++) {
+      targets.push({
+        timeMs: beatTimesMs[i],
+        source: 'beat',
+        label: 'Beat Grid',
+      });
+    }
   }
 
   for (const c of clips) {
@@ -1861,6 +1874,7 @@ export function moveClipsBatch(params: {
   tracks: Track[];
   snapEnabled?: boolean;
   markers?: Marker[];
+  beatTimesMs?: readonly number[];
   playheadMs?: number;
   thresholdMs?: number;
 }): {
@@ -1877,6 +1891,7 @@ export function moveClipsBatch(params: {
     tracks,
     snapEnabled = false,
     markers = [],
+    beatTimesMs,
     playheadMs = 0,
     thresholdMs = 120,
   } = params;
@@ -1906,6 +1921,7 @@ export function moveClipsBatch(params: {
       ignoreClipIds: selectedSet,
       clips,
       markers,
+      beatTimesMs,
       playheadMs,
       thresholdMs,
     });

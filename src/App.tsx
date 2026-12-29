@@ -21,6 +21,13 @@ import {
   findAdjacentMarker,
 } from './core/markers';
 import {
+  type BeatGridState,
+  buildBeatGridLines,
+  buildBeatMarkersFromDetection,
+  DEFAULT_BEAT_GRID_STATE,
+  detectProjectBeats,
+} from './core/beatDetect';
+import {
   deleteClipKeyframesBatch,
   retimeClipKeyframesBatch,
 } from './core/keyframes';
@@ -205,6 +212,7 @@ export default function App() {
     tab: InspectorTab;
     nonce: number;
   } | null>(null);
+  const [beatGrid, setBeatGrid] = React.useState<BeatGridState>(DEFAULT_BEAT_GRID_STATE);
 
   const dragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const batchDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
@@ -637,6 +645,81 @@ export default function App() {
     [selectedClipIds, playheadMs, commitProject, showNotice]
   );
 
+  const handleUpdateBeatGrid = React.useCallback((patch: Partial<BeatGridState>) => {
+    setBeatGrid((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleDetectBeats = React.useCallback(
+    (options?: { sourceTrackId?: string | null; sensitivity?: number }) => {
+      const sourceTrackId =
+        options?.sourceTrackId !== undefined ? options.sourceTrackId : beatGrid.sourceTrackId;
+      const sensitivity = options?.sensitivity ?? beatGrid.sensitivity;
+      const result = detectProjectBeats(project, {
+        sourceTrackId,
+        sensitivity,
+        beatsPerBar: beatGrid.beatsPerBar,
+      });
+      setBeatGrid((prev) => ({
+        ...prev,
+        hasDetected: result.analyzedClipCount > 0,
+        showOverlay: result.analyzedClipCount > 0 ? true : prev.showOverlay,
+        bpm: result.bpm,
+        offsetMs: result.offsetMs,
+        confidence: result.confidence,
+        sensitivity,
+        sourceTrackId,
+        detectedBeats: result.beats,
+        envelope: result.envelope,
+        analyzedClipCount: result.analyzedClipCount,
+      }));
+      if (result.analyzedClipCount === 0) {
+        showNotice('No audio clips with waveform data found on the selected source');
+      } else {
+        showNotice(
+          `Detected ${result.beats.length} beats at ${result.bpm} BPM (${Math.round(result.confidence * 100)}% conf)`
+        );
+      }
+      return result;
+    },
+    [project, beatGrid.sourceTrackId, beatGrid.sensitivity, beatGrid.beatsPerBar, showNotice]
+  );
+
+  const handleSyncBeatMarkers = React.useCallback(
+    (mode: 'all' | 'downbeats' | 'grid') => {
+      const durationMs = Math.max(12000, getProjectDurationMs(project.clips));
+      const beatMarkers =
+        mode === 'grid'
+          ? buildBeatGridLines(beatGrid.bpm, beatGrid.offsetMs, durationMs, beatGrid.beatsPerBar).map(
+              (line) => ({
+                id: makeId('beat'),
+                timeMs: line.timeMs,
+                label: line.isDownbeat ? `Bar ${line.barNumber}` : `Beat ${line.beatNumber}`,
+                kind: 'beat' as const,
+                color: line.isDownbeat ? '#0ea5e9' : DEFAULT_MARKER_COLOR_BY_KIND.beat,
+              })
+            )
+          : buildBeatMarkersFromDetection(beatGrid.detectedBeats, mode, makeId);
+
+      if (beatMarkers.length === 0) {
+        showNotice('Detect beats first to sync markers');
+        return;
+      }
+      commitProject(
+        (p) => ({
+          ...p,
+          markers: [...p.markers.filter((m) => m.kind !== 'beat'), ...beatMarkers],
+        }),
+        'Sync Beat Markers'
+      );
+      showNotice(
+        `Synced ${beatMarkers.length} ${
+          mode === 'downbeats' ? 'downbeat' : mode === 'grid' ? 'grid' : 'beat'
+        } marker(s) to timeline`
+      );
+    },
+    [project.clips, beatGrid.bpm, beatGrid.offsetMs, beatGrid.beatsPerBar, beatGrid.detectedBeats, commitProject, showNotice]
+  );
+
   const handlePasteClipAttributes = React.useCallback(
     (
       clipId: string,
@@ -913,6 +996,13 @@ export default function App() {
         handleSelectAllClips();
       } else if (e.key === 'Escape' && selectedClipIds.length >= 2) {
         setSelectedClipIds([]);
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '\\') {
+        e.preventDefault();
+        setStageCompareEnabled((prev) => {
+          const next = !prev;
+          showNotice(next ? 'A/B Wipe On (Original vs. Graded + FX)' : 'A/B Wipe Off');
+          return next;
+        });
       }
     };
 
@@ -1735,25 +1825,17 @@ export default function App() {
             showNotice(`Removed ${fillerIds.length} filler word(s) from timeline`);
           }}
           onGenerateBeatMarkers={() => {
-            commitProject((p) => {
-              const beatMarkers = [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000].map(
-                (t, idx) => ({
-                  id: makeId('beat'),
-                  timeMs: t,
-                  label: `Beat ${idx + 1}`,
-                  kind: 'beat' as const,
-                  color: '#38bdf8',
-                })
+            const result = handleDetectBeats();
+            if (result.beats.length > 0) {
+              const beatMarkers = buildBeatMarkersFromDetection(result.beats, 'all', makeId);
+              commitProject(
+                (p) => ({
+                  ...p,
+                  markers: [...p.markers.filter((m) => m.kind !== 'beat'), ...beatMarkers],
+                }),
+                'Generate Beat Markers'
               );
-              return {
-                ...p,
-                markers: [
-                  ...p.markers.filter((m) => m.kind !== 'beat'),
-                  ...beatMarkers,
-                ],
-              };
-            });
-            showNotice('Placed 8 beat-sync markers at 120 BPM');
+            }
           }}
           isRecordingVo={isRecordingVo}
           voLevel={voLevel}
@@ -2151,6 +2233,10 @@ export default function App() {
           );
           showNotice('Cleared beat markers');
         }}
+        beatGrid={beatGrid}
+        onUpdateBeatGrid={handleUpdateBeatGrid}
+        onDetectBeats={handleDetectBeats}
+        onSyncBeatMarkers={handleSyncBeatMarkers}
         onPreviewMoveMarker={(markerId, nextTimeMs) => {
           if (!markerDragOrigRef.current) {
             markerDragOrigRef.current = project.markers;
@@ -2320,6 +2406,15 @@ export default function App() {
           }
           const origClips = batchDragOrigClipsRef.current;
           setHistory((h) => {
+            const activeBeats =
+              beatGrid.snapToGrid && (beatGrid.showOverlay || beatGrid.hasDetected)
+                ? buildBeatGridLines(
+                    beatGrid.bpm,
+                    beatGrid.offsetMs,
+                    Math.max(15000, getProjectDurationMs(h.present.clips) + 4000),
+                    beatGrid.beatsPerBar
+                  ).map((l) => l.timeMs)
+                : undefined;
             const moved = moveClipsBatch({
               clips: origClips,
               selectedIds,
@@ -2329,6 +2424,7 @@ export default function App() {
               tracks: h.present.tracks,
               snapEnabled,
               markers: h.present.markers,
+              beatTimesMs: activeBeats,
               playheadMs,
               thresholdMs: Math.max(45, Math.min(180, (10 / zoomPxPerSec) * 1000)),
             });

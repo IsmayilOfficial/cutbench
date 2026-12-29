@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Activity,
   AlignLeft,
   AlignRight,
   Bookmark,
@@ -39,6 +40,12 @@ import {
   TEXT_ANIMATION_IN_LABELS,
 } from '../core/kineticText';
 import { findAdjacentMarker, formatYouTubeTimestamp } from '../core/markers';
+import {
+  type BeatGridState,
+  buildBeatGridLines,
+  DEFAULT_BEAT_GRID_STATE,
+} from '../core/beatDetect';
+import { BeatSyncPopover } from './BeatSyncPopover';
 import { MarkersManagerPopover } from './MarkersManagerPopover';
 import {
   computeClampedBatchDeltaMs,
@@ -111,6 +118,10 @@ interface TimelinePanelProps {
   ) => void;
   onDeleteMarker?: (markerId: string) => void;
   onDeleteBeatMarkers?: () => void;
+  beatGrid?: BeatGridState;
+  onUpdateBeatGrid?: (patch: Partial<BeatGridState>) => void;
+  onDetectBeats?: (options?: { sourceTrackId?: string | null; sensitivity?: number }) => void;
+  onSyncBeatMarkers?: (mode: 'all' | 'downbeats' | 'grid') => void;
   onPreviewMoveMarker?: (markerId: string, nextTimeMs: number) => void;
   onCommitMarkerMove?: (markerId: string) => void;
   onExportMarkersDownload?: (content: string, filename: string, mime: string) => void;
@@ -295,6 +306,10 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onUpdateMarker,
   onDeleteMarker,
   onDeleteBeatMarkers,
+  beatGrid = DEFAULT_BEAT_GRID_STATE,
+  onUpdateBeatGrid,
+  onDetectBeats,
+  onSyncBeatMarkers,
   onPreviewMoveMarker,
   onCommitMarkerMove,
   onExportMarkersDownload,
@@ -350,6 +365,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [resizingTrackId, setResizingTrackId] = React.useState<string | null>(null);
   const [isDraggingHeightSlider, setIsDraggingHeightSlider] = React.useState(false);
   const [showMarkersManager, setShowMarkersManager] = React.useState(false);
+  const [showBeatSync, setShowBeatSync] = React.useState(false);
   const [focusedMarkerId, setFocusedMarkerId] = React.useState<string | null>(null);
   const [hoveredMarker, setHoveredMarker] = React.useState<{
     markerId: string;
@@ -487,6 +503,21 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     durationMs
   );
   const timelineWidthPx = Math.max(820, Math.round((durationMs / 1000) * zoomPxPerSec));
+
+  const beatGridLines = React.useMemo(
+    () =>
+      beatGrid.showOverlay || beatGrid.snapToGrid
+        ? buildBeatGridLines(beatGrid.bpm, beatGrid.offsetMs, durationMs, beatGrid.beatsPerBar)
+        : [],
+    [beatGrid.showOverlay, beatGrid.snapToGrid, beatGrid.bpm, beatGrid.offsetMs, beatGrid.beatsPerBar, durationMs]
+  );
+
+  const activeBeatSnapTimes = React.useMemo<number[]>(() => {
+    if (!beatGrid.snapToGrid || (!beatGrid.showOverlay && !beatGrid.hasDetected)) return [];
+    return beatGridLines.map((l) => l.timeMs);
+  }, [beatGrid.snapToGrid, beatGrid.showOverlay, beatGrid.hasDetected, beatGridLines]);
+  const activeBeatSnapTimesRef = React.useRef<number[]>(activeBeatSnapTimes);
+  activeBeatSnapTimesRef.current = activeBeatSnapTimes;
 
   const dragStateRef = React.useRef<{
     kind:
@@ -690,6 +721,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             ignoreClipId: st.clipId,
             clips: st.snapClips ?? curProject.clips,
             markers: curProject.markers,
+            beatTimesMs: activeBeatSnapTimesRef.current,
             playheadMs: playheadRef.current,
             thresholdMs,
           });
@@ -767,6 +799,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               ignoreClipId: st.clipId,
               clips: st.snapClips ?? curProject.clips,
               markers: curProject.markers,
+              beatTimesMs: activeBeatSnapTimesRef.current,
               playheadMs: playheadRef.current,
               thresholdMs,
             });
@@ -794,6 +827,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               ignoreClipId: st.clipId,
               clips: st.snapClips ?? curProject.clips,
               markers: curProject.markers,
+              beatTimesMs: activeBeatSnapTimesRef.current,
               playheadMs: playheadRef.current,
               thresholdMs,
             });
@@ -1579,6 +1613,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               aria-expanded={showMarkersManager}
               onClick={() => {
                 setShowMarkersManager((open) => !open);
+                setShowBeatSync(false);
                 setFocusedMarkerId(null);
               }}
               title="Manage markers, chapters & YouTube timestamp exports"
@@ -1593,6 +1628,24 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               <span className="font-mono-tabular text-[10px] opacity-80">
                 {project.markers.length}
               </span>
+            </button>
+            <button
+              type="button"
+              data-testid="beat-sync-toggle"
+              aria-expanded={showBeatSync}
+              onClick={() => {
+                setShowBeatSync((open) => !open);
+                setShowMarkersManager(false);
+              }}
+              title="Detect audio beats, toggle visual beat grid, and sync beat markers"
+              className={`px-2 py-1 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
+                showBeatSync || beatGrid.showOverlay
+                  ? 'border-sky-500 text-sky-400 bg-sky-500/10'
+                  : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:border-sky-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+              }`}
+            >
+              <Activity className="w-3 h-3" />
+              <span>{beatGrid.hasDetected ? `${beatGrid.bpm} BPM` : 'Beats'}</span>
             </button>
           </div>
 
@@ -1929,6 +1982,28 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   {formatTimecode(sec * 1000, project.settings.fps).slice(3, 8)}
                 </div>
               ))}
+              {beatGrid.showOverlay && beatGridLines.length > 0 && (
+                <div
+                  data-testid="timeline-ruler-beat-grid"
+                  className="pointer-events-none absolute inset-0 overflow-hidden"
+                >
+                  {beatGridLines.map((line) => (
+                    <div
+                      key={line.beatNumber}
+                      style={{ left: `${msToPx(line.timeMs)}px` }}
+                      className={`absolute bottom-0 w-px ${
+                        line.isDownbeat ? 'h-2.5 bg-sky-400/90' : 'h-1.5 bg-sky-400/40'
+                      }`}
+                    >
+                      {line.isDownbeat && zoomPxPerSec >= 35 && (
+                        <span className="absolute -top-2.5 left-0.5 text-[8px] leading-none font-mono-tabular text-sky-400/85">
+                          {line.barNumber}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
               {workArea && (
                 <div
                   data-testid="work-area-bar"
@@ -2075,6 +2150,25 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               }}
               className="relative"
             >
+              {beatGrid.showOverlay && beatGridLines.length > 0 && (
+                <div
+                  aria-hidden="true"
+                  data-testid="timeline-beat-grid-overlay"
+                  className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
+                >
+                  {beatGridLines.map((line) => (
+                    <div
+                      key={line.beatNumber}
+                      style={{ left: `${msToPx(line.timeMs)}px` }}
+                      className={`absolute top-0 bottom-0 ${
+                        line.isDownbeat
+                          ? 'w-px bg-sky-400/35'
+                          : 'w-px bg-sky-400/15 border-l border-dashed border-sky-400/20'
+                      }`}
+                    />
+                  ))}
+                </div>
+              )}
               {clipMarquee && (
                 <div
                   data-testid="timeline-clip-marquee"
@@ -2202,6 +2296,28 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       : ''
                   }`}
                 >
+                  {beatGrid.showOverlay &&
+                    beatGrid.detectedBeats.length > 0 &&
+                    (beatGrid.sourceTrackId === track.id ||
+                      (!beatGrid.sourceTrackId && track.kind === 'audio')) && (
+                      <div
+                        aria-hidden="true"
+                        data-testid={`track-beat-transients-${track.id}`}
+                        className="pointer-events-none absolute inset-x-0 top-0 h-2 z-20 overflow-hidden"
+                      >
+                        {beatGrid.detectedBeats.map((b) => (
+                          <span
+                            key={b.index}
+                            style={{ left: `${msToPx(b.timeMs)}px` }}
+                            className={`absolute top-[2px] -translate-x-1/2 rounded-full ${
+                              b.isDownbeat
+                                ? 'w-1.5 h-1.5 bg-sky-300 shadow-[0_0_6px_rgba(56,189,248,0.95)]'
+                                : 'w-1 h-1 bg-sky-400/80'
+                            }`}
+                          />
+                        ))}
+                      </div>
+                    )}
                   {trackClips.map((clip: TimelineClip) => {
                     const isSelected = selectedClipIds.includes(clip.id);
                     const asset = project.mediaBin.find((m) => m.id === clip.mediaId);
@@ -3219,6 +3335,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   className={`absolute top-0 bottom-0 left-0 w-[1.5px] ${
                     snapGuide.source === 'keyframe'
                       ? 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.9)]'
+                      : snapGuide.source === 'beat'
+                      ? 'bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.95)]'
                       : snapGuide.source === 'clip-edge'
                       ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
                       : snapGuide.source === 'marker'
@@ -3232,6 +3350,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                   className={`absolute top-0.5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded text-[9px] font-semibold font-mono-tabular whitespace-nowrap shadow-md flex items-center gap-1 border border-zinc-950/60 ${
                     snapGuide.source === 'keyframe'
                       ? 'bg-sky-400 text-zinc-950'
+                      : snapGuide.source === 'beat'
+                      ? 'bg-cyan-400 text-zinc-950'
                       : snapGuide.source === 'clip-edge'
                       ? 'bg-emerald-400 text-zinc-950'
                       : snapGuide.source === 'marker'
@@ -3716,6 +3836,21 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           onExportMarkersDownload?.(content, filename, mime)
         }
         onNotify={onNotify}
+      />
+
+      <BeatSyncPopover
+        isOpen={showBeatSync}
+        onClose={() => setShowBeatSync(false)}
+        beatGrid={beatGrid}
+        tracks={project.tracks}
+        clips={project.clips}
+        mediaBin={project.mediaBin}
+        beatMarkerCount={project.markers.filter((m) => m.kind === 'beat').length}
+        durationMs={durationMs}
+        onUpdateBeatGrid={(patch) => onUpdateBeatGrid?.(patch)}
+        onDetectBeats={(opts) => onDetectBeats?.(opts)}
+        onSyncBeatMarkers={(mode) => onSyncBeatMarkers?.(mode)}
+        onClearBeatMarkers={() => onDeleteBeatMarkers?.()}
       />
 
       {/* Rich Hover Tooltip Preview over Ruler Markers */}

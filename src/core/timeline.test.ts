@@ -49,6 +49,11 @@ import {
 } from './defaults';
 import { CUTBENCH_PROJECT_JSON_SCHEMA } from './projectSchema';
 import { Mp4TimestampNormalizer, type NormalizedMuxSample } from './muxerTiming';
+import { computeScopesFromRgba } from '../engine/scopes';
+import {
+  buildFilterString,
+  summarizeClipGradeAndEffects,
+} from '../engine/compositor';
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4Target } from 'mp4-muxer';
 import {
   computeClampedBatchDeltaMs,
@@ -72,6 +77,13 @@ import {
   formatYouTubeTimestamp,
   sortMarkers,
 } from './markers';
+import {
+  buildBeatGridLines,
+  buildBeatMarkersFromDetection,
+  detectBeatsFromEnvelope,
+  detectProjectBeats,
+  snapTimeToBeatTimesMs,
+} from './beatDetect';
 import {
   createHistory,
   pushHistory,
@@ -2170,4 +2182,194 @@ test('track height zoom helpers clamp bounds, resolve presets, apply scoped upda
   assert.equal(sanitized.tracks[1].heightPx, 140);
   assert.equal(sanitized.tracks[2].heightPx, undefined);
 });
+
+test('beat detection estimates BPM, builds beat grid lines, syncs beat markers, and snaps clip edges', () => {
+  // 1. Synthetic 120 BPM rhythmic envelope (kick pulse every 500ms at hopMs=20 -> lag 25)
+  const hopMs = 20;
+  const totalBins = 400; // 8 seconds
+  const env120 = new Array<number>(totalBins).fill(0.06);
+  for (let t = 0; t < totalBins * hopMs; t += 500) {
+    const idx = Math.round(t / hopMs);
+    if (idx < totalBins) env120[idx] = 1.0;
+    if (idx + 1 < totalBins) env120[idx + 1] = 0.65;
+    if (idx + 2 < totalBins) env120[idx + 2] = 0.3;
+  }
+
+  const res120 = detectBeatsFromEnvelope(env120, hopMs, { sensitivity: 0.55, beatsPerBar: 4 });
+  assert.ok(res120.bpm >= 117 && res120.bpm <= 123, `expected ~120 BPM, got ${res120.bpm}`);
+  assert.ok(res120.confidence > 0.35, `expected strong confidence, got ${res120.confidence}`);
+  assert.ok(res120.beats.length >= 12, `expected >=12 detected beats, got ${res120.beats.length}`);
+  assert.ok(res120.beats.some((b) => b.isDownbeat));
+
+  // 2. Synthetic 90 BPM rhythmic envelope (pulse every ~667ms)
+  const env90 = new Array<number>(totalBins).fill(0.05);
+  for (let t = 0; t < totalBins * hopMs; t += 667) {
+    const idx = Math.round(t / hopMs);
+    if (idx < totalBins) env90[idx] = 1.0;
+    if (idx + 1 < totalBins) env90[idx + 1] = 0.55;
+  }
+  const res90 = detectBeatsFromEnvelope(env90, hopMs, { sensitivity: 0.55, beatsPerBar: 4 });
+  assert.ok(res90.bpm >= 87 && res90.bpm <= 93, `expected ~90 BPM, got ${res90.bpm}`);
+
+  // 3. Silent envelope returns zero beats safely without NaN
+  const silent = detectBeatsFromEnvelope(new Array<number>(100).fill(0), hopMs);
+  assert.equal(silent.beats.length, 0);
+  assert.equal(silent.confidence, 0);
+
+  // 4. buildBeatGridLines produces evenly spaced bars and downbeats
+  const lines = buildBeatGridLines(120, 0, 4000, 4);
+  assert.equal(lines[0].timeMs, 0);
+  assert.equal(lines[0].isDownbeat, true);
+  assert.equal(lines[1].timeMs, 500);
+  assert.equal(lines[1].isDownbeat, false);
+  assert.equal(lines[4].timeMs, 2000);
+  assert.equal(lines[4].isDownbeat, true);
+  assert.equal(lines[4].barNumber, 2);
+
+  // 5. buildBeatMarkersFromDetection converts all or downbeats only
+  const allMarkers = buildBeatMarkersFromDetection(res120.beats, 'all');
+  const downMarkers = buildBeatMarkersFromDetection(res120.beats, 'downbeats');
+  assert.equal(allMarkers.length, res120.beats.length);
+  assert.ok(downMarkers.length > 0 && downMarkers.length < allMarkers.length);
+  assert.ok(allMarkers.every((m) => m.kind === 'beat'));
+
+  // 6. detectProjectBeats runs cleanly against Cutbench's initial project
+  const proj = createInitialProject();
+  const projRes = detectProjectBeats(proj, { sensitivity: 0.6 });
+  assert.ok(projRes.analyzedClipCount > 0);
+  assert.ok(projRes.envelope.length > 0);
+  assert.ok(projRes.bpm >= 70 && projRes.bpm <= 175);
+
+  // 7. snapTimeToBeatTimesMs & snapClipEdgeOrMoveMs magnet to beat grid times
+  const beatTimes = lines.map((l) => l.timeMs);
+  assert.equal(snapTimeToBeatTimesMs(1035, beatTimes, 80), 1000);
+  assert.equal(snapTimeToBeatTimesMs(1250, beatTimes, 80), null);
+
+  const snappedMove = snapClipEdgeOrMoveMs({
+    mode: 'move',
+    candidateStartMs: 1470,
+    clipDurationMs: 1000,
+    ignoreClipId: 'clip_city_1',
+    clips: [],
+    markers: [],
+    beatTimesMs: beatTimes,
+    playheadMs: 9999,
+    thresholdMs: 80,
+  });
+  assert.equal(snappedMove.snappedStartMs, 1500);
+  assert.equal(snappedMove.guide?.source, 'beat');
+  assert.equal(snappedMove.guide?.label, 'Beat Grid');
+});
+
+test('computeScopesFromRgba reports accurate luma, IRE clip/crush, RGB parade peaks, and skin-tone axis alignment', () => {
+  const makeSolid = (r: number, g: number, b: number, w = 8, h = 8) => {
+    const buf = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      buf[i * 4] = r;
+      buf[i * 4 + 1] = g;
+      buf[i * 4 + 2] = b;
+      buf[i * 4 + 3] = 255;
+    }
+    return buf;
+  };
+
+  // Invalid / empty buffers return null safely
+  assert.equal(computeScopesFromRgba(new Uint8ClampedArray(0), 0, 0), null);
+  assert.equal(computeScopesFromRgba(new Uint8ClampedArray(4), 2, 2), null);
+
+  // Pure white -> 100% luma, 100% highlight clip, 0% shadow crush
+  const white = computeScopesFromRgba(makeSolid(255, 255, 255), 8, 8)!;
+  assert.equal(white.avgLumaPct, 100);
+  assert.equal(white.highlightClipPct, 100);
+  assert.equal(white.shadowCrushPct, 0);
+  assert.equal(white.peakRPct, 100);
+  assert.equal(white.peakGPct, 100);
+  assert.equal(white.peakBPct, 100);
+  assert.equal(white.peakSatPct, 0);
+
+  // Pure black -> 0% luma, 100% shadow crush, 0% highlight clip
+  const black = computeScopesFromRgba(makeSolid(0, 0, 0), 8, 8)!;
+  assert.equal(black.avgLumaPct, 0);
+  assert.equal(black.shadowCrushPct, 100);
+  assert.equal(black.highlightClipPct, 0);
+  assert.equal(black.peakRPct, 0);
+  assert.equal(black.peakGPct, 0);
+  assert.equal(black.peakBPct, 0);
+
+  // Pure red -> R parade energized, G/B parade empty, peakRPct=100, peakGPct=0, peakBPct=0
+  const red = computeScopesFromRgba(makeSolid(255, 0, 0), 8, 8)!;
+  assert.equal(red.peakRPct, 100);
+  assert.equal(red.peakGPct, 0);
+  assert.equal(red.peakBPct, 0);
+  // paradeR top bin (row 0) should be non-zero, while paradeG/paradeB row 0 should be zero
+  const paradeTopR = red.paradeR.slice(0, 48).reduce((s, v) => s + v, 0);
+  const paradeTopG = red.paradeG.slice(0, 48).reduce((s, v) => s + v, 0);
+  const paradeTopB = red.paradeB.slice(0, 48).reduce((s, v) => s + v, 0);
+  assert.ok(paradeTopR > 0);
+  assert.equal(paradeTopG, 0);
+  assert.equal(paradeTopB, 0);
+
+  // Mid-gray (128,128,128) -> ~50% luma, no clip/crush, 0% saturation, null dominant hue
+  const gray = computeScopesFromRgba(makeSolid(128, 128, 128), 8, 8)!;
+  assert.ok(Math.abs(gray.avgLumaPct - 50) <= 1, `expected ~50% luma, got ${gray.avgLumaPct}`);
+  assert.equal(gray.shadowCrushPct, 0);
+  assert.equal(gray.highlightClipPct, 0);
+  assert.equal(gray.peakSatPct, 0);
+  assert.equal(gray.avgSatPct, 0);
+  assert.equal(gray.dominantHueDeg, null);
+
+  // Warm skin-tone sample should align with the Rec.709 skin-tone I-line (~123° in polar, ~237° in screen atan2(y,x))
+  const skin = computeScopesFromRgba(makeSolid(218, 162, 134), 8, 8)!;
+  assert.ok(skin.skinToneRatioPct > 50, `expected skin tone alignment > 50%, got ${skin.skinToneRatioPct}`);
+  assert.ok(skin.peakSatPct > 0);
+  assert.ok(skin.avgSatPct > 0);
+  assert.ok(skin.dominantHueDeg !== null && skin.dominantHueDeg >= 0 && skin.dominantHueDeg < 360);
+});
+
+test('buildFilterString and summarizeClipGradeAndEffects cleanly separate original feed from LUTs and effects', () => {
+  const proj = createInitialProject();
+  const baseClip = proj.clips.find((c) => c.id === 'clip_city_1')!;
+  const styledClip = {
+    ...baseClip,
+    color: {
+      ...baseClip.color,
+      exposure: 25,
+      contrast: 15,
+      saturation: 20,
+      lutId: 'teal-orange',
+    },
+    effects: [
+      { id: 'fx_blur', kind: 'blur' as const, label: 'Blur', enabled: true, intensity: 0.6 },
+      { id: 'fx_glow', kind: 'glow' as const, label: 'Glow', enabled: true, intensity: 0.8 },
+      { id: 'fx_off', kind: 'grain' as const, label: 'Grain', enabled: false, intensity: 0.5 },
+    ],
+  };
+
+  // Full graded + FX pass includes color adjustments and effects
+  const fullFilter = buildFilterString(styledClip, false, false);
+  assert.ok(fullFilter.includes('brightness('));
+  assert.ok(fullFilter.includes('contrast('));
+  assert.ok(fullFilter.includes('saturate('));
+  assert.ok(fullFilter.includes('blur('));
+
+  // Color-only bypass strips color grade but keeps glow/blur effects
+  const colorOnlyBypass = buildFilterString(styledClip, true, false);
+  assert.ok(!colorOnlyBypass.includes('contrast('));
+  assert.ok(!colorOnlyBypass.includes('saturate('));
+  assert.ok(colorOnlyBypass.includes('brightness('));
+  assert.ok(colorOnlyBypass.includes('blur('));
+
+  // Full original bypass strips both color grade and effects
+  const fullOriginalBypass = buildFilterString(styledClip, true, true);
+  assert.equal(fullOriginalBypass, 'none');
+
+  // Summary counts LUT, color adjustment, and enabled effects accurately
+  const summary = summarizeClipGradeAndEffects(styledClip);
+  assert.equal(summary.hasColorAdjust, true);
+  assert.equal(summary.hasLut, true);
+  assert.equal(summary.activeEffectCount, 2);
+});
+
+
+
 
