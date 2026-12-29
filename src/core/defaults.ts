@@ -176,6 +176,14 @@ export function createClipFromDefaults(
 function makeWavePeaks(seed: number, count = 48): number[] {
   const out: number[] = [];
   for (let i = 0; i < count; i++) {
+    const isPause =
+      (i >= Math.floor(count * 0.22) && i <= Math.floor(count * 0.29)) ||
+      (i >= Math.floor(count * 0.62) && i <= Math.floor(count * 0.7));
+    if (isPause) {
+      const quiet = 0.015 + 0.02 * Math.abs(Math.sin(i * 1.7 + seed));
+      out.push(Number(quiet.toFixed(3)));
+      continue;
+    }
     const v =
       0.28 +
       0.45 * Math.abs(Math.sin(i * 0.43 + seed)) +

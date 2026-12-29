@@ -51,9 +51,14 @@ import { ColorWheelsInspector } from './ColorWheelsInspector';
 import { KeyframeGraphEditor } from './KeyframeGraphEditor';
 import { LutGridInspector } from './LutGridInspector';
 import { PasteAttributesDialog } from './PasteAttributesDialog';
+import { SmartAutoCutPanel } from './SmartAutoCutPanel';
 import { SpeedRampEditor } from './SpeedRampEditor';
 import { ToneCurvesInspector } from './ToneCurvesInspector';
 import { VectorscopeInspector } from './VectorscopeInspector';
+import type {
+  SmartCutOptions,
+  SmartCutPlanSummary,
+} from '../core/smartCut';
 import type {
   BlendMode,
   ClipAttributeSelection,
@@ -104,6 +109,18 @@ interface InspectorPanelProps {
   isOpen?: boolean;
   onClose?: () => void;
   requestedTab?: { tab: InspectorTab; nonce: number } | null;
+  smartCutScope?: 'clip' | 'sequence';
+  onChangeSmartCutScope?: (scope: 'clip' | 'sequence') => void;
+  smartCutOptions?: SmartCutOptions;
+  onChangeSmartCutOptions?: (next: SmartCutOptions) => void;
+  smartCutPlan?: SmartCutPlanSummary;
+  smartCutDisabledIds?: Set<string>;
+  onToggleSmartCutRegion?: (regionId: string) => void;
+  onResetSmartCutDisabled?: () => void;
+  showSmartCutTimelinePreview?: boolean;
+  onToggleSmartCutTimelinePreview?: () => void;
+  onApplySmartCut?: () => void;
+  onTabChange?: (tab: InspectorTab) => void;
 }
 
 const INSPECTOR_TAB_ORDER: InspectorTab[] = [
@@ -147,6 +164,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   isOpen = true,
   onClose,
   requestedTab = null,
+  smartCutScope = 'clip',
+  onChangeSmartCutScope,
+  smartCutOptions,
+  onChangeSmartCutOptions,
+  smartCutPlan,
+  smartCutDisabledIds,
+  onToggleSmartCutRegion,
+  onResetSmartCutDisabled,
+  showSmartCutTimelinePreview = true,
+  onToggleSmartCutTimelinePreview,
+  onApplySmartCut,
+  onTabChange,
 }) => {
   const [showPasteAttrDialog, setShowPasteAttrDialog] = React.useState(false);
   const [{ tab: activeTab, dir: tabSlideDir }, setTabState] = React.useState<{
@@ -171,6 +200,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       switchToTab(requestedTab.tab);
     }
   }, [requestedTab, switchToTab]);
+
+  React.useEffect(() => {
+    onTabChange?.(activeTab);
+  }, [activeTab, onTabChange]);
   const [kfProperty, setKfProperty] = React.useState<KeyframeProperty>('scale');
   const [kfEasing, setKfEasing] = React.useState<EasingType>('easeInOut');
   const [bezierCtrl, setBezierCtrl] = React.useState<[number, number, number, number]>([
@@ -2752,7 +2785,32 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
         {activeTab === 'audio' && (
           <div className="space-y-3 cb-tab-stagger">
-            <h3 className="font-semibold">Audio & Loudness</h3>
+            <h3 className="font-semibold">Audio &amp; Loudness</h3>
+            {smartCutOptions &&
+              smartCutPlan &&
+              onChangeSmartCutScope &&
+              onChangeSmartCutOptions &&
+              onToggleSmartCutRegion &&
+              onResetSmartCutDisabled &&
+              onToggleSmartCutTimelinePreview &&
+              onApplySmartCut && (
+                <SmartAutoCutPanel
+                  project={project}
+                  selectedClip={selectedClip}
+                  scope={smartCutScope}
+                  onChangeScope={onChangeSmartCutScope}
+                  options={smartCutOptions}
+                  onChangeOptions={onChangeSmartCutOptions}
+                  plan={smartCutPlan}
+                  disabledRegionIds={smartCutDisabledIds ?? new Set()}
+                  onToggleRegion={onToggleSmartCutRegion}
+                  onResetDisabledRegions={onResetSmartCutDisabled}
+                  showTimelinePreview={showSmartCutTimelinePreview}
+                  onToggleTimelinePreview={onToggleSmartCutTimelinePreview}
+                  onJumpToTime={onJumpToTime}
+                  onApplyAutoCut={onApplySmartCut}
+                />
+              )}
             <label className="block space-y-1">
               <div className="flex justify-between">
                 <span className="text-zinc-500">Clip Gain</span>

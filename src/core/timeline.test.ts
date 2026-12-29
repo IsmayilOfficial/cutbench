@@ -100,6 +100,18 @@ import {
   undoHistory,
 } from './history';
 import {
+  applySmartCutPlan,
+  buildSmartCutPlan,
+  clampSmartCutOptions,
+  dbToLinearAmp,
+  DEFAULT_SMART_CUT_OPTIONS,
+  detectClipFillerRegions,
+  detectClipSilenceRegions,
+  linearAmpToDb,
+  mergeSmartCutRegions,
+  sliceClipExcludingRanges,
+} from './smartCut';
+import {
   createCommandHistory,
   createDeleteClipCommand,
   createSplitClipCommand,
@@ -2688,6 +2700,144 @@ test('volume rubber-band Bezier ease-in/ease-out curve editor helpers, inline ha
     `Expected Ease Out (${Math.abs(mixEaseOut.left[500])}) >> Ease In (${Math.abs(mixEaseIn.left[500])}) at 500ms`
   );
 });
+
+test('smartCut detects silences and fillers, merges overlaps, slices clips cleanly with micro-fades & keyframe shifts, and ripples downstream clips', () => {
+  // 1. dB <-> linear conversions and option clamping
+  assert.equal(dbToLinearAmp(-48), 0);
+  assert.ok(Math.abs(dbToLinearAmp(-6) - Math.pow(10, -6 / 20)) < 0.001);
+  assert.ok(Math.abs(linearAmpToDb(0.5) - -6.0206) < 0.05);
+  const clampedOpts = clampSmartCutOptions({
+    thresholdDb: -99,
+    minSilenceMs: 20,
+    paddingMs: 999,
+    microFadeMs: 99,
+  });
+  assert.equal(clampedOpts.thresholdDb, -48);
+  assert.equal(clampedOpts.minSilenceMs, 100);
+  assert.equal(clampedOpts.paddingMs, 250);
+  assert.equal(clampedOpts.microFadeMs, 40);
+
+  // 2. Default demo project detects pause troughs in Bed Music and fillers in spoken video clips
+  const proj = createInitialProject();
+  const musicClip = proj.clips.find((c) => c.id === 'clip_music_1')!;
+  const musicAsset = proj.mediaBin.find((m) => m.id === musicClip.mediaId)!;
+  const silences = detectClipSilenceRegions(musicClip, musicAsset, DEFAULT_SMART_CUT_OPTIONS);
+  assert.ok(silences.length >= 2, `Expected >=2 silence regions on demo music bed, got ${silences.length}`);
+  assert.ok(silences.every((r) => r.kind === 'silence' && r.localEndMs > r.localStartMs));
+
+  // Raising threshold increases or preserves detected pauses; lowering threshold (-45dB) reduces them
+  const veryStrict = detectClipSilenceRegions(musicClip, musicAsset, {
+    ...DEFAULT_SMART_CUT_OPTIONS,
+    thresholdDb: -45,
+  });
+  assert.ok(veryStrict.length < silences.length);
+
+  // 3. Filler detection on spoken video clips (clip_city_1 has "um", clip_coastal_2 has "uh")
+  const cityClip = proj.clips.find((c) => c.id === 'clip_city_1')!;
+  const cityFillers = detectClipFillerRegions(
+    cityClip,
+    proj.transcript.words,
+    DEFAULT_SMART_CUT_OPTIONS
+  );
+  assert.equal(cityFillers.length, 1);
+  assert.match(cityFillers[0].label, /um/i);
+
+  // 4. Merging adjacent/overlapping silence & filler regions avoids double-cuts
+  const merged = mergeSmartCutRegions([
+    {
+      id: 's1',
+      clipId: 'c1',
+      kind: 'silence',
+      label: 'Silence',
+      localStartMs: 1000,
+      localEndMs: 1500,
+      globalStartMs: 1000,
+      globalEndMs: 1500,
+      avgDb: -32,
+      enabled: true,
+    },
+    {
+      id: 'f1',
+      clipId: 'c1',
+      kind: 'filler',
+      label: '"um"',
+      localStartMs: 1480,
+      localEndMs: 1850,
+      globalStartMs: 1480,
+      globalEndMs: 1850,
+      avgDb: -18,
+      wordId: 'w_um',
+      enabled: true,
+    },
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].localStartMs, 1000);
+  assert.equal(merged[0].localEndMs, 1850);
+  assert.equal(merged[0].kind, 'filler');
+
+  // 5. sliceClipExcludingRanges preserves proportional sourceIn/sourceOut, shifts keyframes, applies micro-fades, and honors rippleClose
+  const kfClip = {
+    ...musicClip,
+    startMs: 1000,
+    durationMs: 4000,
+    sourceInMs: 0,
+    sourceOutMs: 4000,
+    audio: { ...musicClip.audio, fadeInMs: 0, fadeOutMs: 0 },
+    keyframes: {
+      volumeDb: [
+        { id: 'kf1', timeMs: 300, value: -3, easing: 'linear' as const },
+        { id: 'kf2', timeMs: 1500, value: -18, easing: 'linear' as const }, // inside cut [1000..2000]
+        { id: 'kf3', timeMs: 3200, value: 0, easing: 'linear' as const },
+      ],
+    },
+  };
+  const slicedRipple = sliceClipExcludingRanges(
+    kfClip,
+    [{ localStartMs: 1000, localEndMs: 2000 }],
+    { rippleClose: true, microFadeMs: 18 }
+  );
+  assert.equal(slicedRipple.removedMs, 1000);
+  assert.equal(slicedRipple.segments.length, 2);
+  assert.equal(slicedRipple.segments[0].startMs, 1000);
+  assert.equal(slicedRipple.segments[0].durationMs, 1000);
+  assert.equal(slicedRipple.segments[0].sourceInMs, 0);
+  assert.equal(slicedRipple.segments[0].sourceOutMs, 1000);
+  assert.equal(slicedRipple.segments[0].audio.fadeOutMs, 18);
+  assert.equal(slicedRipple.segments[1].startMs, 2000); // rippled closed seamlessly!
+  assert.equal(slicedRipple.segments[1].durationMs, 2000);
+  assert.equal(slicedRipple.segments[1].sourceInMs, 2000);
+  assert.equal(slicedRipple.segments[1].sourceOutMs, 4000);
+  assert.equal(slicedRipple.segments[1].audio.fadeInMs, 18);
+  assert.equal(slicedRipple.segments[1].keyframes.volumeDb?.[0].timeMs, 1200);
+
+  const slicedGap = sliceClipExcludingRanges(
+    kfClip,
+    [{ localStartMs: 1000, localEndMs: 2000 }],
+    { rippleClose: false, microFadeMs: 15 }
+  );
+  assert.equal(slicedGap.segments[1].startMs, 3000); // keeps original position when rippleClose=false
+
+  // 6. Full sequence plan & apply across audio & spoken clips ripples downstream clips and marks filler words deleted
+  const plan = buildSmartCutPlan(
+    proj,
+    proj.clips.map((c) => c.id),
+    DEFAULT_SMART_CUT_OPTIONS
+  );
+  assert.ok(plan.totalSilenceCount >= 2);
+  assert.ok(plan.totalFillerCount >= 2);
+  assert.ok(plan.totalSavedMs > 800);
+
+  const applied = applySmartCutPlan(proj, plan.regions, DEFAULT_SMART_CUT_OPTIONS);
+  assert.ok(applied.cutCount >= 4);
+  assert.ok(applied.savedMs > 800);
+  const deletedFillers = applied.project.transcript.words.filter((w) => w.isFiller && w.deleted);
+  assert.ok(deletedFillers.length >= 2);
+  // Downstream clip_coastal_2 on track_v1 should ripple earlier after clip_city_1's filler cut
+  const origCoastal = proj.clips.find((c) => c.id === 'clip_coastal_2')!;
+  const nextCoastal = applied.project.clips.find((c) => c.id === 'clip_coastal_2')!;
+  assert.ok(nextCoastal.startMs < origCoastal.startMs, 'Downstream V1 clip should ripple earlier after filler cuts');
+});
+
 
 
 

@@ -98,6 +98,7 @@ import {
   findNearestAdjacentPairAtTime,
   TRANSITION_PRESETS,
 } from '../core/transitions';
+import type { SmartCutRegion } from '../core/smartCut';
 import type {
   ClipAttributeSelection,
   CopiedClipAttributes,
@@ -226,6 +227,9 @@ interface TimelinePanelProps {
   onCopyClipAttributes?: (clipId: string) => void;
   onPasteClipAttributes?: (clipId: string, selection?: ClipAttributeSelection, targetIds?: string[]) => void;
   onResetClipFades?: (clipId: string, targetIds?: string[]) => void;
+  smartCutPreviewRegions?: SmartCutRegion[];
+  showSmartCutPreview?: boolean;
+  onOpenSmartCutForClip?: (clipId: string) => void;
 }
 
 const KF_PROPERTY_LABELS: Record<string, string> = {
@@ -383,6 +387,9 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onCopyClipAttributes,
   onPasteClipAttributes,
   onResetClipFades,
+  smartCutPreviewRegions = [],
+  showSmartCutPreview = false,
+  onOpenSmartCutForClip,
 }) => {
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const trackHeadersScrollRef = React.useRef<HTMLDivElement>(null);
@@ -1877,6 +1884,35 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             <span>Vol Line</span>
           </button>
 
+          {onOpenSmartCutForClip && (
+            <button
+              type="button"
+              data-testid="timeline-autocut-btn"
+              aria-label="Open Smart Silence and Filler Auto-Cut"
+              aria-pressed={showSmartCutPreview}
+              title="Preview & auto-cut silences and filler words across clips"
+              onClick={() => {
+                const targetId =
+                  selectedClipIds[0] ??
+                  project.clips.find((c) => {
+                    const tr = project.tracks.find((t) => t.id === c.trackId);
+                    const ast = project.mediaBin.find((m) => m.id === c.mediaId);
+                    return tr?.kind === 'audio' || Boolean(ast?.hasAudio);
+                  })?.id ??
+                  project.clips[0]?.id;
+                if (targetId) onOpenSmartCutForClip(targetId);
+              }}
+              className={`px-2 py-1 rounded border text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
+                showSmartCutPreview && smartCutPreviewRegions.some((r) => r.enabled)
+                  ? 'border-rose-500/80 text-rose-400 bg-rose-500/10'
+                  : 'border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+              }`}
+            >
+              <Scissors className="w-3 h-3 text-rose-400" />
+              <span>Auto-Cut</span>
+            </button>
+          )}
+
           {onToggleAudioMixer && (
             <button
               type="button"
@@ -2846,6 +2882,67 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                           }}
                           className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-amber-400/80 z-10"
                         />
+
+                        {/* Inline Smart Silence & Filler Cut-Zone Preview Overlays */}
+                        {showSmartCutPreview &&
+                          (() => {
+                            const clipCutRegions = smartCutPreviewRegions.filter(
+                              (r) => r.clipId === clip.id && r.enabled
+                            );
+                            if (clipCutRegions.length === 0) return null;
+                            return (
+                              <div
+                                data-testid={`clip-smartcut-overlay-${clip.id}`}
+                                aria-hidden="true"
+                                className="absolute inset-0 pointer-events-none rounded overflow-hidden z-[12]"
+                              >
+                                {clipCutRegions.map((reg) => {
+                                  const leftPct = Math.max(
+                                    0,
+                                    Math.min(100, (reg.localStartMs / Math.max(1, clip.durationMs)) * 100)
+                                  );
+                                  const widthPct = Math.max(
+                                    1.2,
+                                    Math.min(
+                                      100 - leftPct,
+                                      ((reg.localEndMs - reg.localStartMs) / Math.max(1, clip.durationMs)) *
+                                        100
+                                    )
+                                  );
+                                  const isFiller = reg.kind === 'filler';
+                                  return (
+                                    <div
+                                      key={reg.id}
+                                      style={{
+                                        left: `${leftPct.toFixed(2)}%`,
+                                        width: `${widthPct.toFixed(2)}%`,
+                                        backgroundImage: isFiller
+                                          ? 'repeating-linear-gradient(-45deg, rgba(245,158,11,0.34), rgba(245,158,11,0.34) 3px, rgba(245,158,11,0.12) 3px, rgba(245,158,11,0.12) 6px)'
+                                          : 'repeating-linear-gradient(-45deg, rgba(244,63,94,0.36), rgba(244,63,94,0.36) 3px, rgba(244,63,94,0.12) 3px, rgba(244,63,94,0.12) 6px)',
+                                      }}
+                                      className={`absolute top-0 bottom-0 border-x ${
+                                        isFiller
+                                          ? 'border-amber-400/80'
+                                          : 'border-rose-400/80'
+                                      }`}
+                                    >
+                                      {widthPct * (widthPx / 100) >= 24 && (
+                                        <span
+                                          className={`inline-block px-0.5 text-[7.5px] font-bold uppercase tracking-tight leading-tight ${
+                                            isFiller
+                                              ? 'bg-amber-500/90 text-zinc-950'
+                                              : 'bg-rose-500/90 text-white'
+                                          }`}
+                                        >
+                                          {isFiller ? 'FILL' : 'CUT'}
+                                        </span>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            );
+                          })()}
 
                         {/* Audio Fade Envelope Shading */}
                         {supportsAudioFade && (clampedFades.fadeInMs > 0 || clampedFades.fadeOutMs > 0) && (
@@ -4637,6 +4734,27 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     </button>
                   )}
                 </>
+              )}
+
+            {!isBatch &&
+              onOpenSmartCutForClip &&
+              (ctxTrack?.kind === 'audio' ||
+                Boolean(ctxAsset?.hasAudio) ||
+                project.transcript.words.some((w) => !w.deleted && w.clipId === ctxClip.id)) && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={isLocked}
+                  data-testid="ctx-smart-autocut"
+                  onClick={() => {
+                    onOpenSmartCutForClip(ctxClip.id);
+                    setClipContextMenu(null);
+                  }}
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
+                >
+                  <Scissors className="w-3 h-3 text-rose-400" />
+                  <span>Smart Silence &amp; Filler Cut...</span>
+                </button>
               )}
 
             {(selectedClipIds.length >= 2 || isCompound) && (

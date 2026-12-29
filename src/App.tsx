@@ -32,6 +32,12 @@ import {
   retimeClipKeyframesBatch,
 } from './core/keyframes';
 import {
+  applySmartCutPlan,
+  buildSmartCutPlan,
+  DEFAULT_SMART_CUT_OPTIONS,
+  type SmartCutOptions,
+} from './core/smartCut';
+import {
   createCommandHistory,
   createDeleteClipCommand,
   createPatchCommand,
@@ -213,6 +219,14 @@ export default function App() {
     nonce: number;
   } | null>(null);
   const [beatGrid, setBeatGrid] = React.useState<BeatGridState>(DEFAULT_BEAT_GRID_STATE);
+  const [smartCutScope, setSmartCutScope] = React.useState<'clip' | 'sequence'>('clip');
+  const [smartCutOptions, setSmartCutOptions] = React.useState<SmartCutOptions>(
+    DEFAULT_SMART_CUT_OPTIONS
+  );
+  const [smartCutDisabledIds, setSmartCutDisabledIds] = React.useState<Set<string>>(
+    () => new Set()
+  );
+  const [showSmartCutTimelinePreview, setShowSmartCutTimelinePreview] = React.useState(false);
 
   const dragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
   const batchDragOrigClipsRef = React.useRef<TimelineClip[] | null>(null);
@@ -538,6 +552,63 @@ export default function App() {
 
   const selectedClip =
     project.clips.find((c) => c.id === selectedClipIds[0]) ?? null;
+
+  const smartCutTargetIds = React.useMemo(() => {
+    if (smartCutScope === 'sequence') {
+      return project.clips.map((c) => c.id);
+    }
+    return selectedClip ? [selectedClip.id] : [];
+  }, [smartCutScope, project.clips, selectedClip]);
+
+  const smartCutPlan = React.useMemo(
+    () => buildSmartCutPlan(project, smartCutTargetIds, smartCutOptions, smartCutDisabledIds),
+    [project, smartCutTargetIds, smartCutOptions, smartCutDisabledIds]
+  );
+
+  const handleToggleSmartCutRegion = React.useCallback((regionId: string) => {
+    setSmartCutDisabledIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(regionId)) next.delete(regionId);
+      else next.add(regionId);
+      return next;
+    });
+  }, []);
+
+  const handleResetSmartCutDisabled = React.useCallback(() => {
+    setSmartCutDisabledIds(new Set());
+  }, []);
+
+  const handleApplySmartCut = React.useCallback(() => {
+    if (smartCutPlan.totalCutCount === 0) {
+      showNotice('No silence or filler regions matched the current threshold.');
+      return;
+    }
+    const res = applySmartCutPlan(project, smartCutPlan.regions, smartCutOptions);
+    if (res.cutCount <= 0) {
+      showNotice('Segments would become too short to slice safely.');
+      return;
+    }
+    commitProject(() => res.project, 'Smart Silence & Filler Cut');
+    setSmartCutDisabledIds(new Set());
+    showNotice(
+      `Cut ${res.cutCount} pause/filler region${res.cutCount === 1 ? '' : 's'} (-${(
+        res.savedMs / 1000
+      ).toFixed(2)}s)`
+    );
+  }, [project, smartCutPlan, smartCutOptions, commitProject, showNotice]);
+
+  const handleOpenSmartCutForClip = React.useCallback((clipId: string) => {
+    setSelectedClipIds([clipId]);
+    setShowInspector(true);
+    setShowSmartCutTimelinePreview(true);
+    setRequestedInspectorTab({ tab: 'audio', nonce: Date.now() });
+  }, []);
+
+  const handleInspectorTabChange = React.useCallback((tab: InspectorTab) => {
+    if (tab === 'audio') {
+      setShowSmartCutTimelinePreview(true);
+    }
+  }, []);
 
   const handleSplitAtPlayhead = React.useCallback(() => {
     const targetId =
@@ -2053,6 +2124,24 @@ export default function App() {
             if (selectedClipIds.length < 2) return;
             commitProject((p) => createCompoundClip(p, selectedClipIds, 'Nested Sequence'));
           }}
+          smartCutScope={smartCutScope}
+          onChangeSmartCutScope={(nextScope) => {
+            setSmartCutScope(nextScope);
+            setShowSmartCutTimelinePreview(true);
+          }}
+          smartCutOptions={smartCutOptions}
+          onChangeSmartCutOptions={(nextOpts) => {
+            setSmartCutOptions(nextOpts);
+            setShowSmartCutTimelinePreview(true);
+          }}
+          smartCutPlan={smartCutPlan}
+          smartCutDisabledIds={smartCutDisabledIds}
+          onToggleSmartCutRegion={handleToggleSmartCutRegion}
+          onResetSmartCutDisabled={handleResetSmartCutDisabled}
+          showSmartCutTimelinePreview={showSmartCutTimelinePreview}
+          onToggleSmartCutTimelinePreview={() => setShowSmartCutTimelinePreview((v) => !v)}
+          onApplySmartCut={handleApplySmartCut}
+          onTabChange={handleInspectorTabChange}
         />
       </div>
 
@@ -2886,6 +2975,9 @@ export default function App() {
               : 'Cleared clip fade-in and fade-out'
           );
         }}
+        smartCutPreviewRegions={showSmartCutTimelinePreview ? smartCutPlan.regions : []}
+        showSmartCutPreview={showSmartCutTimelinePreview}
+        onOpenSmartCutForClip={handleOpenSmartCutForClip}
       />
 
       <ExportModal
