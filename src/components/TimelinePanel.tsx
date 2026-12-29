@@ -33,21 +33,27 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { PasteAttributesDialog } from './PasteAttributesDialog';
+import { VolumeCurvePopover } from './VolumeCurvePopover';
 import {
   buildVolumeAutomationGeometry,
   clampClipFades,
   clearClipVolumeAutomation,
   evaluateClipVolumeDbAtMs,
   formatVolumeDb,
+  formatVolumeEasingLabel,
+  getSegmentBezierHandleFracs,
   hasVolumeAutomation,
   moveVolumeKeyframe,
   normYToVolumeDb,
   removeVolumeKeyframe,
   sampleClipWaveformBars,
+  setVolumeKeyframeEasing,
   shiftClipVolumeFromBase,
+  updateSegmentBezierFromHandleFrac,
   upsertVolumeKeyframe,
   VOLUME_DB_MAX,
   VOLUME_DB_MIN,
+  type VolumeAutomationNode,
   volumeDbToNormY,
 } from '../core/audioMix';
 import {
@@ -436,6 +442,16 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   const [pasteAttrDialogTargets, setPasteAttrDialogTargets] = React.useState<string[] | null>(null);
   const [showVolumeAutomation, setShowVolumeAutomation] = React.useState<boolean>(true);
   const [activeVolDragClipId, setActiveVolDragClipId] = React.useState<string | null>(null);
+  const [selectedVolNode, setSelectedVolNode] = React.useState<{
+    clipId: string;
+    nodeId: string;
+  } | null>(null);
+  const [volCurvePopover, setVolCurvePopover] = React.useState<{
+    clipId: string;
+    nodeId: string;
+    anchorX: number;
+    anchorY: number;
+  } | null>(null);
 
   const lanesContainerRef = React.useRef<HTMLDivElement>(null);
   const trackLaneRefs = React.useRef<Record<string, HTMLDivElement | null>>({});
@@ -558,6 +574,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       | 'fade-out'
       | 'vol-line'
       | 'vol-node'
+      | 'vol-bezier'
       | 'work-area-in'
       | 'work-area-out'
       | 'work-area-move'
@@ -593,6 +610,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     origVolNodeTimeMs?: number;
     origVolNodeDb?: number;
     volBandHeightPx?: number;
+    volBezierHandle?: 'p1' | 'p2';
+    volBezierN0?: VolumeAutomationNode;
+    volBezierN1?: VolumeAutomationNode;
+    volBezierInit?: [number, number, number, number];
+    volBandRect?: { left: number; top: number; width: number; height: number };
     origWorkInMs?: number;
     origWorkOutMs?: number;
     moved?: boolean;
@@ -1172,6 +1194,39 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
           snapped: snappedSource,
         });
       } else if (
+        st.kind === 'vol-bezier' &&
+        st.clipId &&
+        st.origClipSnapshot &&
+        st.volBezierHandle &&
+        st.volBezierN0 &&
+        st.volBezierN1 &&
+        st.volBezierInit &&
+        st.volBandRect
+      ) {
+        if (!st.moved) st.moved = true;
+        const dragXFrac = (e.clientX - st.volBandRect.left) / Math.max(1, st.volBandRect.width);
+        const dragYFrac = (e.clientY - st.volBandRect.top) / Math.max(1, st.volBandRect.height);
+        const nextBezier = updateSegmentBezierFromHandleFrac(
+          st.volBezierN0,
+          st.volBezierN1,
+          st.volBezierInit,
+          st.volBezierHandle,
+          dragXFrac,
+          dragYFrac
+        );
+        onPreviewClipVolume?.(
+          st.clipId,
+          setVolumeKeyframeEasing(st.origClipSnapshot, st.volBezierN0.id, 'bezier', nextBezier)
+        );
+        setDragReadout({
+          clipId: st.clipId,
+          label: `${st.volBezierHandle.toUpperCase()} (${(
+            st.volBezierHandle === 'p1' ? nextBezier[0] : nextBezier[2]
+          ).toFixed(2)}, ${(
+            st.volBezierHandle === 'p1' ? nextBezier[1] : nextBezier[3]
+          ).toFixed(2)}) · Bezier`,
+        });
+      } else if (
         (st.kind === 'work-area-in' || st.kind === 'work-area-out' || st.kind === 'work-area-move') &&
         st.origWorkInMs !== undefined &&
         st.origWorkOutMs !== undefined &&
@@ -1311,11 +1366,18 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         setSelectedKfs(null);
       } else if ((st?.kind === 'fade-in' || st?.kind === 'fade-out') && st.clipId) {
         onCommitClipFade?.(st.clipId);
-      } else if ((st?.kind === 'vol-line' || st?.kind === 'vol-node') && st.clipId) {
+      } else if (
+        (st?.kind === 'vol-line' || st?.kind === 'vol-node' || st?.kind === 'vol-bezier') &&
+        st.clipId
+      ) {
         if (st.moved) {
           onCommitClipVolume?.(
             st.clipId,
-            st.kind === 'vol-node' ? 'Edit Volume Automation' : 'Adjust Clip Volume'
+            st.kind === 'vol-bezier'
+              ? 'Edit Volume Bezier Handle'
+              : st.kind === 'vol-node'
+              ? 'Edit Volume Automation'
+              : 'Adjust Clip Volume'
           );
         } else {
           onCommitClipVolume?.(st.clipId, 'Edit Volume Automation');
@@ -3192,143 +3254,361 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                       </title>
                                     </polyline>
                                   )}
+                                  {/* Inline Bezier Tangent Arms for Selected Segment */}
+                                  {!track.locked &&
+                                    selectedVolNode?.clipId === clip.id &&
+                                    (() => {
+                                      const selIdx = volGeom.nodes.findIndex(
+                                        (n) => n.id === selectedVolNode.nodeId
+                                      );
+                                      if (selIdx < 0 || selIdx >= volGeom.nodes.length - 1) {
+                                        return null;
+                                      }
+                                      const n0 = volGeom.nodes[selIdx];
+                                      const n1 = volGeom.nodes[selIdx + 1];
+                                      if (n0.easing === 'hold') return null;
+                                      if ((n1.xFrac - n0.xFrac) * widthPx < 26) return null;
+                                      const h = getSegmentBezierHandleFracs(n0, n1);
+                                      return (
+                                        <g className="pointer-events-none">
+                                          <line
+                                            x1={(n0.xFrac * 100).toFixed(2)}
+                                            y1={(n0.yFrac * 100).toFixed(2)}
+                                            x2={(h.p1x * 100).toFixed(2)}
+                                            y2={(h.p1y * 100).toFixed(2)}
+                                            stroke="rgba(255,255,255,0.75)"
+                                            strokeWidth="1"
+                                            strokeDasharray="2 2"
+                                            vectorEffect="non-scaling-stroke"
+                                          />
+                                          <line
+                                            x1={(n1.xFrac * 100).toFixed(2)}
+                                            y1={(n1.yFrac * 100).toFixed(2)}
+                                            x2={(h.p2x * 100).toFixed(2)}
+                                            y2={(h.p2y * 100).toFixed(2)}
+                                            stroke="rgba(255,255,255,0.75)"
+                                            strokeWidth="1"
+                                            strokeDasharray="2 2"
+                                            vectorEffect="non-scaling-stroke"
+                                          />
+                                        </g>
+                                      );
+                                    })()}
                                 </svg>
+
+                                {/* Inline Draggable Bezier Tangent Handles (P1 / P2) */}
+                                {!track.locked &&
+                                  selectedVolNode?.clipId === clip.id &&
+                                  (() => {
+                                    const selIdx = volGeom.nodes.findIndex(
+                                      (n) => n.id === selectedVolNode.nodeId
+                                    );
+                                    if (selIdx < 0 || selIdx >= volGeom.nodes.length - 1) {
+                                      return null;
+                                    }
+                                    const n0 = volGeom.nodes[selIdx];
+                                    const n1 = volGeom.nodes[selIdx + 1];
+                                    if (n0.easing === 'hold') return null;
+                                    if ((n1.xFrac - n0.xFrac) * widthPx < 26) return null;
+                                    const h = getSegmentBezierHandleFracs(n0, n1);
+                                    const startBezierDrag = (
+                                      e: React.MouseEvent<HTMLButtonElement>,
+                                      handle: 'p1' | 'p2'
+                                    ) => {
+                                      e.stopPropagation();
+                                      const container = e.currentTarget.closest(
+                                        `[data-testid="clip-vol-band-${clip.id}"]`
+                                      );
+                                      const rect = container?.getBoundingClientRect();
+                                      if (!rect) return;
+                                      setActiveVolDragClipId(clip.id);
+                                      dragStateRef.current = {
+                                        kind: 'vol-bezier',
+                                        clipId: clip.id,
+                                        origClipSnapshot: clip,
+                                        volBezierHandle: handle,
+                                        volBezierN0: n0,
+                                        volBezierN1: n1,
+                                        volBezierInit: h.bezier,
+                                        volBandRect: {
+                                          left: rect.left,
+                                          top: rect.top,
+                                          width: rect.width,
+                                          height: rect.height,
+                                        },
+                                        startX: e.clientX,
+                                        startY: e.clientY,
+                                        moved: false,
+                                      };
+                                      setDragReadout({
+                                        clipId: clip.id,
+                                        label: `${handle.toUpperCase()} (${(
+                                          handle === 'p1' ? h.bezier[0] : h.bezier[2]
+                                        ).toFixed(2)}, ${(
+                                          handle === 'p1' ? h.bezier[1] : h.bezier[3]
+                                        ).toFixed(2)}) · Bezier`,
+                                      });
+                                    };
+                                    return (
+                                      <>
+                                        <button
+                                          type="button"
+                                          data-testid={`clip-vol-bezier-p1-${clip.id}`}
+                                          aria-label="Drag ease-out Bezier handle P1"
+                                          title="Drag to shape ease-out Bezier tangent (P1)"
+                                          style={{
+                                            left: `${(h.p1x * 100).toFixed(2)}%`,
+                                            top: `${(h.p1y * 100).toFixed(2)}%`,
+                                          }}
+                                          onMouseDown={(e) => startBezierDrag(e, 'p1')}
+                                          className={`absolute -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full border border-zinc-950 shadow-md pointer-events-auto cursor-grab active:cursor-grabbing z-[16] transition-transform hover:scale-125 ${
+                                            track.kind === 'audio'
+                                              ? 'bg-emerald-400'
+                                              : 'bg-amber-400'
+                                          }`}
+                                        />
+                                        <button
+                                          type="button"
+                                          data-testid={`clip-vol-bezier-p2-${clip.id}`}
+                                          aria-label="Drag ease-in Bezier handle P2"
+                                          title="Drag to shape ease-in Bezier tangent (P2)"
+                                          style={{
+                                            left: `${(h.p2x * 100).toFixed(2)}%`,
+                                            top: `${(h.p2y * 100).toFixed(2)}%`,
+                                          }}
+                                          onMouseDown={(e) => startBezierDrag(e, 'p2')}
+                                          className="absolute -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white border border-zinc-950 shadow-md pointer-events-auto cursor-grab active:cursor-grabbing z-[16] transition-transform hover:scale-125"
+                                        />
+                                      </>
+                                    );
+                                  })()}
 
                                 {/* Draggable Volume Automation Keyframe Nodes */}
                                 {!track.locked &&
-                                  volGeom.nodes.map((node) => (
-                                    <button
-                                      key={node.id}
-                                      type="button"
-                                      data-testid={`clip-vol-node-${clip.id}-${node.id}`}
-                                      aria-label={`Volume keyframe ${formatVolumeDb(
-                                        node.db
-                                      )} at ${(node.timeMs / 1000).toFixed(2)}s`}
-                                      title={`${formatVolumeDb(node.db)} @ ${(
-                                        node.timeMs / 1000
-                                      ).toFixed(2)}s (drag to move, double-click or Delete to remove)`}
-                                      style={{
-                                        left: `${(node.xFrac * 100).toFixed(2)}%`,
-                                        top: `${(node.yFrac * 100).toFixed(2)}%`,
-                                      }}
-                                      onMouseDown={(e) => {
-                                        e.stopPropagation();
-                                        onSelectClip(clip.id, false);
-                                        const container = e.currentTarget.closest(
-                                          `[data-testid="clip-vol-band-${clip.id}"]`
-                                        );
-                                        const safeH = Math.max(
-                                          18,
-                                          container?.getBoundingClientRect().height ??
-                                            bandHeightPx
-                                        );
-                                        setActiveVolDragClipId(clip.id);
-                                        dragStateRef.current = {
-                                          kind: 'vol-node',
-                                          clipId: clip.id,
-                                          volNodeId: node.id,
-                                          origClipSnapshot: clip,
-                                          origStartMs: clip.startMs,
-                                          clipDurationMs: clip.durationMs,
-                                          origVolNodeTimeMs: node.timeMs,
-                                          origVolNodeDb: node.db,
-                                          volBandHeightPx: safeH,
-                                          startX: e.clientX,
-                                          startY: e.clientY,
-                                          moved: false,
-                                        };
-                                        setDragReadout({
-                                          clipId: clip.id,
-                                          label: `Vol ${formatVolumeDb(node.db)} · ${(
+                                  volGeom.nodes.map((node) => {
+                                    const isNodeSelected =
+                                      selectedVolNode?.clipId === clip.id &&
+                                      selectedVolNode.nodeId === node.id;
+                                    const shapeClass =
+                                      node.easing === 'hold'
+                                        ? 'rounded-[2px]'
+                                        : node.easing === 'easeIn' ||
+                                          node.easing === 'easeOut' ||
+                                          node.easing === 'easeInOut'
+                                        ? 'rotate-45 rounded-[2px]'
+                                        : 'rounded-full';
+                                    const openPopoverAtNode = (el: HTMLElement) => {
+                                      const rect = el.getBoundingClientRect();
+                                      setSelectedVolNode({ clipId: clip.id, nodeId: node.id });
+                                      setVolCurvePopover({
+                                        clipId: clip.id,
+                                        nodeId: node.id,
+                                        anchorX: rect.left + rect.width / 2,
+                                        anchorY: rect.top + rect.height / 2,
+                                      });
+                                    };
+                                    return (
+                                      <React.Fragment key={node.id}>
+                                        <button
+                                          type="button"
+                                          data-testid={`clip-vol-node-${clip.id}-${node.id}`}
+                                          aria-label={`Volume keyframe ${formatVolumeDb(
+                                            node.db
+                                          )} at ${(node.timeMs / 1000).toFixed(2)}s (${formatVolumeEasingLabel(
+                                            node.easing
+                                          )})`}
+                                          title={`${formatVolumeDb(node.db)} @ ${(
                                             node.timeMs / 1000
-                                          ).toFixed(2)}s`,
-                                        });
-                                      }}
-                                      onDoubleClick={(e) => {
-                                        e.stopPropagation();
-                                        onMutateClipVolume?.(
-                                          clip.id,
-                                          removeVolumeKeyframe(clip, node.id),
-                                          'Remove Volume Keyframe'
-                                        );
-                                      }}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Delete' || e.key === 'Backspace') {
-                                          e.preventDefault();
-                                          e.stopPropagation();
-                                          onMutateClipVolume?.(
-                                            clip.id,
-                                            removeVolumeKeyframe(clip, node.id),
-                                            'Remove Volume Keyframe'
-                                          );
-                                          return;
-                                        }
-                                        const dbStep = e.shiftKey ? 2 : 0.5;
-                                        const timeStep = e.shiftKey ? 200 : 50;
-                                        if (e.key === 'ArrowUp') {
-                                          e.preventDefault();
-                                          onMutateClipVolume?.(
-                                            clip.id,
-                                            moveVolumeKeyframe(
-                                              clip,
-                                              node.id,
-                                              node.timeMs,
-                                              node.db + dbStep
-                                            ),
-                                            'Nudge Volume Keyframe'
-                                          );
-                                        } else if (e.key === 'ArrowDown') {
-                                          e.preventDefault();
-                                          onMutateClipVolume?.(
-                                            clip.id,
-                                            moveVolumeKeyframe(
-                                              clip,
-                                              node.id,
-                                              node.timeMs,
-                                              node.db - dbStep
-                                            ),
-                                            'Nudge Volume Keyframe'
-                                          );
-                                        } else if (e.key === 'ArrowLeft') {
-                                          e.preventDefault();
-                                          onMutateClipVolume?.(
-                                            clip.id,
-                                            moveVolumeKeyframe(
-                                              clip,
-                                              node.id,
-                                              node.timeMs - timeStep,
-                                              node.db
-                                            ),
-                                            'Nudge Volume Keyframe'
-                                          );
-                                        } else if (e.key === 'ArrowRight') {
-                                          e.preventDefault();
-                                          onMutateClipVolume?.(
-                                            clip.id,
-                                            moveVolumeKeyframe(
-                                              clip,
-                                              node.id,
-                                              node.timeMs + timeStep,
-                                              node.db
-                                            ),
-                                            'Nudge Volume Keyframe'
-                                          );
-                                        } else if (e.key === '0') {
-                                          e.preventDefault();
-                                          onMutateClipVolume?.(
-                                            clip.id,
-                                            moveVolumeKeyframe(clip, node.id, node.timeMs, 0),
-                                            'Reset Volume Keyframe'
-                                          );
-                                        }
-                                      }}
-                                      className={`absolute -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full border border-zinc-950 shadow-md pointer-events-auto cursor-move transition-transform hover:scale-125 focus:scale-125 focus:outline-none focus:ring-2 focus:ring-white ${
-                                        track.kind === 'audio'
-                                          ? 'bg-emerald-300 hover:bg-white'
-                                          : 'bg-amber-300 hover:bg-white'
-                                      }`}
-                                    />
-                                  ))}
+                                          ).toFixed(2)}s · ${formatVolumeEasingLabel(
+                                            node.easing
+                                          )} (drag to move, right-click or E for Bezier curve, double-click to remove)`}
+                                          style={{
+                                            left: `${(node.xFrac * 100).toFixed(2)}%`,
+                                            top: `${(node.yFrac * 100).toFixed(2)}%`,
+                                          }}
+                                          onMouseDown={(e) => {
+                                            e.stopPropagation();
+                                            if (e.button === 2) return;
+                                            onSelectClip(clip.id, false);
+                                            setSelectedVolNode({
+                                              clipId: clip.id,
+                                              nodeId: node.id,
+                                            });
+                                            const container = e.currentTarget.closest(
+                                              `[data-testid="clip-vol-band-${clip.id}"]`
+                                            );
+                                            const safeH = Math.max(
+                                              18,
+                                              container?.getBoundingClientRect().height ??
+                                                bandHeightPx
+                                            );
+                                            setActiveVolDragClipId(clip.id);
+                                            dragStateRef.current = {
+                                              kind: 'vol-node',
+                                              clipId: clip.id,
+                                              volNodeId: node.id,
+                                              origClipSnapshot: clip,
+                                              origStartMs: clip.startMs,
+                                              clipDurationMs: clip.durationMs,
+                                              origVolNodeTimeMs: node.timeMs,
+                                              origVolNodeDb: node.db,
+                                              volBandHeightPx: safeH,
+                                              startX: e.clientX,
+                                              startY: e.clientY,
+                                              moved: false,
+                                            };
+                                            setDragReadout({
+                                              clipId: clip.id,
+                                              label: `Vol ${formatVolumeDb(node.db)} · ${(
+                                                node.timeMs / 1000
+                                              ).toFixed(2)}s`,
+                                            });
+                                          }}
+                                          onContextMenu={(e) => {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            openPopoverAtNode(e.currentTarget);
+                                          }}
+                                          onDoubleClick={(e) => {
+                                            e.stopPropagation();
+                                            if (
+                                              volCurvePopover?.clipId === clip.id &&
+                                              volCurvePopover.nodeId === node.id
+                                            ) {
+                                              setVolCurvePopover(null);
+                                            }
+                                            if (
+                                              selectedVolNode?.clipId === clip.id &&
+                                              selectedVolNode.nodeId === node.id
+                                            ) {
+                                              setSelectedVolNode(null);
+                                            }
+                                            onMutateClipVolume?.(
+                                              clip.id,
+                                              removeVolumeKeyframe(clip, node.id),
+                                              'Remove Volume Keyframe'
+                                            );
+                                          }}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'e' || e.key === 'E') {
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              openPopoverAtNode(e.currentTarget);
+                                              return;
+                                            }
+                                            if (e.key === 'Delete' || e.key === 'Backspace') {
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              setSelectedVolNode(null);
+                                              setVolCurvePopover(null);
+                                              onMutateClipVolume?.(
+                                                clip.id,
+                                                removeVolumeKeyframe(clip, node.id),
+                                                'Remove Volume Keyframe'
+                                              );
+                                              return;
+                                            }
+                                            const dbStep = e.shiftKey ? 2 : 0.5;
+                                            const timeStep = e.shiftKey ? 200 : 50;
+                                            if (e.key === 'ArrowUp') {
+                                              e.preventDefault();
+                                              onMutateClipVolume?.(
+                                                clip.id,
+                                                moveVolumeKeyframe(
+                                                  clip,
+                                                  node.id,
+                                                  node.timeMs,
+                                                  node.db + dbStep
+                                                ),
+                                                'Nudge Volume Keyframe'
+                                              );
+                                            } else if (e.key === 'ArrowDown') {
+                                              e.preventDefault();
+                                              onMutateClipVolume?.(
+                                                clip.id,
+                                                moveVolumeKeyframe(
+                                                  clip,
+                                                  node.id,
+                                                  node.timeMs,
+                                                  node.db - dbStep
+                                                ),
+                                                'Nudge Volume Keyframe'
+                                              );
+                                            } else if (e.key === 'ArrowLeft') {
+                                              e.preventDefault();
+                                              onMutateClipVolume?.(
+                                                clip.id,
+                                                moveVolumeKeyframe(
+                                                  clip,
+                                                  node.id,
+                                                  node.timeMs - timeStep,
+                                                  node.db
+                                                ),
+                                                'Nudge Volume Keyframe'
+                                              );
+                                            } else if (e.key === 'ArrowRight') {
+                                              e.preventDefault();
+                                              onMutateClipVolume?.(
+                                                clip.id,
+                                                moveVolumeKeyframe(
+                                                  clip,
+                                                  node.id,
+                                                  node.timeMs + timeStep,
+                                                  node.db
+                                                ),
+                                                'Nudge Volume Keyframe'
+                                              );
+                                            } else if (e.key === '0') {
+                                              e.preventDefault();
+                                              onMutateClipVolume?.(
+                                                clip.id,
+                                                moveVolumeKeyframe(clip, node.id, node.timeMs, 0),
+                                                'Reset Volume Keyframe'
+                                              );
+                                            }
+                                          }}
+                                          className={`absolute -translate-x-1/2 -translate-y-1/2 w-2.5 h-2.5 border border-zinc-950 shadow-md pointer-events-auto cursor-move z-[15] transition-transform hover:scale-125 focus:scale-125 focus:outline-none focus:ring-2 focus:ring-white ${shapeClass} ${
+                                            isNodeSelected
+                                              ? 'ring-2 ring-white scale-125'
+                                              : node.easing === 'bezier'
+                                              ? 'ring-1 ring-white/80'
+                                              : ''
+                                          } ${
+                                            track.kind === 'audio'
+                                              ? 'bg-emerald-300 hover:bg-white'
+                                              : 'bg-amber-300 hover:bg-white'
+                                          }`}
+                                        />
+                                        {/* Compact curve trigger chip above selected node */}
+                                        {isNodeSelected && !activeReadout && (
+                                          <button
+                                            type="button"
+                                            data-testid={`clip-vol-curve-btn-${clip.id}-${node.id}`}
+                                            title="Open Bezier curve editor (or press E / right-click node)"
+                                            style={{
+                                              left: `${Math.max(
+                                                12,
+                                                Math.min(88, node.xFrac * 100)
+                                              ).toFixed(2)}%`,
+                                              top: `${(node.yFrac * 100).toFixed(2)}%`,
+                                            }}
+                                            onMouseDown={(e) => e.stopPropagation()}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              openPopoverAtNode(e.currentTarget);
+                                            }}
+                                            className={`absolute -translate-x-1/2 -translate-y-[155%] px-1 py-0.5 rounded border bg-zinc-950/95 text-[8px] font-mono-tabular leading-none whitespace-nowrap shadow-lg pointer-events-auto z-[22] hover:brightness-125 ${
+                                              track.kind === 'audio'
+                                                ? 'border-emerald-400/70 text-emerald-300'
+                                                : 'border-amber-400/70 text-amber-300'
+                                            }`}
+                                          >
+                                            {formatVolumeEasingLabel(node.easing)} ▾
+                                          </button>
+                                        )}
+                                      </React.Fragment>
+                                    );
+                                  })}
                               </div>
                             );
                           })()}
@@ -4289,6 +4569,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                       const curDb = evaluateClipVolumeDbAtMs(ctxClip, localMs);
                       const added = upsertVolumeKeyframe(ctxClip, localMs, curDb);
                       onMutateClipVolume(ctxClip.id, added.clip, 'Add Volume Keyframe');
+                      setSelectedVolNode({ clipId: ctxClip.id, nodeId: added.nodeId });
                       setClipContextMenu(null);
                     }}
                     className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
@@ -4296,6 +4577,41 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     <Activity className="w-3 h-3 text-emerald-500" />
                     <span>Add Volume Node Here</span>
                   </button>
+                  {hasVolumeAutomation(ctxClip) && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={isLocked}
+                      data-testid="ctx-edit-vol-curve"
+                      onClick={() => {
+                        const localMs = Math.max(
+                          0,
+                          Math.min(
+                            ctxClip.durationMs,
+                            clipContextMenu.clickTimeMs - ctxClip.startMs
+                          )
+                        );
+                        const kfs = ctxClip.keyframes.volumeDb ?? [];
+                        const nearest = kfs.reduce((best, cur) =>
+                          Math.abs(cur.timeMs - localMs) < Math.abs(best.timeMs - localMs)
+                            ? cur
+                            : best
+                        );
+                        setSelectedVolNode({ clipId: ctxClip.id, nodeId: nearest.id });
+                        setVolCurvePopover({
+                          clipId: ctxClip.id,
+                          nodeId: nearest.id,
+                          anchorX: clipContextMenu.x,
+                          anchorY: clipContextMenu.y,
+                        });
+                        setClipContextMenu(null);
+                      }}
+                      className="w-full px-2.5 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 flex items-center gap-1.5"
+                    >
+                      <Sliders className="w-3 h-3 text-emerald-500" />
+                      <span>Edit Volume Bezier Curve...</span>
+                    </button>
+                  )}
                   {(hasVolumeAutomation(ctxClip) || Math.abs(ctxClip.audio.volumeDb) >= 0.1) && (
                     <button
                       type="button"
@@ -4397,6 +4713,35 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         }}
         onClose={() => setPasteAttrDialogTargets(null)}
       />
+
+      {volCurvePopover &&
+        onPreviewClipVolume &&
+        onCommitClipVolume &&
+        onMutateClipVolume &&
+        (() => {
+          const targetClip = project.clips.find((c) => c.id === volCurvePopover.clipId);
+          const targetTrack = targetClip
+            ? project.tracks.find((t) => t.id === targetClip.trackId)
+            : null;
+          if (!targetClip || !targetTrack) return null;
+          return (
+            <VolumeCurvePopover
+              clip={targetClip}
+              trackKind={targetTrack.kind}
+              nodeId={volCurvePopover.nodeId}
+              anchorX={volCurvePopover.anchorX}
+              anchorY={volCurvePopover.anchorY}
+              onSelectNode={(nextId) => {
+                setSelectedVolNode({ clipId: targetClip.id, nodeId: nextId });
+                setVolCurvePopover((prev) => (prev ? { ...prev, nodeId: nextId } : null));
+              }}
+              onPreviewClipVolume={onPreviewClipVolume}
+              onCommitClipVolume={onCommitClipVolume}
+              onMutateClipVolume={onMutateClipVolume}
+              onClose={() => setVolCurvePopover(null)}
+            />
+          );
+        })()}
 
       <MarkersManagerPopover
         isOpen={showMarkersManager}

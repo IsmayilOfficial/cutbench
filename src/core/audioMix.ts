@@ -17,6 +17,70 @@ export interface VolumeAutomationNode {
   xFrac: number;
   yFrac: number;
   easing: EasingType;
+  bezier?: [number, number, number, number];
+}
+
+export interface VolumeEasingPreset {
+  id: string;
+  label: string;
+  easing: EasingType;
+  bezier?: [number, number, number, number];
+}
+
+export const VOLUME_EASING_PRESETS: VolumeEasingPreset[] = [
+  { id: 'linear', label: 'Linear', easing: 'linear', bezier: [0, 0, 1, 1] },
+  { id: 'easeIn', label: 'Ease In', easing: 'easeIn', bezier: [0.42, 0, 1, 1] },
+  { id: 'easeOut', label: 'Ease Out', easing: 'easeOut', bezier: [0, 0, 0.58, 1] },
+  { id: 'easeInOut', label: 'In-Out', easing: 'easeInOut', bezier: [0.42, 0, 0.58, 1] },
+  { id: 'smoothS', label: 'Smooth S', easing: 'bezier', bezier: [0.65, 0, 0.35, 1] },
+  { id: 'fastDip', label: 'Fast Dip', easing: 'bezier', bezier: [0.16, 1, 0.3, 1] },
+  { id: 'slowRise', label: 'Slow Rise', easing: 'bezier', bezier: [0.7, 0, 0.84, 0] },
+  { id: 'hold', label: 'Hold', easing: 'hold' },
+];
+
+export function clampVolumeBezier(
+  bezier: [number, number, number, number]
+): [number, number, number, number] {
+  const c = (v: number) =>
+    Math.round(Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0)) * 100) / 100;
+  return [c(bezier[0]), c(bezier[1]), c(bezier[2]), c(bezier[3])];
+}
+
+export function getVolumeEasingBezier(
+  easing: EasingType,
+  custom?: [number, number, number, number]
+): [number, number, number, number] {
+  switch (easing) {
+    case 'linear':
+      return [0, 0, 1, 1];
+    case 'easeIn':
+      return [0.42, 0, 1, 1];
+    case 'easeOut':
+      return [0, 0, 0.58, 1];
+    case 'easeInOut':
+      return [0.42, 0, 0.58, 1];
+    case 'bezier':
+      return custom ? clampVolumeBezier(custom) : [0.42, 0, 0.58, 1];
+    case 'hold':
+      return [1, 0, 1, 0];
+  }
+}
+
+export function formatVolumeEasingLabel(easing: EasingType): string {
+  switch (easing) {
+    case 'linear':
+      return 'Linear';
+    case 'easeIn':
+      return 'Ease In';
+    case 'easeOut':
+      return 'Ease Out';
+    case 'easeInOut':
+      return 'In-Out';
+    case 'bezier':
+      return 'Bezier';
+    case 'hold':
+      return 'Hold';
+  }
 }
 
 export function clampVolumeDb(db: number | undefined | null): number {
@@ -92,6 +156,7 @@ export function buildVolumeAutomationGeometry(clip: TimelineClip): {
       xFrac: timeMs / dur,
       yFrac: volumeDbToNormY(db),
       easing: kf.easing,
+      bezier: kf.bezier ? clampVolumeBezier(kf.bezier) : undefined,
     };
   });
 
@@ -107,7 +172,7 @@ export function buildVolumeAutomationGeometry(clip: TimelineClip): {
       if (n0.easing === 'hold') {
         polyline.push({ xFrac: n1.xFrac, yFrac: n0.yFrac, db: n0.db, timeMs: n1.timeMs });
       } else if (n0.easing !== 'linear' && n1.timeMs - n0.timeMs > 20) {
-        const steps = 8;
+        const steps = 16;
         for (let s = 1; s < steps; s++) {
           const tMs = n0.timeMs + ((n1.timeMs - n0.timeMs) * s) / steps;
           const db = evaluateClipVolumeDbAtMs(clip, tMs);
@@ -250,6 +315,98 @@ export function clearClipVolumeAutomation(
     audio: resetToUnity ? { ...clip.audio, volumeDb: 0 } : clip.audio,
     keyframes: { ...clip.keyframes, volumeDb: [] },
   };
+}
+
+export function setVolumeKeyframeEasing(
+  clip: TimelineClip,
+  keyframeId: string,
+  easing: EasingType,
+  bezier?: [number, number, number, number]
+): TimelineClip {
+  const existing = clip.keyframes?.volumeDb;
+  if (!existing || existing.length === 0) return clip;
+  const nextBezier =
+    easing === 'bezier'
+      ? clampVolumeBezier(bezier ?? getVolumeEasingBezier('bezier'))
+      : undefined;
+  const nextList = existing.map((kf) =>
+    kf.id === keyframeId ? { ...kf, easing, bezier: nextBezier } : kf
+  );
+  return {
+    ...clip,
+    keyframes: { ...clip.keyframes, volumeDb: nextList },
+  };
+}
+
+export function setAllVolumeKeyframesEasing(
+  clip: TimelineClip,
+  easing: EasingType,
+  bezier?: [number, number, number, number]
+): TimelineClip {
+  const existing = clip.keyframes?.volumeDb;
+  if (!existing || existing.length === 0) return clip;
+  const nextBezier =
+    easing === 'bezier'
+      ? clampVolumeBezier(bezier ?? getVolumeEasingBezier('bezier'))
+      : undefined;
+  const nextList = existing.map((kf) => ({ ...kf, easing, bezier: nextBezier }));
+  return {
+    ...clip,
+    keyframes: { ...clip.keyframes, volumeDb: nextList },
+  };
+}
+
+/**
+ * Computes normalized timeline overlay coordinates for a volume segment's P1 and P2 Bezier handles.
+ */
+export function getSegmentBezierHandleFracs(
+  n0: VolumeAutomationNode,
+  n1: VolumeAutomationNode
+): {
+  p1x: number;
+  p1y: number;
+  p2x: number;
+  p2y: number;
+  bezier: [number, number, number, number];
+} {
+  const bezier = getVolumeEasingBezier(n0.easing, n0.bezier);
+  const dx = n1.xFrac - n0.xFrac;
+  const dy = n1.yFrac - n0.yFrac;
+  return {
+    p1x: n0.xFrac + bezier[0] * dx,
+    p1y: n0.yFrac + bezier[1] * dy,
+    p2x: n0.xFrac + bezier[2] * dx,
+    p2y: n0.yFrac + bezier[3] * dy,
+    bezier,
+  };
+}
+
+/**
+ * Converts a dragged inline Bezier handle position (in clip-normalized 0..1 coordinates)
+ * back into a clamped cubic-bezier tuple [x1, y1, x2, y2].
+ */
+export function updateSegmentBezierFromHandleFrac(
+  n0: VolumeAutomationNode,
+  n1: VolumeAutomationNode,
+  currentBezier: [number, number, number, number],
+  handle: 'p1' | 'p2',
+  dragXFrac: number,
+  dragYFrac: number
+): [number, number, number, number] {
+  const dx = n1.xFrac - n0.xFrac;
+  const dy = n1.yFrac - n0.yFrac;
+  const nx = Math.abs(dx) > 1e-4 ? (dragXFrac - n0.xFrac) / dx : handle === 'p1' ? 0 : 1;
+  const ny =
+    Math.abs(dy) > 0.005
+      ? (dragYFrac - n0.yFrac) / dy
+      : handle === 'p1'
+      ? currentBezier[1]
+      : currentBezier[3];
+  const next: [number, number, number, number] =
+    handle === 'p1'
+      ? [nx, ny, currentBezier[2], currentBezier[3]]
+      : [currentBezier[0], currentBezier[1], nx, ny];
+  return clampVolumeBezier(next);
 }
 
 export const EQ_MIN_DB = -12;

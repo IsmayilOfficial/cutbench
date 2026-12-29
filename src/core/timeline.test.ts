@@ -112,6 +112,7 @@ import {
   applyLufsNormalization,
   buildVolumeAutomationGeometry,
   clampClipFades,
+  clampVolumeBezier,
   clearClipVolumeAutomation,
   computeDuckIntervals,
   computeEqResponseDb,
@@ -121,6 +122,9 @@ import {
   encodeWavFromStereoPcm,
   evaluateClipVolumeDbAtMs,
   formatVolumeDb,
+  formatVolumeEasingLabel,
+  getSegmentBezierHandleFracs,
+  getVolumeEasingBezier,
   hasVolumeAutomation,
   isClipDuckedAtTime,
   mixProjectAudioBuffers,
@@ -128,8 +132,12 @@ import {
   normYToVolumeDb,
   removeVolumeKeyframe,
   sampleClipWaveformBars,
+  setAllVolumeKeyframesEasing,
+  setVolumeKeyframeEasing,
   shiftClipVolumeFromBase,
+  updateSegmentBezierFromHandleFrac,
   upsertVolumeKeyframe,
+  VOLUME_EASING_PRESETS,
   volumeDbToNormY,
 } from './audioMix';
 import { encodeGif89a } from './gifEncoder';
@@ -2592,6 +2600,93 @@ test('audio volume rubber-band automation helpers, waveform scaling, and mixdown
   assert.ok(sampleAtBoost > 0.36 && sampleAtBoost < 0.44, `Expected ~0.40 at +6 dB, got ${sampleAtBoost}`);
   assert.ok(sampleAtMid > 0.12 && sampleAtMid < 0.17, `Expected ~0.14 at -3 dB, got ${sampleAtMid}`);
   assert.ok(sampleAtDip > 0.04 && sampleAtDip < 0.065, `Expected ~0.05 at -12 dB, got ${sampleAtDip}`);
+});
+
+test('volume rubber-band Bezier ease-in/ease-out curve editor helpers, inline handle math, and hold/bezier mixdown', () => {
+  // 1. Clamping & preset lookups
+  assert.deepEqual(clampVolumeBezier([-0.3, 1.4, 0.556, 0.2]), [0, 1, 0.56, 0.2]);
+  assert.deepEqual(getVolumeEasingBezier('easeIn'), [0.42, 0, 1, 1]);
+  assert.deepEqual(getVolumeEasingBezier('easeOut'), [0, 0, 0.58, 1]);
+  assert.deepEqual(getVolumeEasingBezier('easeInOut'), [0.42, 0, 0.58, 1]);
+  assert.equal(formatVolumeEasingLabel('bezier'), 'Bezier');
+  assert.equal(formatVolumeEasingLabel('hold'), 'Hold');
+  assert.ok(VOLUME_EASING_PRESETS.length >= 6);
+
+  const baseProj = createInitialProject();
+  const audioTrack = baseProj.tracks.find((t) => t.kind === 'audio')!;
+  const audioAsset = baseProj.mediaBin.find((m) => m.kind === 'audio' && m.hasAudio)!;
+  const baseClip = {
+    ...baseProj.clips.find((c) => c.trackId === audioTrack.id)!,
+    startMs: 0,
+    durationMs: 2000,
+    sourceInMs: 0,
+    sourceOutMs: 2000,
+    reversed: false,
+    speed: { ...baseProj.clips[0].speed, rate: 1, curvePoints: [] },
+    audio: { ...baseProj.clips[0].audio, volumeDb: 0, fadeInMs: 0, fadeOutMs: 0, duckTarget: false, enhanceSpeech: false },
+    keyframes: {},
+  };
+
+  // Start at -12 dB (t=0), end at 0 dB (t=2000)
+  const k1 = upsertVolumeKeyframe(baseClip, 0, -12, 'a1');
+  const k2 = upsertVolumeKeyframe(k1.clip, 2000, 0, 'a2');
+
+  // 2. Ease In stays quieter than Linear at midpoint; Ease Out rises faster than Linear at midpoint
+  const easeInClip = setVolumeKeyframeEasing(k2.clip, 'a1', 'easeIn');
+  const easeOutClip = setVolumeKeyframeEasing(k2.clip, 'a1', 'easeOut');
+  const midLinear = evaluateClipVolumeDbAtMs(k2.clip, 1000);
+  const midEaseIn = evaluateClipVolumeDbAtMs(easeInClip, 1000);
+  const midEaseOut = evaluateClipVolumeDbAtMs(easeOutClip, 1000);
+  assert.ok(midEaseIn < midLinear - 2, `Expected Ease In (${midEaseIn}) well below Linear (${midLinear})`);
+  assert.ok(midEaseOut > midLinear + 2, `Expected Ease Out (${midEaseOut}) well above Linear (${midLinear})`);
+
+  // 3. Curved polyline subdivision produces smooth multi-segment geometry
+  const bezClip = setVolumeKeyframeEasing(k2.clip, 'a1', 'bezier', [0.16, 1, 0.3, 1]);
+  const bezGeom = buildVolumeAutomationGeometry(bezClip);
+  assert.ok(bezGeom.polyline.length >= 16, `Expected subdivided polyline, got ${bezGeom.polyline.length}`);
+  assert.deepEqual(bezGeom.nodes[0].bezier, [0.16, 1, 0.3, 1]);
+
+  // 4. Inline handle coordinate math round-trips cleanly
+  const [n0, n1] = bezGeom.nodes;
+  const fracs = getSegmentBezierHandleFracs(n0, n1);
+  const recovered = updateSegmentBezierFromHandleFrac(
+    n0,
+    n1,
+    fracs.bezier,
+    'p1',
+    fracs.p1x,
+    fracs.p1y
+  );
+  assert.ok(Math.abs(recovered[0] - 0.16) < 0.02);
+  assert.ok(Math.abs(recovered[1] - 1.0) < 0.02);
+
+  // 5. Hold mode produces step geometry and stays pinned at start level until end
+  const holdClip = setAllVolumeKeyframesEasing(k2.clip, 'hold');
+  const holdGeom = buildVolumeAutomationGeometry(holdClip);
+  assert.equal(holdGeom.nodes[0].easing, 'hold');
+  assert.equal(holdGeom.nodes[1].easing, 'hold');
+  assert.equal(evaluateClipVolumeDbAtMs(holdClip, 1900), -12);
+
+  // 6. Offline mixdown respects Ease In vs Ease Out at 25% of the segment
+  const sr = 1000;
+  const srcBuf = new Float32Array(sr * 2).fill(0.5);
+  const decoded = new Map([[audioAsset.id, { left: srcBuf, right: new Float32Array(srcBuf), sampleRate: sr }]]);
+  const makeMixProj = (clip: typeof k2.clip) => ({
+    ...baseProj,
+    settings: { ...baseProj.settings, masterVolumeDb: 0, masterMuted: false, autoDucking: false },
+    tracks: baseProj.tracks.map((t) =>
+      t.id === audioTrack.id
+        ? { ...t, muted: false, solo: true, volumeDb: 0, pan: 0, eqLowDb: 0, eqMidDb: 0, eqHighDb: 0 }
+        : { ...t, solo: false }
+    ),
+    clips: [clip],
+  });
+  const mixEaseIn = mixProjectAudioBuffers(makeMixProj(easeInClip), 2000, decoded, sr);
+  const mixEaseOut = mixProjectAudioBuffers(makeMixProj(easeOutClip), 2000, decoded, sr);
+  assert.ok(
+    Math.abs(mixEaseOut.left[500]) > Math.abs(mixEaseIn.left[500]) * 1.8,
+    `Expected Ease Out (${Math.abs(mixEaseOut.left[500])}) >> Ease In (${Math.abs(mixEaseIn.left[500])}) at 500ms`
+  );
 });
 
 

@@ -686,7 +686,7 @@ export class CutbenchAudioEngine {
               if (kf.easing === 'hold' && nextGt > activeStartMs && nextGt < activeEndMs) {
                 if (nextGt - 2 > activeStartMs) knots.add(nextGt - 2);
               } else if (kf.easing !== 'linear' && nextGt > gt + 40) {
-                const subSteps = 6;
+                const subSteps = 12;
                 for (let s = 1; s < subSteps; s++) {
                   const mid = gt + ((nextGt - gt) * s) / subSteps;
                   if (mid > activeStartMs && mid < activeEndMs) knots.add(mid);
