@@ -99,6 +99,20 @@ export interface CubeLutTable {
   data: number[];
 }
 
+export type ToneCurveChannel = 'luma' | 'r' | 'g' | 'b';
+
+export interface ToneCurvePoint {
+  x: number; // 0..1 input
+  y: number; // 0..1 output
+}
+
+export interface ToneCurves {
+  luma: ToneCurvePoint[];
+  r: ToneCurvePoint[];
+  g: ToneCurvePoint[];
+  b: ToneCurvePoint[];
+}
+
 export interface ClipColorGrade {
   exposure: number;    // -100..100
   contrast: number;    // -100..100
@@ -110,6 +124,7 @@ export interface ClipColorGrade {
   lift?: ColorWheelBalance;
   gamma?: ColorWheelBalance;
   gain?: ColorWheelBalance;
+  curves?: ToneCurves;
   lutId: string | null;
   lutIntensity: number; // 0..1
   customLutName?: string | null;

@@ -23,6 +23,7 @@ import {
   TRACK_EQ_PRESETS,
 } from '../core/audioMix';
 import { CHROMA_KEY_PRESETS } from '../core/chromaKey';
+import { createDefaultToneCurves } from '../core/colorGrade';
 import { BUILTIN_LUTS, createDefaultKeying } from '../core/defaults';
 import { evaluateKeyframes } from '../core/keyframes';
 import {
@@ -51,6 +52,7 @@ import { KeyframeGraphEditor } from './KeyframeGraphEditor';
 import { LutGridInspector } from './LutGridInspector';
 import { PasteAttributesDialog } from './PasteAttributesDialog';
 import { SpeedRampEditor } from './SpeedRampEditor';
+import { ToneCurvesInspector } from './ToneCurvesInspector';
 import { VectorscopeInspector } from './VectorscopeInspector';
 import type {
   BlendMode,
@@ -2015,6 +2017,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       lift: { r: 0, g: 0, b: 0, luma: 0 },
                       gamma: { r: 0, g: 0, b: 0, luma: 0 },
                       gain: { r: 0, g: 0, b: 0, luma: 0 },
+                      curves: createDefaultToneCurves(),
                       lutId: null,
                       lutIntensity: 0.85,
                       customLutName: null,
@@ -2063,6 +2066,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
             <ColorWheelsInspector
               selectedClip={selectedClip}
+              onUpdateClip={onUpdateClip}
+            />
+
+            <ToneCurvesInspector
+              selectedClip={selectedClip}
+              previewCanvasRef={previewCanvasRef}
+              previewFrameTick={previewFrameTick}
               onUpdateClip={onUpdateClip}
             />
 

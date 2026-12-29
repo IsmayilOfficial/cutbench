@@ -54,6 +54,15 @@ import {
   buildFilterString,
   summarizeClipGradeAndEffects,
 } from '../engine/compositor';
+import {
+  applyPixelColorGrade,
+  areToneCurvesNeutral,
+  buildCurveLut256,
+  createDefaultToneCurves,
+  evaluateMonotoneCurve,
+  hasPixelColorGrade,
+  isCurveNeutral,
+} from './colorGrade';
 import { Muxer as Mp4Muxer, ArrayBufferTarget as Mp4Target } from 'mp4-muxer';
 import {
   computeClampedBatchDeltaMs,
@@ -2369,6 +2378,95 @@ test('buildFilterString and summarizeClipGradeAndEffects cleanly separate origin
   assert.equal(summary.hasLut, true);
   assert.equal(summary.activeEffectCount, 2);
 });
+
+test('RGB and Luma tone curves evaluate monotonically, grade pixels via 256-entry LUTs, and deep-clone on copy/paste', () => {
+  // 1. Default curves are neutral
+  const defaults = createDefaultToneCurves();
+  assert.equal(isCurveNeutral(defaults.luma), true);
+  assert.equal(areToneCurvesNeutral(defaults), true);
+
+  // 2. Identity evaluation matches linear input closely
+  assert.ok(Math.abs(evaluateMonotoneCurve(defaults.luma, 0.37) - 0.37) < 0.002);
+
+  // 3. Fritsch-Carlson S-curve stays strictly monotonic with zero overshoot
+  const sCurve = [
+    { x: 0, y: 0 },
+    { x: 0.25, y: 0.16 },
+    { x: 0.75, y: 0.85 },
+    { x: 1, y: 1 },
+  ];
+  let prev = -1;
+  for (let i = 0; i <= 100; i++) {
+    const val = evaluateMonotoneCurve(sCurve, i / 100);
+    assert.ok(val >= 0 && val <= 1, `out of range at ${i}: ${val}`);
+    assert.ok(val >= prev - 1e-6, `overshoot/non-monotonic at ${i}: ${val} < ${prev}`);
+    prev = val;
+  }
+  assert.ok(evaluateMonotoneCurve(sCurve, 0.25) < 0.2);
+  assert.ok(evaluateMonotoneCurve(sCurve, 0.75) > 0.8);
+
+  // 4. buildCurveLut256 produces 256 mapped entries accurately
+  const liftCurve = [
+    { x: 0, y: 0.2 },
+    { x: 1, y: 1 },
+  ];
+  const lut = buildCurveLut256(liftCurve);
+  assert.equal(lut.length, 256);
+  assert.equal(lut[0], 51);
+  assert.equal(lut[255], 255);
+
+  // 5. applyPixelColorGrade applies Luma black lift and isolated Red channel curve
+  const proj = createInitialProject();
+  const baseClip = proj.clips.find((c) => c.id === 'clip_city_1')!;
+  const curvedColor = {
+    ...baseClip.color,
+    exposure: 0,
+    contrast: 0,
+    saturation: 0,
+    temperature: 0,
+    tint: 0,
+    highlights: 0,
+    shadows: 0,
+    lutId: null,
+    lutIntensity: 0,
+    curves: {
+      luma: liftCurve,
+      r: [
+        { x: 0, y: 0 },
+        { x: 0.5, y: 0.78 },
+        { x: 1, y: 1 },
+      ],
+      g: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+      b: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+    },
+  };
+  assert.equal(hasPixelColorGrade(curvedColor), true);
+  assert.equal(summarizeClipGradeAndEffects({ ...baseClip, color: curvedColor }).hasColorAdjust, true);
+
+  const px = new Uint8ClampedArray([0, 0, 0, 255, 100, 100, 100, 255]);
+  applyPixelColorGrade(px, curvedColor);
+  // Black pixel lifted by Luma curve (51), with Red further boosted slightly
+  assert.ok(px[0] >= 51);
+  assert.equal(px[1], 51);
+  assert.equal(px[2], 51);
+  // Mid pixel red channel significantly warmer/higher than green and blue
+  assert.ok(px[4] > px[5] + 20, `expected red boost > green+20, got R=${px[4]} G=${px[5]}`);
+  assert.equal(px[5], px[6]);
+
+  // 6. Copy/Paste Attributes deep-clones curves so mutating source does not mutate pasted clip
+  const sourceClip = { ...baseClip, color: curvedColor };
+  const copied = captureClipAttributes(sourceClip);
+  sourceClip.color.curves.r[1].y = 0.2;
+  const targetClip = { ...proj.clips[1], id: 'clip_target_curve', color: { ...baseClip.color, curves: createDefaultToneCurves() } };
+  const updated = applyClipAttributesBatch(
+    [targetClip],
+    [targetClip.id],
+    copied,
+    { color: true }
+  );
+  assert.ok(Math.abs(updated[0].color.curves!.r[1].y - 0.78) < 0.001);
+});
+
 
 
 

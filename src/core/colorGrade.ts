@@ -1,5 +1,251 @@
 import { BUILTIN_LUTS } from './defaults';
-import type { ClipColorGrade, ColorWheelBalance, CubeLutTable } from './types';
+import type {
+  ClipColorGrade,
+  ColorWheelBalance,
+  CubeLutTable,
+  ToneCurveChannel,
+  ToneCurvePoint,
+  ToneCurves,
+} from './types';
+
+export const IDENTITY_CURVE: readonly ToneCurvePoint[] = [
+  { x: 0, y: 0 },
+  { x: 1, y: 1 },
+];
+
+export const TONE_CURVE_PRESETS: Array<{
+  id: string;
+  label: string;
+  channel: ToneCurveChannel;
+  points: ToneCurvePoint[];
+}> = [
+  {
+    id: 'linear',
+    label: 'Linear',
+    channel: 'luma',
+    points: [
+      { x: 0, y: 0 },
+      { x: 1, y: 1 },
+    ],
+  },
+  {
+    id: 's_contrast',
+    label: 'S-Curve',
+    channel: 'luma',
+    points: [
+      { x: 0, y: 0 },
+      { x: 0.25, y: 0.19 },
+      { x: 0.75, y: 0.82 },
+      { x: 1, y: 1 },
+    ],
+  },
+  {
+    id: 'film_fade',
+    label: 'Fade',
+    channel: 'luma',
+    points: [
+      { x: 0, y: 0.08 },
+      { x: 0.28, y: 0.26 },
+      { x: 0.76, y: 0.8 },
+      { x: 1, y: 0.94 },
+    ],
+  },
+  {
+    id: 'matte_lift',
+    label: 'Matte',
+    channel: 'luma',
+    points: [
+      { x: 0, y: 0.11 },
+      { x: 0.5, y: 0.5 },
+      { x: 1, y: 0.92 },
+    ],
+  },
+  {
+    id: 'hard_punch',
+    label: 'Punch',
+    channel: 'luma',
+    points: [
+      { x: 0, y: 0 },
+      { x: 0.22, y: 0.12 },
+      { x: 0.5, y: 0.5 },
+      { x: 0.78, y: 0.9 },
+      { x: 1, y: 1 },
+    ],
+  },
+  {
+    id: 'highlight_roll',
+    label: 'Soft Hi',
+    channel: 'luma',
+    points: [
+      { x: 0, y: 0 },
+      { x: 0.55, y: 0.58 },
+      { x: 0.82, y: 0.82 },
+      { x: 1, y: 0.91 },
+    ],
+  },
+];
+
+export function createDefaultToneCurves(): ToneCurves {
+  return {
+    luma: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+    r: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+    g: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+    b: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+  };
+}
+
+export function cloneToneCurves(curves?: ToneCurves | null): ToneCurves {
+  if (!curves) return createDefaultToneCurves();
+  const cloneArr = (arr?: ToneCurvePoint[]) =>
+    arr && arr.length >= 2
+      ? arr.map((pt) => ({ x: pt.x, y: pt.y }))
+      : [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+  return {
+    luma: cloneArr(curves.luma),
+    r: cloneArr(curves.r),
+    g: cloneArr(curves.g),
+    b: cloneArr(curves.b),
+  };
+}
+
+export function normalizeCurvePoints(points?: ToneCurvePoint[] | null): ToneCurvePoint[] {
+  if (!points || points.length < 2) {
+    return [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+  }
+  const sorted = points
+    .filter((pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y))
+    .map((pt) => ({
+      x: Math.max(0, Math.min(1, pt.x)),
+      y: Math.max(0, Math.min(1, pt.y)),
+    }))
+    .sort((a, b) => a.x - b.x);
+
+  if (sorted.length < 2) {
+    return [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+  }
+
+  // Deduplicate nearly identical x values while keeping start/end points anchored cleanly
+  const out: ToneCurvePoint[] = [sorted[0]];
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = out[out.length - 1];
+    const cur = sorted[i];
+    if (cur.x - prev.x < 0.008) {
+      if (i === sorted.length - 1) {
+        out[out.length - 1] = cur;
+      }
+      continue;
+    }
+    out.push(cur);
+  }
+  if (out.length < 2) {
+    return [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+  }
+  return out;
+}
+
+export function isCurveNeutral(points?: ToneCurvePoint[] | null): boolean {
+  if (!points || points.length < 2) return true;
+  return points.every((pt) => Math.abs(pt.y - pt.x) < 0.004);
+}
+
+export function areToneCurvesNeutral(curves?: ToneCurves | null): boolean {
+  if (!curves) return true;
+  return (
+    isCurveNeutral(curves.luma) &&
+    isCurveNeutral(curves.r) &&
+    isCurveNeutral(curves.g) &&
+    isCurveNeutral(curves.b)
+  );
+}
+
+/**
+ * Evaluates a tone curve using Fritsch-Carlson monotone cubic Hermite interpolation
+ * so S-curves and matte lifts remain smooth without overshoot artifacts.
+ */
+export function evaluateMonotoneCurve(points: ToneCurvePoint[] | undefined, x: number): number {
+  const pts = normalizeCurvePoints(points);
+  const clampedX = Math.max(0, Math.min(1, x));
+  if (clampedX <= pts[0].x) return Math.max(0, Math.min(1, pts[0].y));
+  const last = pts[pts.length - 1];
+  if (clampedX >= last.x) return Math.max(0, Math.min(1, last.y));
+
+  const n = pts.length;
+  if (n === 2) {
+    const t = (clampedX - pts[0].x) / Math.max(1e-6, pts[1].x - pts[0].x);
+    return Math.max(0, Math.min(1, pts[0].y + (pts[1].y - pts[0].y) * t));
+  }
+
+  const dx = new Array<number>(n - 1);
+  const dy = new Array<number>(n - 1);
+  const m = new Array<number>(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = Math.max(1e-6, pts[i + 1].x - pts[i].x);
+    dy[i] = pts[i + 1].y - pts[i].y;
+    m[i] = dy[i] / dx[i];
+  }
+
+  const tangents = new Array<number>(n);
+  tangents[0] = m[0];
+  tangents[n - 1] = m[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (m[i - 1] * m[i] <= 0) {
+      tangents[i] = 0;
+    } else {
+      tangents[i] = (m[i - 1] + m[i]) * 0.5;
+    }
+  }
+
+  // Fritsch-Carlson monotonicity constraint
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(m[i]) < 1e-6) {
+      tangents[i] = 0;
+      tangents[i + 1] = 0;
+    } else {
+      const a = tangents[i] / m[i];
+      const b = tangents[i + 1] / m[i];
+      const s = a * a + b * b;
+      if (s > 9) {
+        const tau = 3 / Math.sqrt(s);
+        tangents[i] = tau * a * m[i];
+        tangents[i + 1] = tau * b * m[i];
+      }
+    }
+  }
+
+  // Locate interval containing clampedX
+  let seg = 0;
+  while (seg < n - 2 && clampedX > pts[seg + 1].x) {
+    seg++;
+  }
+  const h = dx[seg];
+  const t = (clampedX - pts[seg].x) / h;
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + t;
+  const h01 = -2 * t3 + 3 * t2;
+  const h11 = t3 - t2;
+
+  const y =
+    h00 * pts[seg].y +
+    h10 * h * tangents[seg] +
+    h01 * pts[seg + 1].y +
+    h11 * h * tangents[seg + 1];
+
+  return Math.max(0, Math.min(1, y));
+}
+
+export function buildCurveLut256(points?: ToneCurvePoint[] | null): Uint8Array {
+  const lut = new Uint8Array(256);
+  if (isCurveNeutral(points)) {
+    for (let i = 0; i < 256; i++) lut[i] = i;
+    return lut;
+  }
+  for (let i = 0; i < 256; i++) {
+    lut[i] = Math.round(evaluateMonotoneCurve(points ?? undefined, i / 255) * 255);
+  }
+  return lut;
+}
 
 export const DEFAULT_COLOR_WHEEL: ColorWheelBalance = {
   r: 0,
@@ -20,6 +266,7 @@ export function createNeutralColorGrade(): ClipColorGrade {
     lift: { ...DEFAULT_COLOR_WHEEL },
     gamma: { ...DEFAULT_COLOR_WHEEL },
     gain: { ...DEFAULT_COLOR_WHEEL },
+    curves: createDefaultToneCurves(),
     lutId: null,
     lutIntensity: 0.85,
     customLutName: null,
@@ -43,6 +290,7 @@ export function hasPixelColorGrade(color: ClipColorGrade): boolean {
     !isColorWheelNeutral(color.lift) ||
     !isColorWheelNeutral(color.gamma) ||
     !isColorWheelNeutral(color.gain) ||
+    !areToneCurvesNeutral(color.curves) ||
     Boolean(color.customLutTable && color.lutIntensity > 0.001) ||
     Boolean(color.lutId && color.lutIntensity > 0.001) ||
     Boolean(color.customLutTint && color.lutIntensity > 0.001)
@@ -268,12 +516,33 @@ export function applyPixelColorGrade(
   const gnG = gain ? Math.max(0.25, 1 + gain.g * 0.55 + gain.luma * 0.45) : 1;
   const gnB = gain ? Math.max(0.25, 1 + gain.b * 0.55 + gain.luma * 0.45) : 1;
 
+  const doCurves = !areToneCurvesNeutral(color.curves);
   const intensity = clamp01(color.lutIntensity ?? 0.85);
   const customTable = color.customLutTable && color.customLutTable.size >= 2 ? color.customLutTable : null;
   const activeLutId = color.lutId;
   const customTint = !customTable ? color.customLutTint : null;
 
-  if (!doLift && !doGamma && !doGain && intensity <= 0.001) return;
+  if (!doLift && !doGamma && !doGain && !doCurves && intensity <= 0.001) return;
+
+  // Compose master Luma + per-channel R/G/B curves into single 256-entry LUTs per channel
+  let lutR: Uint8Array | null = null;
+  let lutG: Uint8Array | null = null;
+  let lutB: Uint8Array | null = null;
+  if (doCurves && color.curves) {
+    const lumaLut = buildCurveLut256(color.curves.luma);
+    const rawR = buildCurveLut256(color.curves.r);
+    const rawG = buildCurveLut256(color.curves.g);
+    const rawB = buildCurveLut256(color.curves.b);
+    lutR = new Uint8Array(256);
+    lutG = new Uint8Array(256);
+    lutB = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) {
+      const m = lumaLut[i];
+      lutR[i] = rawR[m];
+      lutG[i] = rawG[m];
+      lutB[i] = rawB[m];
+    }
+  }
 
   for (let i = 0; i < rgba.length; i += 4) {
     if (rgba[i + 3] === 0) continue;
@@ -296,6 +565,13 @@ export function applyPixelColorGrade(
       r = clamp01(Math.pow(r, gmR));
       g = clamp01(Math.pow(g, gmG));
       b = clamp01(Math.pow(b, gmB));
+    }
+
+    // Master Luma & per-channel RGB Tone Curves (precomposed 256-entry LUTs)
+    if (lutR && lutG && lutB) {
+      r = lutR[Math.round(clamp01(r) * 255)] / 255;
+      g = lutG[Math.round(clamp01(g) * 255)] / 255;
+      b = lutB[Math.round(clamp01(b) * 255)] / 255;
     }
 
     // Active LUT blend (3D .cube table takes priority when loaded alongside/instead of builtin)

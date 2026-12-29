@@ -1,4 +1,4 @@
-import { resampleCubeLut3D } from './colorGrade';
+import { cloneToneCurves, resampleCubeLut3D } from './colorGrade';
 import { cloneClipMask, createDefaultMask } from './mask';
 import { sanitizeMarkers } from './markers';
 import type {
@@ -1701,6 +1701,7 @@ export function captureClipAttributes(clip: TimelineClip): CopiedClipAttributes 
       lift: clip.color.lift ? { ...clip.color.lift } : undefined,
       gamma: clip.color.gamma ? { ...clip.color.gamma } : undefined,
       gain: clip.color.gain ? { ...clip.color.gain } : undefined,
+      curves: clip.color.curves ? cloneToneCurves(clip.color.curves) : undefined,
       customLutTint: clip.color.customLutTint
         ? ([...clip.color.customLutTint] as [number, number, number])
         : clip.color.customLutTint,
@@ -1759,6 +1760,7 @@ export function applyClipAttributesBatch(
         lift: copied.color.lift ? { ...copied.color.lift } : undefined,
         gamma: copied.color.gamma ? { ...copied.color.gamma } : undefined,
         gain: copied.color.gain ? { ...copied.color.gain } : undefined,
+        curves: copied.color.curves ? cloneToneCurves(copied.color.curves) : undefined,
         customLutTint: copied.color.customLutTint
           ? ([...copied.color.customLutTint] as [number, number, number])
           : copied.color.customLutTint,

@@ -1,5 +1,9 @@
 import { applyChromaKeyToRgba } from '../core/chromaKey';
-import { applyPixelColorGrade, hasPixelColorGrade } from '../core/colorGrade';
+import {
+  applyPixelColorGrade,
+  areToneCurvesNeutral,
+  hasPixelColorGrade,
+} from '../core/colorGrade';
 import { evaluateKeyframes, mapTimelineToSourceMs } from '../core/keyframes';
 import { renderKineticTextToCanvas } from '../core/kineticText';
 import { resolveClipMask, traceMaskSubpath } from '../core/mask';
@@ -194,7 +198,8 @@ export function summarizeClipGradeAndEffects(clip: TimelineClip): {
     Math.abs(c.shadows) > 0 ||
     hasWheel(c.lift) ||
     hasWheel(c.gamma) ||
-    hasWheel(c.gain);
+    hasWheel(c.gain) ||
+    !areToneCurvesNeutral(c.curves);
   const hasLut = Boolean(c.lutId || c.customLutTable || c.customLutTint);
   const activeEffectCount = clip.effects.filter((f) => f.enabled).length;
   return { hasColorAdjust, hasLut, activeEffectCount };

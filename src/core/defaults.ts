@@ -116,6 +116,12 @@ export function createDefaultColor(): ClipColorGrade {
     lift: { r: 0, g: 0, b: 0, luma: 0 },
     gamma: { r: 0, g: 0, b: 0, luma: 0 },
     gain: { r: 0, g: 0, b: 0, luma: 0 },
+    curves: {
+      luma: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+      r: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+      g: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+      b: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+    },
     lutId: null,
     lutIntensity: 0.85,
     customLutName: null,
