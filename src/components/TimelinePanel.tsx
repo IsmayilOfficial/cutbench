@@ -16,6 +16,7 @@ import {
   Lock,
   Magnet,
   MousePointer,
+  Rows3,
   Scissors,
   Sliders,
   SlidersHorizontal,
@@ -45,18 +46,23 @@ import {
   selectItemsInRect,
 } from '../core/keyframes';
 import {
+  clampTrackHeightPx,
   formatTimecode,
   getProjectDurationMs,
   isTrackCompatibleForClip,
   type KeyframeSnapSource,
+  MAX_TRACK_HEIGHT_PX,
   MIN_CLIP_DURATION_MS,
+  MIN_TRACK_HEIGHT_PX,
   MIN_WORK_AREA_MS,
   normalizeWorkArea,
+  resolveTrackHeightPx,
   selectClipsInTimeTrackRect,
   snapClipEdgeOrMoveMs,
   snapKeyframeTimeMs,
   type TimelineSnapGuide,
   type TimelineSnapSource,
+  TRACK_HEIGHT_PRESET_PX,
 } from '../core/timeline';
 import {
   findAdjacentClipPairs,
@@ -114,6 +120,8 @@ interface TimelinePanelProps {
   onToggleAudioMixer?: () => void;
   onToggleTrackFlag: (trackId: string, flag: 'muted' | 'solo' | 'locked') => void;
   onCycleTrackHeight: (trackId: string) => void;
+  onSetTrackHeight?: (trackId: string, heightPx: number) => void;
+  onSetTracksHeightByKind?: (target: 'all' | 'video' | 'audio', heightPx: number) => void;
   onAddTrack: (kind: TrackKind) => void;
   onMoveClip: (
     clipId: string,
@@ -296,6 +304,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onToggleAudioMixer,
   onToggleTrackFlag,
   onCycleTrackHeight,
+  onSetTrackHeight,
+  onSetTracksHeightByKind,
   onAddTrack,
   onMoveClip,
   onCommitClipMove,
@@ -332,8 +342,13 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
   onResetClipFades,
 }) => {
   const scrollRef = React.useRef<HTMLDivElement>(null);
+  const trackHeadersScrollRef = React.useRef<HTMLDivElement>(null);
+  const syncingScrollRef = React.useRef<'headers' | 'lanes' | null>(null);
   const timelineSectionRef = React.useRef<HTMLElement>(null);
   const contextMenuRef = React.useRef<HTMLDivElement>(null);
+  const [trackHeightScope, setTrackHeightScope] = React.useState<'all' | 'video' | 'audio'>('all');
+  const [resizingTrackId, setResizingTrackId] = React.useState<string | null>(null);
+  const [isDraggingHeightSlider, setIsDraggingHeightSlider] = React.useState(false);
   const [showMarkersManager, setShowMarkersManager] = React.useState(false);
   const [focusedMarkerId, setFocusedMarkerId] = React.useState<string | null>(null);
   const [hoveredMarker, setHoveredMarker] = React.useState<{
@@ -489,8 +504,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       | 'work-area-in'
       | 'work-area-out'
       | 'work-area-move'
-      | 'marker';
+      | 'marker'
+      | 'track-resize';
     clipId?: string;
+    resizeTrackId?: string;
+    origTrackHeightPx?: number;
     batchIds?: string[];
     origTrackIdx?: number;
     marqueeRect?: { left: number; top: number; width: number; height: number };
@@ -534,6 +552,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       const st = dragStateRef.current;
       if (!st) return;
 
+      if (
+        st.kind === 'track-resize' &&
+        st.resizeTrackId &&
+        st.startY !== undefined &&
+        st.origTrackHeightPx !== undefined
+      ) {
+        const dy = e.clientY - st.startY;
+        onSetTrackHeight?.(
+          st.resizeTrackId,
+          clampTrackHeightPx(st.origTrackHeightPx + dy)
+        );
+        return;
+      }
+
       if (st.kind === 'scrub' && scrollRef.current) {
         const rect = scrollRef.current.getBoundingClientRect();
         const relX = e.clientX - rect.left + scrollRef.current.scrollLeft;
@@ -571,7 +603,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
         let maxTrackIdx = -1;
         let accY = 0;
         ordered.forEach((tr, idx) => {
-          const h = tr.heightMode === 'compact' ? 38 : tr.heightMode === 'expanded' ? 76 : 54;
+          const h = resolveTrackHeightPx(tr);
           const top = accY;
           const bottom = accY + h;
           accY = bottom;
@@ -1136,6 +1168,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       setKfMarquee(null);
       setClipMarquee(null);
       setDropTargetTrackId(null);
+      setResizingTrackId(null);
     };
 
     window.addEventListener('mousemove', onMouseMove);
@@ -1163,6 +1196,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     onSetWorkArea,
     onPreviewMoveMarker,
     onCommitMarkerMove,
+    onSetTrackHeight,
   ]);
 
   const orderedTracks = [...project.tracks].sort((a, b) => a.order - b.order);
@@ -1181,8 +1215,20 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
     rulerTicks.push(s);
   }
 
-  const getTrackHeightPx = (mode: 'compact' | 'standard' | 'expanded') =>
-    mode === 'compact' ? 38 : mode === 'expanded' ? 76 : 54;
+  const getTrackHeightPx = (track: (typeof orderedTracks)[number]) =>
+    resolveTrackHeightPx(track);
+
+  const scopedTracks = orderedTracks.filter((tr) =>
+    trackHeightScope === 'all' ? true : tr.kind === trackHeightScope
+  );
+  const currentScopedHeightPx =
+    scopedTracks.length > 0
+      ? Math.round(
+          scopedTracks.reduce((sum, tr) => sum + resolveTrackHeightPx(tr), 0) /
+            scopedTracks.length
+        )
+      : TRACK_HEIGHT_PRESET_PX.standard;
+  const disableHeightTransition = resizingTrackId !== null || isDraggingHeightSlider;
 
   const tools: Array<{ id: EditTool; label: string; proOnly?: boolean }> = [
     { id: 'select', label: 'Select' },
@@ -1610,6 +1656,70 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
             </button>
           </div>
 
+          <div className="h-4 w-px bg-zinc-200 dark:bg-zinc-800 mx-0.5 shrink-0" />
+
+          {/* Track Height Zoom Slider (All / Video / Audio) */}
+          <div
+            data-testid="track-height-zoom-control"
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/70 shrink-0 hc-border"
+            title="Expand or collapse track heights (double-click slider to reset)"
+          >
+            <Rows3 className="w-3 h-3 text-zinc-500 shrink-0" />
+            <div className="flex items-center rounded bg-zinc-200/70 dark:bg-zinc-800/80 p-[1px]">
+              {(
+                [
+                  { id: 'all', label: 'All', title: 'Resize all tracks' },
+                  { id: 'video', label: 'V', title: 'Resize video tracks' },
+                  { id: 'audio', label: 'A', title: 'Resize audio tracks' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`track-height-scope-${opt.id}`}
+                  aria-pressed={trackHeightScope === opt.id}
+                  title={opt.title}
+                  onClick={() => setTrackHeightScope(opt.id)}
+                  className={`px-1 py-[1px] rounded-[2px] text-[9.5px] font-semibold leading-none transition-colors ${
+                    trackHeightScope === opt.id
+                      ? 'bg-amber-500 text-zinc-950'
+                      : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <input
+              type="range"
+              data-testid="track-height-zoom-slider"
+              aria-label={`Track height zoom (${trackHeightScope})`}
+              min={MIN_TRACK_HEIGHT_PX}
+              max={MAX_TRACK_HEIGHT_PX}
+              value={currentScopedHeightPx}
+              onPointerDown={() => setIsDraggingHeightSlider(true)}
+              onPointerUp={() => setIsDraggingHeightSlider(false)}
+              onPointerCancel={() => setIsDraggingHeightSlider(false)}
+              onBlur={() => setIsDraggingHeightSlider(false)}
+              onDoubleClick={() =>
+                onSetTracksHeightByKind?.(
+                  trackHeightScope,
+                  TRACK_HEIGHT_PRESET_PX.standard
+                )
+              }
+              onChange={(e) =>
+                onSetTracksHeightByKind?.(trackHeightScope, Number(e.target.value))
+              }
+              className="w-16 accent-amber-500 cursor-pointer"
+            />
+            <span
+              data-testid="track-height-zoom-value"
+              className="text-[10px] font-mono-tabular text-zinc-500 w-8 text-right"
+            >
+              {currentScopedHeightPx}px
+            </span>
+          </div>
+
           <select
             aria-label="Add track"
             value=""
@@ -1633,69 +1743,161 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
       {/* Track Headers + Scrollable Lanes */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Track Headers Column */}
-        <div className="w-44 shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/50 flex flex-col overflow-y-auto">
-          <div className="h-7 border-b border-zinc-200 dark:border-zinc-800 px-2.5 flex items-center text-[11px] font-medium text-zinc-500 shrink-0">
-            Tracks ({orderedTracks.length})
+        <div
+          ref={trackHeadersScrollRef}
+          onScroll={(e) => {
+            if (syncingScrollRef.current === 'lanes') return;
+            syncingScrollRef.current = 'headers';
+            if (scrollRef.current) {
+              scrollRef.current.scrollTop = e.currentTarget.scrollTop;
+            }
+            requestAnimationFrame(() => {
+              syncingScrollRef.current = null;
+            });
+          }}
+          className="w-48 shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/50 flex flex-col overflow-y-auto overflow-x-hidden"
+        >
+          <div className="sticky top-0 z-20 h-7 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-2.5 flex items-center justify-between text-[11px] font-medium text-zinc-500 shrink-0">
+            <span>Tracks ({orderedTracks.length})</span>
+            <span className="text-[9.5px] font-mono-tabular text-zinc-400">
+              {MIN_TRACK_HEIGHT_PX}–{MAX_TRACK_HEIGHT_PX}px
+            </span>
           </div>
-          {orderedTracks.map((track) => (
-            <div
-              key={track.id}
-              style={{ height: `${getTrackHeightPx(track.heightMode)}px` }}
-              className="px-2 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center justify-between gap-1 shrink-0"
-            >
-              <div className="min-w-0">
-                <p className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200 truncate">
-                  {track.name}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => onCycleTrackHeight(track.id)}
-                  className="text-[10px] text-zinc-500 hover:text-amber-500"
-                >
-                  {track.heightMode}
-                </button>
+          {orderedTracks.map((track) => {
+            const trackHeightPx = getTrackHeightPx(track);
+            const isCompactRow = trackHeightPx < 48;
+            return (
+              <div
+                key={track.id}
+                data-testid={`track-header-${track.id}`}
+                style={{ height: `${trackHeightPx}px` }}
+                className={`relative px-2 border-b border-zinc-200 dark:border-zinc-800/80 flex flex-col justify-center shrink-0 overflow-hidden ${
+                  disableHeightTransition
+                    ? ''
+                    : 'transition-[height] duration-150 ease-out motion-reduce:transition-none'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1 min-w-0">
+                  <div className="min-w-0 flex items-center gap-1">
+                    <p className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200 truncate">
+                      {track.name}
+                    </p>
+                    {isCompactRow && (
+                      <button
+                        type="button"
+                        onClick={() => onCycleTrackHeight(track.id)}
+                        title="Cycle track height (compact / standard / expanded)"
+                        className="text-[9.5px] font-mono-tabular text-zinc-500 hover:text-amber-500 shrink-0"
+                      >
+                        {trackHeightPx}px
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={`Mute ${track.name}`}
+                      onClick={() => onToggleTrackFlag(track.id, 'muted')}
+                      className={`p-1 rounded ${
+                        track.muted ? 'text-red-500 bg-red-500/10' : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {track.muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Solo ${track.name}`}
+                      onClick={() => onToggleTrackFlag(track.id, 'solo')}
+                      className={`px-1 py-0.5 rounded text-[10px] font-bold ${
+                        track.solo ? 'text-amber-400 bg-amber-500/20' : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      S
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Lock ${track.name}`}
+                      onClick={() => onToggleTrackFlag(track.id, 'locked')}
+                      className={`p-1 rounded ${
+                        track.locked ? 'text-amber-500' : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {track.locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                    </button>
+                  </div>
+                </div>
+                {!isCompactRow && (
+                  <div className="mt-1 flex items-center gap-1.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onCycleTrackHeight(track.id)}
+                      title="Cycle track height (compact / standard / expanded)"
+                      className="text-[9.5px] font-mono-tabular text-zinc-500 hover:text-amber-500 shrink-0 w-10 text-left"
+                    >
+                      {trackHeightPx}px
+                    </button>
+                    <input
+                      type="range"
+                      data-testid={`track-height-slider-${track.id}`}
+                      aria-label={`${track.name} height`}
+                      min={MIN_TRACK_HEIGHT_PX}
+                      max={MAX_TRACK_HEIGHT_PX}
+                      value={trackHeightPx}
+                      onPointerDown={() => setIsDraggingHeightSlider(true)}
+                      onPointerUp={() => setIsDraggingHeightSlider(false)}
+                      onPointerCancel={() => setIsDraggingHeightSlider(false)}
+                      onBlur={() => setIsDraggingHeightSlider(false)}
+                      onDoubleClick={() =>
+                        onSetTrackHeight?.(track.id, TRACK_HEIGHT_PRESET_PX.standard)
+                      }
+                      onChange={(e) =>
+                        onSetTrackHeight?.(track.id, Number(e.target.value))
+                      }
+                      className="flex-1 min-w-0 h-1 accent-amber-500 cursor-pointer"
+                    />
+                  </div>
+                )}
+                {/* Bottom-edge individual track resize handle */}
+                <div
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label={`Resize ${track.name} height`}
+                  data-testid={`track-resize-handle-${track.id}`}
+                  title="Drag to resize track height (double-click to reset)"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setResizingTrackId(track.id);
+                    dragStateRef.current = {
+                      kind: 'track-resize',
+                      resizeTrackId: track.id,
+                      origTrackHeightPx: trackHeightPx,
+                      startX: e.clientX,
+                      startY: e.clientY,
+                    };
+                  }}
+                  onDoubleClick={() =>
+                    onSetTrackHeight?.(track.id, TRACK_HEIGHT_PRESET_PX.standard)
+                  }
+                  className="absolute left-0 right-0 bottom-0 h-1.5 cursor-row-resize z-10 hover:bg-amber-500/60 transition-colors"
+                />
               </div>
-              <div className="flex items-center gap-0.5 shrink-0">
-                <button
-                  type="button"
-                  aria-label={`Mute ${track.name}`}
-                  onClick={() => onToggleTrackFlag(track.id, 'muted')}
-                  className={`p-1 rounded ${
-                    track.muted ? 'text-red-500 bg-red-500/10' : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  {track.muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
-                </button>
-                <button
-                  type="button"
-                  aria-label={`Solo ${track.name}`}
-                  onClick={() => onToggleTrackFlag(track.id, 'solo')}
-                  className={`px-1 py-0.5 rounded text-[10px] font-bold ${
-                    track.solo ? 'text-amber-400 bg-amber-500/20' : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  S
-                </button>
-                <button
-                  type="button"
-                  aria-label={`Lock ${track.name}`}
-                  onClick={() => onToggleTrackFlag(track.id, 'locked')}
-                  className={`p-1 rounded ${
-                    track.locked ? 'text-amber-500' : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  {track.locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* Right Scrollable Ruler & Lanes */}
         <div
           ref={scrollRef}
-          onScroll={() => {
+          onScroll={(e) => {
             if (hoveredMarker) setHoveredMarker(null);
+            if (syncingScrollRef.current === 'headers') return;
+            syncingScrollRef.current = 'lanes';
+            if (trackHeadersScrollRef.current) {
+              trackHeadersScrollRef.current.scrollTop = e.currentTarget.scrollTop;
+            }
+            requestAnimationFrame(() => {
+              syncingScrollRef.current = null;
+            });
           }}
           className="flex-1 overflow-auto relative bg-zinc-950/95"
         >
@@ -1716,7 +1918,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                 onSeek(pxToMs(relX));
                 dragStateRef.current = { kind: 'scrub', startX: e.clientX };
               }}
-              className="h-7 border-b border-zinc-800 bg-zinc-900 relative cursor-ew-resize"
+              className="sticky top-0 z-20 h-7 border-b border-zinc-800 bg-zinc-900 cursor-ew-resize"
             >
               {rulerTicks.map((sec) => (
                 <div
@@ -1889,7 +2091,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
               const trackClips = project.clips.filter((c) => c.trackId === track.id);
               const adjacentPairs =
                 track.kind !== 'audio' ? findAdjacentClipPairs(trackClips, track.id) : [];
-              const hPx = getTrackHeightPx(track.heightMode);
+              const hPx = getTrackHeightPx(track);
 
               const parseTransitionDrop = (
                 dt: DataTransfer
@@ -1988,7 +2190,11 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                     const relX = e.clientX - rect.left + scrollRef.current.scrollLeft;
                     onDropAssetOnTrack(assetId, track.id, pxToMs(relX));
                   }}
-                  className={`relative border-b border-zinc-800/80 transition-colors ${
+                  className={`relative border-b border-zinc-800/80 ${
+                    disableHeightTransition
+                      ? 'transition-colors'
+                      : 'transition-[height,background-color] duration-150 ease-out motion-reduce:transition-none'
+                  } ${
                     track.locked
                       ? 'opacity-60'
                       : dropTargetTrackId === track.id
@@ -2487,7 +2693,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                         </div>
 
                         {/* Visual Thumbnail Strip / Trimmed & Fade-Shaped Waveform Preview */}
-                        {track.heightMode !== 'compact' && (() => {
+                        {hPx >= 36 && (() => {
+                          const stripHeightPx = Math.max(10, Math.min(hPx - 26, 108));
                           const hasWave =
                             supportsAudioFade &&
                             asset &&
@@ -2509,7 +2716,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             return (
                               <div
                                 data-testid={`clip-waveform-${clip.id}`}
-                                className="h-4 w-full flex items-end gap-[1.5px] overflow-hidden opacity-75 pointer-events-none"
+                                style={{ height: `${stripHeightPx}px` }}
+                                className="w-full flex items-end gap-[1.5px] overflow-hidden opacity-80 pointer-events-none"
                               >
                                 {waveBars.map((p, idx) => (
                                   <div
@@ -2525,8 +2733,15 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                             );
                           }
                           if (track.kind === 'video' && (asset?.thumbnailUrl || asset?.sourceUrl || waveBars.length > 0)) {
+                            const overlayWaveHeightPx = Math.max(
+                              10,
+                              Math.min(Math.round(stripHeightPx * 0.42), 36)
+                            );
                             return (
-                              <div className="relative h-5 w-full overflow-hidden rounded-[2px] pointer-events-none">
+                              <div
+                                style={{ height: `${stripHeightPx}px` }}
+                                className="relative w-full overflow-hidden rounded-[2px] pointer-events-none"
+                              >
                                 {(asset?.thumbnailUrl || asset?.sourceUrl) && (
                                   <img
                                     src={asset.thumbnailUrl || asset.sourceUrl}
@@ -2538,7 +2753,8 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({
                                 {waveBars.length > 0 && (
                                   <div
                                     data-testid={`clip-waveform-${clip.id}`}
-                                    className="absolute left-0 right-0 bottom-0 h-2.5 px-[1px] flex items-end gap-[1px] bg-gradient-to-t from-zinc-950/75 via-zinc-950/35 to-transparent"
+                                    style={{ height: `${overlayWaveHeightPx}px` }}
+                                    className="absolute left-0 right-0 bottom-0 px-[1px] flex items-end gap-[1px] bg-gradient-to-t from-zinc-950/75 via-zinc-950/35 to-transparent"
                                   >
                                     {waveBars.map((p, idx) => (
                                       <div

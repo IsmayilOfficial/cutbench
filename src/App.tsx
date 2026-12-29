@@ -36,6 +36,7 @@ import {
 import {
   alignClipsBatch,
   applyClipAttributesBatch,
+  applyTrackHeightZoom,
   batchUpdateClips,
   captureClipAttributes,
   createCompoundClip,
@@ -60,6 +61,7 @@ import {
   snapTimeMs,
   splitClipAtTime,
   toggleReverseClip,
+  TRACK_HEIGHT_PRESET_PX,
   trimClipEdge,
   unnestCompoundClip,
   validateAndSanitizeProject,
@@ -2204,19 +2206,38 @@ export default function App() {
         onCycleTrackHeight={(trackId) =>
           commitProject((p) => ({
             ...p,
-            tracks: p.tracks.map((t) =>
-              t.id === trackId
-                ? {
-                    ...t,
-                    heightMode:
-                      t.heightMode === 'compact'
-                        ? 'standard'
-                        : t.heightMode === 'standard'
-                        ? 'expanded'
-                        : 'compact',
-                  }
-                : t
-            ),
+            tracks: p.tracks.map((t) => {
+              if (t.id !== trackId) return t;
+              const nextMode =
+                t.heightMode === 'compact'
+                  ? 'standard'
+                  : t.heightMode === 'standard'
+                  ? 'expanded'
+                  : 'compact';
+              return {
+                ...t,
+                heightMode: nextMode,
+                heightPx: TRACK_HEIGHT_PRESET_PX[nextMode],
+              };
+            }),
+          }))
+        }
+        onSetTrackHeight={(trackId, heightPx) =>
+          setHistory((h) => ({
+            ...h,
+            present: {
+              ...h.present,
+              tracks: applyTrackHeightZoom(h.present.tracks, trackId, heightPx),
+            },
+          }))
+        }
+        onSetTracksHeightByKind={(target, heightPx) =>
+          setHistory((h) => ({
+            ...h,
+            present: {
+              ...h.present,
+              tracks: applyTrackHeightZoom(h.present.tracks, target, heightPx),
+            },
           }))
         }
         onAddTrack={(kind: TrackKind) =>

@@ -94,6 +94,7 @@ export const CUTBENCH_PROJECT_JSON_SCHEMA = {
           eqMidDb: { type: 'number', minimum: -12, maximum: 12 },
           eqHighDb: { type: 'number', minimum: -12, maximum: 12 },
           heightMode: { type: 'string', enum: ['compact', 'standard', 'expanded'] },
+          heightPx: { type: 'number', minimum: 28, maximum: 140 },
         },
       },
     },

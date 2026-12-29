@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import {
   alignClipsBatch,
   applyClipAttributesBatch,
+  applyTrackHeightZoom,
   batchUpdateClips,
   captureClipAttributes,
+  clampTrackHeightPx,
   createCompoundClip,
   createFreezeFrame,
   deleteClip,
   deleteClipsBatch,
+  deriveTrackHeightMode,
   deleteGapsOnTrack,
   deleteTranscriptWords,
   duplicateClipAtTime,
@@ -25,6 +28,7 @@ import {
   parseCubeLut,
   parseSrtToTextClips,
   resolveExportRangeMs,
+  resolveTrackHeightPx,
   selectClipsInTimeTrackRect,
   setWorkAreaPoint,
   slideClip,
@@ -2109,3 +2113,61 @@ test('Multi-clip selection, selective Copy/Paste Attributes, batch move, ripple 
   assert.equal(updatedBatch.find((c) => c.id === 'cA')!.speed.rate, 2);
   assert.equal(updatedBatch.find((c) => c.id === 'cLocked')!.speed.rate, clipLocked.speed.rate);
 });
+
+test('track height zoom helpers clamp bounds, resolve presets, apply scoped updates, and sanitize imported projects', () => {
+  assert.equal(clampTrackHeightPx(10), 28);
+  assert.equal(clampTrackHeightPx(250), 140);
+  assert.equal(clampTrackHeightPx(Number.NaN), 54);
+  assert.equal(clampTrackHeightPx(82.4), 82);
+
+  assert.equal(deriveTrackHeightMode(30), 'compact');
+  assert.equal(deriveTrackHeightMode(54), 'standard');
+  assert.equal(deriveTrackHeightMode(96), 'expanded');
+
+  assert.equal(resolveTrackHeightPx({ heightMode: 'compact' }), 38);
+  assert.equal(resolveTrackHeightPx({ heightMode: 'standard' }), 54);
+  assert.equal(resolveTrackHeightPx({ heightMode: 'expanded' }), 76);
+  assert.equal(resolveTrackHeightPx({ heightMode: 'compact', heightPx: 112 }), 112);
+
+  const proj = createInitialProject();
+  const audioTrack = proj.tracks.find((t) => t.kind === 'audio')!;
+  const videoTrack = proj.tracks.find((t) => t.kind === 'video')!;
+  assert.ok(audioTrack && videoTrack);
+
+  // Scoped update for audio leaves video track unchanged
+  const audioExpanded = applyTrackHeightZoom(proj.tracks, 'audio', 120);
+  assert.equal(audioExpanded.find((t) => t.id === audioTrack.id)!.heightPx, 120);
+  assert.equal(audioExpanded.find((t) => t.id === audioTrack.id)!.heightMode, 'expanded');
+  assert.equal(audioExpanded.find((t) => t.id === videoTrack.id)!.heightPx, videoTrack.heightPx);
+
+  // Scoped update for video leaves audio track unchanged
+  const videoCollapsed = applyTrackHeightZoom(audioExpanded, 'video', 32);
+  assert.equal(videoCollapsed.find((t) => t.id === videoTrack.id)!.heightPx, 32);
+  assert.equal(videoCollapsed.find((t) => t.id === videoTrack.id)!.heightMode, 'compact');
+  assert.equal(videoCollapsed.find((t) => t.id === audioTrack.id)!.heightPx, 120);
+
+  // Single track ID update targets only that track
+  const singleResized = applyTrackHeightZoom(videoCollapsed, videoTrack.id, 90);
+  assert.equal(singleResized.find((t) => t.id === videoTrack.id)!.heightPx, 90);
+  assert.equal(singleResized.find((t) => t.id === audioTrack.id)!.heightPx, 120);
+
+  // All tracks update clamps out-of-range values
+  const allClamped = applyTrackHeightZoom(singleResized, 'all', 999);
+  for (const tr of allClamped) {
+    assert.equal(tr.heightPx, 140);
+    assert.equal(tr.heightMode, 'expanded');
+  }
+
+  // validateAndSanitizeProject clamps imported heightPx safely
+  const raw = {
+    ...proj,
+    tracks: proj.tracks.map((t, i) =>
+      i === 0 ? { ...t, heightPx: 5 } : i === 1 ? { ...t, heightPx: 400 } : { ...t, heightPx: 'bad' }
+    ),
+  };
+  const sanitized = validateAndSanitizeProject(raw);
+  assert.equal(sanitized.tracks[0].heightPx, 28);
+  assert.equal(sanitized.tracks[1].heightPx, 140);
+  assert.equal(sanitized.tracks[2].heightPx, undefined);
+});
+

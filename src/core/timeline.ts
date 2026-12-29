@@ -13,6 +13,7 @@ import type {
   Marker,
   TimelineClip,
   Track,
+  TrackHeightMode,
   TrackKind,
 } from './types';
 
@@ -1176,6 +1177,14 @@ export function validateAndSanitizeProject(raw: unknown): CutbenchProject {
         typeof t.eqHighDb === 'number' && Number.isFinite(t.eqHighDb)
           ? Math.max(-12, Math.min(12, t.eqHighDb))
           : 0,
+      heightMode:
+        t.heightMode === 'compact' || t.heightMode === 'standard' || t.heightMode === 'expanded'
+          ? t.heightMode
+          : 'standard',
+      heightPx:
+        typeof t.heightPx === 'number' && Number.isFinite(t.heightPx)
+          ? clampTrackHeightPx(t.heightPx)
+          : undefined,
     })),
     clips: obj.clips as CutbenchProject['clips'],
     markers: sanitizeMarkers(obj.markers),
@@ -2022,6 +2031,74 @@ export function batchUpdateClips(
     return updated;
   });
   return changed ? next : clips;
+}
+
+export const MIN_TRACK_HEIGHT_PX = 28;
+export const MAX_TRACK_HEIGHT_PX = 140;
+
+export const TRACK_HEIGHT_PRESET_PX: Record<TrackHeightMode, number> = {
+  compact: 38,
+  standard: 54,
+  expanded: 76,
+};
+
+/**
+ * Clamps a numeric track height into the supported timeline pixel range.
+ */
+export function clampTrackHeightPx(heightPx: number): number {
+  if (!Number.isFinite(heightPx)) return TRACK_HEIGHT_PRESET_PX.standard;
+  return Math.max(MIN_TRACK_HEIGHT_PX, Math.min(MAX_TRACK_HEIGHT_PX, Math.round(heightPx)));
+}
+
+/**
+ * Resolves the rendered height in pixels for a track, preferring custom heightPx when set.
+ */
+export function resolveTrackHeightPx(
+  track: Pick<Track, 'heightMode' | 'heightPx'>
+): number {
+  if (typeof track.heightPx === 'number' && Number.isFinite(track.heightPx)) {
+    return clampTrackHeightPx(track.heightPx);
+  }
+  return TRACK_HEIGHT_PRESET_PX[track.heightMode] ?? TRACK_HEIGHT_PRESET_PX.standard;
+}
+
+/**
+ * Derives a legacy TrackHeightMode label from an exact pixel height.
+ */
+export function deriveTrackHeightMode(heightPx: number): TrackHeightMode {
+  const clamped = clampTrackHeightPx(heightPx);
+  if (clamped < 44) return 'compact';
+  if (clamped >= 72) return 'expanded';
+  return 'standard';
+}
+
+/**
+ * Applies a continuous height zoom value to all tracks, all video/audio tracks, or a single track id.
+ */
+export function applyTrackHeightZoom(
+  tracks: Track[],
+  target: 'all' | 'video' | 'audio' | string,
+  nextHeightPx: number
+): Track[] {
+  const clamped = clampTrackHeightPx(nextHeightPx);
+  const nextMode = deriveTrackHeightMode(clamped);
+  let changed = false;
+  const nextTracks = tracks.map((t) => {
+    const matches =
+      target === 'all' ||
+      (target === 'video' && t.kind === 'video') ||
+      (target === 'audio' && t.kind === 'audio') ||
+      t.id === target;
+    if (!matches) return t;
+    if (t.heightPx === clamped && t.heightMode === nextMode) return t;
+    changed = true;
+    return {
+      ...t,
+      heightPx: clamped,
+      heightMode: nextMode,
+    };
+  });
+  return changed ? nextTracks : tracks;
 }
 
 

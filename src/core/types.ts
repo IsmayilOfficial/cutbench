@@ -247,6 +247,7 @@ export interface Track {
   eqMidDb?: number; // -12..+12 dB peaking (1 kHz)
   eqHighDb?: number; // -12..+12 dB high shelf (6 kHz)
   heightMode: TrackHeightMode;
+  heightPx?: number; // optional custom height in pixels (28..140)
 }
 
 export interface TimelineClip {
