@@ -152,6 +152,14 @@ import {
   VOLUME_EASING_PRESETS,
   volumeDbToNormY,
 } from './audioMix';
+import {
+  AUDIO_ISOLATION_PRESETS,
+  clampUnit01,
+  computeNoiseReductionCurveDb,
+  computeVocalIsolationCurveDb,
+  estimateAudioIsolationMetrics,
+  processAudioIsolationBuffers,
+} from './audioIsolation';
 import { encodeGif89a } from './gifEncoder';
 import {
   applyEffectChainToClip,
@@ -2836,6 +2844,204 @@ test('smartCut detects silences and fillers, merges overlaps, slices clips clean
   const origCoastal = proj.clips.find((c) => c.id === 'clip_coastal_2')!;
   const nextCoastal = applied.project.clips.find((c) => c.id === 'clip_coastal_2')!;
   assert.ok(nextCoastal.startMs < origCoastal.startMs, 'Downstream V1 clip should ripple earlier after filler cuts');
+});
+
+test('AI background noise reduction and vocal isolation DSP + sanitization + mixdown integration', () => {
+  const sr = 48000;
+  const computeRms = (arr: Float32Array, start: number, end: number): number => {
+    let sumSq = 0;
+    for (let i = start; i < end; i++) {
+      sumSq += arr[i] * arr[i];
+    }
+    return Math.sqrt(sumSq / Math.max(1, end - start));
+  };
+
+  // 1. Adaptive Noise Reduction & Expander suppresses quiet noise while preserving loud speech
+  const nLen = sr; // 1 second: first 0.5s quiet hiss, second 0.5s 1kHz speech
+  const nL = new Float32Array(nLen);
+  const nR = new Float32Array(nLen);
+  for (let i = 0; i < nLen; i++) {
+    if (i < sr / 2) {
+      // Quiet low-level high-frequency hiss/noise (amp 0.015)
+      const pseudo = Math.sin(i * 1.91) * 0.008 + Math.sin(i * 3.17) * 0.007;
+      nL[i] = pseudo;
+      nR[i] = pseudo;
+    } else {
+      // Clear 1kHz speech level (amp 0.45)
+      const s = 0.45 * Math.sin((2 * Math.PI * 1000 * i) / sr);
+      nL[i] = s;
+      nR[i] = s;
+    }
+  }
+  const origNoiseRms = computeRms(nL, 4800, sr / 2 - 2400);
+  const origSpeechRms = computeRms(nL, sr / 2 + 4800, sr - 2400);
+  const cleaned = processAudioIsolationBuffers(
+    nL,
+    nR,
+    {
+      ...createInitialProject().clips[0].audio,
+      noiseReduction: 0.85,
+      noiseProfile: 'auto',
+      vocalIsolation: 0,
+      vocalMode: 'isolate',
+    },
+    sr
+  );
+  const outNoiseRms = computeRms(cleaned.left, 4800, sr / 2 - 2400);
+  const outSpeechRms = computeRms(cleaned.left, sr / 2 + 4800, sr - 2400);
+  assert.ok(
+    outNoiseRms < origNoiseRms * 0.45,
+    `Expected quiet noise RMS (${outNoiseRms}) < 0.45x original (${origNoiseRms})`
+  );
+  assert.ok(
+    outSpeechRms > origSpeechRms * 0.75,
+    `Expected loud 1kHz speech RMS (${outSpeechRms}) > 0.75x original (${origSpeechRms})`
+  );
+
+  // 2. 60 Hz Hum Profile notches 60 Hz mains hum far more than 1 kHz voice
+  const humLen = sr / 2;
+  const h60L = new Float32Array(humLen);
+  const h60R = new Float32Array(humLen);
+  const h1kL = new Float32Array(humLen);
+  const h1kR = new Float32Array(humLen);
+  for (let i = 0; i < humLen; i++) {
+    const s60 = 0.25 * Math.sin((2 * Math.PI * 60 * i) / sr);
+    const s1k = 0.25 * Math.sin((2 * Math.PI * 1000 * i) / sr);
+    h60L[i] = s60;
+    h60R[i] = s60;
+    h1kL[i] = s1k;
+    h1kR[i] = s1k;
+  }
+  const humAudio = {
+    ...createInitialProject().clips[0].audio,
+    noiseReduction: 1,
+    noiseProfile: 'hum' as const,
+    vocalIsolation: 0,
+    vocalMode: 'isolate' as const,
+  };
+  const humOut60 = processAudioIsolationBuffers(h60L, h60R, humAudio, sr);
+  const humOut1k = processAudioIsolationBuffers(h1kL, h1kR, humAudio, sr);
+  const rms60In = computeRms(h60L, 4800, humLen);
+  const rms60Out = computeRms(humOut60.left, 4800, humLen);
+  const rms1kIn = computeRms(h1kL, 4800, humLen);
+  const rms1kOut = computeRms(humOut1k.left, 4800, humLen);
+  assert.ok(rms60Out < rms60In * 0.25, `Expected 60Hz hum attenuated sharply (${rms60Out} vs ${rms60In})`);
+  assert.ok(rms1kOut > rms1kIn * 0.8, `Expected 1kHz signal preserved (${rms1kOut} vs ${rms1kIn})`);
+  assert.ok(computeNoiseReductionCurveDb(60, 1, 'hum', sr) < -12);
+
+  // 3. Vocal Isolation ('isolate') rejects wide stereo Side signals while preserving center vocals
+  const isoLen = sr / 2;
+  const sideL = new Float32Array(isoLen);
+  const sideR = new Float32Array(isoLen);
+  const midL = new Float32Array(isoLen);
+  const midR = new Float32Array(isoLen);
+  for (let i = 0; i < isoLen; i++) {
+    const sideTone = 0.4 * Math.sin((2 * Math.PI * 500 * i) / sr);
+    sideL[i] = sideTone;
+    sideR[i] = -sideTone;
+    const midTone = 0.4 * Math.sin((2 * Math.PI * 1500 * i) / sr);
+    midL[i] = midTone;
+    midR[i] = midTone;
+  }
+  const isoAudio = {
+    ...createInitialProject().clips[0].audio,
+    noiseReduction: 0,
+    noiseProfile: 'auto' as const,
+    vocalIsolation: 0.9,
+    vocalMode: 'isolate' as const,
+  };
+  const isoSideOut = processAudioIsolationBuffers(sideL, sideR, isoAudio, sr);
+  const isoMidOut = processAudioIsolationBuffers(midL, midR, isoAudio, sr);
+  const sideAttenDb = 20 * Math.log10(computeRms(isoSideOut.left, 4800, isoLen) / computeRms(sideL, 4800, isoLen));
+  const midRmsRatio = computeRms(isoMidOut.left, 4800, isoLen) / computeRms(midL, 4800, isoLen);
+  assert.ok(sideAttenDb < -12, `Expected >12 dB Side rejection in isolate mode, got ${sideAttenDb.toFixed(2)} dB`);
+  assert.ok(midRmsRatio > 0.75, `Expected center vocal preserved in isolate mode, ratio=${midRmsRatio.toFixed(3)}`);
+
+  // 4. Vocal Removal / Karaoke ('remove') suppresses center 1.2kHz voice while keeping stereo Side bed
+  const karL = new Float32Array(isoLen);
+  const karR = new Float32Array(isoLen);
+  const karSideL = new Float32Array(isoLen);
+  const karSideR = new Float32Array(isoLen);
+  for (let i = 0; i < isoLen; i++) {
+    const voc = 0.4 * Math.sin((2 * Math.PI * 1200 * i) / sr);
+    karL[i] = voc;
+    karR[i] = voc;
+    const bed = 0.3 * Math.sin((2 * Math.PI * 300 * i) / sr);
+    karSideL[i] = bed;
+    karSideR[i] = -bed;
+  }
+  const karAudio = {
+    ...createInitialProject().clips[0].audio,
+    noiseReduction: 0,
+    noiseProfile: 'auto' as const,
+    vocalIsolation: 0.95,
+    vocalMode: 'remove' as const,
+  };
+  const karVocOut = processAudioIsolationBuffers(karL, karR, karAudio, sr);
+  const karBedOut = processAudioIsolationBuffers(karSideL, karSideR, karAudio, sr);
+  const vocAttenRatio = computeRms(karVocOut.left, 4800, isoLen) / computeRms(karL, 4800, isoLen);
+  const bedRatio = computeRms(karBedOut.left, 4800, isoLen) / computeRms(karSideL, 4800, isoLen);
+  assert.ok(vocAttenRatio < 0.2, `Expected center 1.2kHz vocal suppressed in remove mode, ratio=${vocAttenRatio.toFixed(3)}`);
+  assert.ok(bedRatio > 0.9, `Expected stereo Side bed preserved in remove mode, ratio=${bedRatio.toFixed(3)}`);
+  assert.ok(computeVocalIsolationCurveDb(1200, 0.95, 'remove', sr) < -15);
+
+  // 5. Presets, telemetry metrics, validateAndSanitizeProject clamping, and mixProjectAudioBuffers wiring
+  assert.equal(AUDIO_ISOLATION_PRESETS.length, 5);
+  assert.equal(clampUnit01(1.8), 1);
+  assert.equal(clampUnit01(-0.2), 0);
+  const podMetrics = estimateAudioIsolationMetrics({
+    ...createInitialProject().clips[0].audio,
+    noiseReduction: 0.75,
+    noiseProfile: 'hiss',
+    vocalIsolation: 0.8,
+    vocalMode: 'isolate',
+  });
+  assert.ok(podMetrics.noiseFloorSuppressionDb < -10);
+  assert.ok(podMetrics.sideAttenuationDb < -8);
+
+  const proj = createInitialProject();
+  const targetClip = proj.clips.find((c) => c.id === 'clip_music_1')!;
+  targetClip.audio.noiseReduction = 2.4;
+  targetClip.audio.vocalIsolation = 0.85;
+  (targetClip.audio as unknown as Record<string, unknown>).noiseProfile = 'invalid_profile';
+  (targetClip.audio as unknown as Record<string, unknown>).vocalMode = 'remove';
+  const sanitized = validateAndSanitizeProject(proj);
+  const cleanClip = sanitized.clips.find((c) => c.id === 'clip_music_1')!;
+  assert.equal(cleanClip.audio.noiseReduction, 1);
+  assert.equal(cleanClip.audio.vocalIsolation, 0.85);
+  assert.equal(cleanClip.audio.noiseProfile, 'auto');
+  assert.equal(cleanClip.audio.vocalMode, 'remove');
+
+  // Verify mixProjectAudioBuffers runs cleanly with active isolation & alters wet output vs dry
+  const dryProj = createInitialProject();
+  const wetProj = createInitialProject();
+  const wetMusic = wetProj.clips.find((c) => c.id === 'clip_music_1')!;
+  const mixSr = 24000;
+  const mixSamples = mixSr * 3;
+  const testMixL = new Float32Array(mixSamples);
+  const testMixR = new Float32Array(mixSamples);
+  for (let i = 0; i < mixSamples; i++) {
+    // Mix low rumble (80Hz) + wide stereo synth (500Hz) + speech (1.5kHz)
+    const center = 0.25 * Math.sin((2 * Math.PI * 80 * i) / mixSr) + 0.25 * Math.sin((2 * Math.PI * 1500 * i) / mixSr);
+    const side = 0.2 * Math.sin((2 * Math.PI * 500 * i) / mixSr);
+    testMixL[i] = center + side;
+    testMixR[i] = center - side;
+  }
+  const decodedMix = new Map([
+    [wetMusic.mediaId, { left: testMixL, right: testMixR, sampleRate: mixSr }],
+  ]);
+  const dryMix = mixProjectAudioBuffers(dryProj, 3000, decodedMix, mixSr);
+  wetMusic.audio.noiseReduction = 0.9;
+  wetMusic.audio.noiseProfile = 'wind';
+  wetMusic.audio.vocalIsolation = 0.85;
+  wetMusic.audio.vocalMode = 'isolate';
+  const wetMix = mixProjectAudioBuffers(wetProj, 3000, decodedMix, mixSr);
+  assert.equal(wetMix.sampleRate, mixSr);
+  let diffSum = 0;
+  for (let i = 0; i < wetMix.left.length; i++) {
+    diffSum += Math.abs(wetMix.left[i] - dryMix.left[i]);
+  }
+  assert.ok(diffSum > 1, `Expected active audio isolation in mixProjectAudioBuffers to modify mixed PCM output (diffSum=${diffSum})`);
 });
 
 

@@ -727,6 +727,9 @@ export function parseSrtToTextClips(
         fadeInMs: 0,
         fadeOutMs: 0,
         noiseReduction: 0,
+        noiseProfile: 'auto',
+        vocalIsolation: 0,
+        vocalMode: 'isolate',
         enhanceSpeech: false,
         duckTarget: false,
       },
@@ -842,6 +845,9 @@ export function generateCaptionClipsFromTranscript(
         fadeInMs: 0,
         fadeOutMs: 0,
         noiseReduction: 0,
+        noiseProfile: 'auto',
+        vocalIsolation: 0,
+        vocalMode: 'isolate',
         enhanceSpeech: false,
         duckTarget: false,
       },
@@ -1186,7 +1192,27 @@ export function validateAndSanitizeProject(raw: unknown): CutbenchProject {
           ? clampTrackHeightPx(t.heightPx)
           : undefined,
     })),
-    clips: obj.clips as CutbenchProject['clips'],
+    clips: (obj.clips as CutbenchProject['clips']).map((c) => ({
+      ...c,
+      audio: {
+        ...c.audio,
+        noiseReduction:
+          typeof c.audio?.noiseReduction === 'number' && Number.isFinite(c.audio.noiseReduction)
+            ? Math.max(0, Math.min(1, c.audio.noiseReduction))
+            : 0,
+        noiseProfile:
+          c.audio?.noiseProfile === 'hum' ||
+          c.audio?.noiseProfile === 'hiss' ||
+          c.audio?.noiseProfile === 'wind'
+            ? c.audio.noiseProfile
+            : 'auto',
+        vocalIsolation:
+          typeof c.audio?.vocalIsolation === 'number' && Number.isFinite(c.audio.vocalIsolation)
+            ? Math.max(0, Math.min(1, c.audio.vocalIsolation))
+            : 0,
+        vocalMode: c.audio?.vocalMode === 'remove' ? 'remove' : 'isolate',
+      },
+    })),
     markers: sanitizeMarkers(obj.markers),
     transcript:
       obj.transcript && typeof obj.transcript === 'object' && Array.isArray((obj.transcript as { words?: unknown }).words)

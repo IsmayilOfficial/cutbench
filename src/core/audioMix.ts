@@ -1,3 +1,4 @@
+import { createClipAudioIsolationProcessor } from './audioIsolation';
 import { evaluateKeyframes, evaluateSpeedAtNorm } from './keyframes';
 import type { CutbenchProject, EasingType, Keyframe, TimelineClip } from './types';
 
@@ -1066,6 +1067,7 @@ export function mixProjectAudioBuffers(
         }
       }
 
+      const isolationProc = createClipAudioIsolationProcessor(clip.audio, sampleRate);
       const useEnhance = Boolean(clip.audio.enhanceSpeech);
       const hpL = useEnhance ? createBiquadState() : null;
       const hpR = useEnhance ? createBiquadState() : null;
@@ -1116,6 +1118,10 @@ export function mixProjectAudioBuffers(
 
         let sL = buf.left[idx0] * (1 - frac) + buf.left[idx1] * frac;
         let sR = buf.right[idx0] * (1 - frac) + buf.right[idx1] * frac;
+
+        if (isolationProc) {
+          [sL, sR] = isolationProc.processStereoSample(sL, sR);
+        }
 
         if (useEnhance && hpL && hpR && prL && prR) {
           sL = processBiquadSample(

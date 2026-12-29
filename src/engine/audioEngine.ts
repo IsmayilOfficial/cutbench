@@ -1,4 +1,11 @@
 import {
+  clampUnit01,
+  hasActiveAudioIsolation,
+  processAudioIsolationBuffers,
+  resolveNoiseProfile,
+  resolveVocalMode,
+} from '../core/audioIsolation';
+import {
   applyLufsNormalization,
   clampClipFades,
   clampEqDb,
@@ -16,7 +23,7 @@ import {
 } from '../core/audioMix';
 import { evaluateSpeedAtNorm } from '../core/keyframes';
 import { isSafeMediaUrl } from '../core/timeline';
-import type { CutbenchProject, MediaAsset, Track } from '../core/types';
+import type { ClipAudioSettings, CutbenchProject, MediaAsset, Track } from '../core/types';
 
 function dbToGain(db: number): number {
   if (db <= -47.5) return 0;
@@ -144,6 +151,7 @@ export class CutbenchAudioEngine {
   private isPlayingAudio = false;
   private meterScratch = new Float32Array(new ArrayBuffer(256 * 4));
   private bufferCache = new Map<string, AudioBuffer>();
+  private processedBufferCache = new Map<string, AudioBuffer>();
   private mediaRecorder: MediaRecorder | null = null;
   private micStream: MediaStream | null = null;
   private analyser: AnalyserNode | null = null;
@@ -545,6 +553,36 @@ export class CutbenchAudioEngine {
     return buf;
   }
 
+  private getProcessedClipBuffer(
+    ctx: AudioContext,
+    assetId: string,
+    raw: AudioBuffer,
+    audio: ClipAudioSettings
+  ): AudioBuffer {
+    if (!hasActiveAudioIsolation(audio)) return raw;
+    const nr = clampUnit01(audio.noiseReduction);
+    const prof = resolveNoiseProfile(audio.noiseProfile);
+    const vi = clampUnit01(audio.vocalIsolation);
+    const mode = resolveVocalMode(audio.vocalMode);
+    const key = `${assetId}:${raw.sampleRate}:${nr.toFixed(2)}:${prof}:${vi.toFixed(2)}:${mode}`;
+    const cached = this.processedBufferCache.get(key);
+    if (cached) return cached;
+
+    const srcL = raw.getChannelData(0);
+    const srcR = raw.numberOfChannels > 1 ? raw.getChannelData(1) : srcL;
+    const processed = processAudioIsolationBuffers(srcL, srcR, audio, raw.sampleRate);
+    const out = ctx.createBuffer(2, raw.length, raw.sampleRate);
+    out.getChannelData(0).set(processed.left);
+    out.getChannelData(1).set(processed.right);
+
+    if (this.processedBufferCache.size >= 16) {
+      const oldest = this.processedBufferCache.keys().next().value;
+      if (oldest) this.processedBufferCache.delete(oldest);
+    }
+    this.processedBufferCache.set(key, out);
+    return out;
+  }
+
   public async startPlayback(project: CutbenchProject, startTimeMs: number): Promise<void> {
     this.stopPlayback();
     const ctx = this.ensureContext(project.settings.sampleRate);
@@ -574,9 +612,10 @@ export class CutbenchAudioEngine {
       const clipEnd = clip.startMs + clip.durationMs;
       if (clipEnd <= startTimeMs) continue;
 
-      const buffer = await this.getOrCreateAssetBuffer(asset);
-      if (!buffer || !this.isPlayingAudio) continue;
+      const rawBuffer = await this.getOrCreateAssetBuffer(asset);
+      if (!rawBuffer || !this.isPlayingAudio) continue;
 
+      const buffer = this.getProcessedClipBuffer(ctx, asset.id, rawBuffer, clip.audio);
       const trackBus = this.ensureTrackBus(ctx, track);
       const source = ctx.createBufferSource();
       source.buffer = buffer;

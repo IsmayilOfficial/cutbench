@@ -156,11 +156,17 @@ export interface ClipEffect {
   intensity: number; // 0..1
 }
 
+export type NoiseReductionProfile = 'auto' | 'hum' | 'hiss' | 'wind';
+export type VocalIsolationMode = 'isolate' | 'remove';
+
 export interface ClipAudioSettings {
   volumeDb: number; // -48..+12
   fadeInMs: number;
   fadeOutMs: number;
   noiseReduction: number; // 0..1
+  noiseProfile?: NoiseReductionProfile;
+  vocalIsolation?: number; // 0..1
+  vocalMode?: VocalIsolationMode;
   enhanceSpeech: boolean;
   duckTarget: boolean;
 }

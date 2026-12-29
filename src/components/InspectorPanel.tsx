@@ -46,6 +46,7 @@ import { computeKeyframeMotionVector } from '../core/motionBlur';
 import { makeId, parseCubeLut } from '../core/timeline';
 import { applyTransformKeyframedUpdate } from '../core/transformGizmo';
 import type { CutbenchAudioEngine } from '../engine/audioEngine';
+import { AudioIsolationPanel } from './AudioIsolationPanel';
 import { AudioMixerPanel } from './AudioMixerPanel';
 import { ColorWheelsInspector } from './ColorWheelsInspector';
 import { KeyframeGraphEditor } from './KeyframeGraphEditor';
@@ -2871,6 +2872,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 />
               </label>
             </div>
+
+            <AudioIsolationPanel
+              selectedClip={selectedClip}
+              sampleRate={project.settings.sampleRate}
+              onUpdateClip={onUpdateClip}
+            />
 
             <label className="flex items-center justify-between pt-1">
               <div>
